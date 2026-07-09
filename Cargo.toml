@@ -1,0 +1,5 @@
+[workspace]
+members = ["crates/common","crates/vortex"]
+
+# Resolver moderno 
+resolver = "3"
