@@ -1,0 +1,21 @@
+[package]
+name = "vision-mock"
+version = "0.1.0"
+edition = "2024"
+
+# ─── DEPENDENCIA DEL SISTEMA ──────────────────────────────────────────────────
+# zmq necesita libzmq instalada en el sistema.
+# Ubuntu/Debian : sudo apt install libzmq3-dev
+# Fedora/RHEL   : sudo dnf install zeromq-devel
+# Arch           : sudo pacman -S zeromq
+# ─────────────────────────────────────────────────────────────────────────────
+
+[dependencies]
+# Tipos compartidos del proyecto (Frame, Detection, BBox)
+common = { path = "../../crates/common" }
+
+# Binding a libzmq para comunicación inter-proceso
+zmq = "0.10"
+
+# Serialización JSON para enviar los frames
+serde_json = "1.0"
