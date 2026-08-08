@@ -1,5 +1,9 @@
 [workspace]
-members = ["crates/common","crates/vortex"]
+members = [
+    "crates/common",
+    "crates/vortex",
+    "tools/vision-mock",
+]
 
-# Resolver moderno 
+# Resolver moderno
 resolver = "3"
