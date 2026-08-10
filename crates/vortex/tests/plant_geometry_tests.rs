@@ -39,10 +39,7 @@ fn crear_zona(id: u32, poligono: Vec<(f64, f64)>) -> ZonaDeRiesgo {
     }
 }
 
-// =========================================================
 // 10 CASOS GEOMÉTRICOS REALES EN PLANTA INDUSTRIAL
-// =========================================================
-
 #[test]
 fn caso_1_pasillo_seguro() {
     // Un pasillo entre dos máquinas. Obrero camina por el medio sin pisarlas.

@@ -1,0 +1,38 @@
+# Motor de reglas: mapea clase de deteccion + nivel de riesgo de zona -> comando.
+# "comando" ausente o "ninguno" significa que la regla no dispara ninguna accion.
+# Ver crates/vortex/src/rules/engine.rs.
+
+[[rules]]
+class = "no_helmet"
+zona_riesgo = "rojo"
+comando = "emergency_stop"
+
+[[rules]]
+class = "no_helmet"
+zona_riesgo = "amarillo"
+comando = "warning"
+
+[[rules]]
+class = "helmet"
+zona_riesgo = "rojo"
+comando = "ninguno"
+
+[[rules]]
+class = "person"
+zona_riesgo = "amarillo"
+comando = "warning"
+
+[[rules]]
+class = "person"
+zona_riesgo = "rojo"
+comando = "emergency_stop"
+
+[[rules]]
+class = "no_vest"
+zona_riesgo = "rojo"
+comando = "emergency_stop"
+
+[[rules]]
+class = "no_vest"
+zona_riesgo = "amarillo"
+comando = "warning"
