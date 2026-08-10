@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 /// Capacidad inicial del historial de posicion, para evitar reallocs en el
 /// hot path durante los primeros frames de una entidad recien detectada.
 /// Alcanza para varios segundos de historial a la tasa de frames esperada;
@@ -7,7 +5,7 @@ use std::collections::VecDeque;
 /// no esta estructura.
 const POSITION_HISTORY_INITIAL_CAPACITY: usize = 30;
 
-/// Clases de entidad detectadas por el pipeline de vision (YOLOv8).
+/// Clases de entidad detectadas por el pipeline de vision (YOLOv11).
 /// Enum de tamaño fijo en vez de `String` para evitar allocs de heap
 /// en el hot path del motor de decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

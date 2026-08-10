@@ -1,9 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-// ─── TIPOS DEL CONTRATO ZEROMQ ────────────────────────────────────────────────
-// Estos son los tipos que el pipeline Python (OpenVINO + ByteTrack) envía
-// a VORTEX por ZeroMQ. El schema está acordado en docs/CONTEXTO_TECNICO_LLM.md
-
 /// Paquete completo de un frame enviado desde el pipeline de visión.
 /// Es la unidad de trabajo principal que VORTEX consume por ZeroMQ.
 #[derive(Debug, Clone, Serialize, Deserialize)]
