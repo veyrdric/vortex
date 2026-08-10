@@ -7,3 +7,4 @@ edition = "2024"
 common = { path = "../common" }
 rstar = "0.12"
 nalgebra = "0.33"
+toml = "0.8"

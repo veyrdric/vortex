@@ -1,3 +1,5 @@
+use std::collections::VecDeque;
+
 /// Capacidad inicial del historial de posicion, para evitar reallocs en el
 /// hot path durante los primeros frames de una entidad recien detectada.
 /// Alcanza para varios segundos de historial a la tasa de frames esperada;
