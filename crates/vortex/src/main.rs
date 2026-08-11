@@ -1,9 +1,17 @@
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use vortex::config::watcher::{ConfigWatcher, SharedConfig};
+use common::detection::Frame;
 
-fn main() {
+use vortex::config::watcher::{ConfigWatcher, SharedConfig};
+use vortex::fsm::states::TrackedEntity;
+use vortex::fsm::transitions::RulesEngine as HysteresisRules;
+use vortex::geometry::homography::compute_homography;
+use vortex::{network, pipeline};
+
+#[tokio::main]
+async fn main() {
     tracing_subscriber::fmt::init();
 
     let config_dir = Path::new("config");
@@ -18,7 +26,7 @@ fn main() {
         }
     };
 
-    let _watcher = match ConfigWatcher::start(rules_path, zones_path, shared) {
+    let _watcher = match ConfigWatcher::start(rules_path, zones_path, Arc::clone(&shared)) {
         Ok(watcher) => watcher,
         Err(err) => {
             tracing::error!(%err, "no se pudo iniciar el file watcher de config/");
@@ -26,12 +34,54 @@ fn main() {
         }
     };
 
-    tracing::info!("motor VORTEX iniciado, observando config/ para hot-reload");
+    let homography = match compute_homography(&pipeline::CALIBRATION_PIXEL_POINTS, &pipeline::CALIBRATION_WORLD_POINTS)
+    {
+        Ok(h) => h,
+        Err(err) => {
+            tracing::error!(error = %err, "calibracion de camara invalida");
+            std::process::exit(1);
+        }
+    };
 
-    // Placeholder hasta que el loop principal de ingesta ZeroMQ (Sprint 3)
-    // tome este lugar. El hilo principal solo espera, sin busy-waiting,
-    // mientras el watcher sigue vivo en su propio hilo en background.
-    loop {
-        std::thread::park();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: pipeline::CRITICAL_TIMEOUT_MS,
+    };
+
+    let ctx = zmq::Context::new();
+    let pulse_socket = network::create_push_socket(&ctx, network::PULSE_PUSH_ADDR, "PULSE");
+    let blackbox_socket = network::create_push_socket(&ctx, network::BLACKBOX_PUSH_ADDR, "BLACKBOX");
+
+    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<String>(network::FRAME_CHANNEL_CAPACITY);
+    network::spawn_pull_receiver(ctx.clone(), network::ZMQ_PULL_ADDR.to_string(), frame_tx);
+
+    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
+
+    tracing::info!(addr = network::ZMQ_PULL_ADDR, "motor VORTEX iniciado, esperando frames");
+
+    while let Some(json) = frame_rx.recv().await {
+        let frame: Frame = match serde_json::from_str(&json) {
+            Ok(frame) => frame,
+            Err(err) => {
+                tracing::warn!(error = %err, "frame JSON invalido, se descarta");
+                continue;
+            }
+        };
+
+        let events = pipeline::process_frame(
+            &frame,
+            &homography,
+            &mut entities,
+            &mut last_seen_ms,
+            &shared,
+            &hysteresis_rules,
+        );
+
+        for event in &events {
+            network::dispatch_event(pulse_socket.as_ref(), event, "PULSE");
+            network::dispatch_event(blackbox_socket.as_ref(), event, "BLACKBOX");
+        }
     }
+
+    tracing::error!("el canal de ingesta ZeroMQ se cerro, deteniendo el motor");
 }
