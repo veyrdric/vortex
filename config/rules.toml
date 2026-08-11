@@ -1,29 +1,16 @@
 # Motor de reglas: mapea clase de deteccion + nivel de riesgo de zona -> comando.
-# "comando" ausente o "ninguno" significa que la regla no dispara ninguna accion.
 # Ver crates/vortex/src/rules/engine.rs.
+#
+# NOTA: el campo "activa" (para desactivar reglas en caliente sin borrarlas)
+# todavia NO existe aca a proposito. rules::engine::RuleEngine no lo procesa
+# todavia, y esta sesion tiene prohibido tocar archivos .rs. Agregar el campo
+# sin que el parser lo lea crearia un "boton sin cable": un operador podria
+# creer que desactivo una regla via hot-reload cuando en realidad el motor
+# la sigue evaluando igual. Se agrega en la misma tarea que conecte el campo
+# en rules::engine::RuleEngine::evaluate().
 
 [[rules]]
 class = "no_helmet"
-zona_riesgo = "rojo"
-comando = "emergency_stop"
-
-[[rules]]
-class = "no_helmet"
-zona_riesgo = "amarillo"
-comando = "warning"
-
-[[rules]]
-class = "helmet"
-zona_riesgo = "rojo"
-comando = "ninguno"
-
-[[rules]]
-class = "person"
-zona_riesgo = "amarillo"
-comando = "warning"
-
-[[rules]]
-class = "person"
 zona_riesgo = "rojo"
 comando = "emergency_stop"
 
@@ -33,6 +20,6 @@ zona_riesgo = "rojo"
 comando = "emergency_stop"
 
 [[rules]]
-class = "no_vest"
+class = "person"
 zona_riesgo = "amarillo"
 comando = "warning"

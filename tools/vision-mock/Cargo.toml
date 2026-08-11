@@ -19,3 +19,7 @@ zmq = "0.10"
 
 # Serialización JSON para enviar los frames
 serde_json = "1.0"
+
+# Servidor HTTP de control (cambio de escenario en caliente desde PULSE)
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
