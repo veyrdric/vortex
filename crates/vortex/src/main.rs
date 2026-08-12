@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 use common::detection::Frame;
 
@@ -68,6 +69,7 @@ async fn main() {
             }
         };
 
+        let inicio = Instant::now();
         let events = pipeline::process_frame(
             &frame,
             &homography,
@@ -75,6 +77,15 @@ async fn main() {
             &mut last_seen_ms,
             &shared,
             &hysteresis_rules,
+        );
+        let latencia = inicio.elapsed();
+
+        tracing::info!(
+            "Frame {} procesado en {:?} | Detecciones: {} | Alertas despachadas: {}",
+            frame.frame_id,
+            latencia,
+            frame.detections.len(),
+            events.len()
         );
 
         for event in &events {

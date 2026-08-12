@@ -42,6 +42,13 @@ pub fn dispatch_event(socket: Option<&zmq::Socket>, event_json: &str, servicio: 
     };
     match socket.send(event_json, zmq::DONTWAIT) {
         Ok(()) => tracing::info!(servicio, evento = event_json, "comando despachado"),
+        // EAGAIN es el caso esperado cuando PULSE/BLACKBOX todavia no existen
+        // como servicios (ver comentario de las constantes de arriba): no es
+        // un error real, solo "nadie del otro lado leyendo ahora". Loguearlo
+        // como error a 30fps inundaria la consola sin aportar nada.
+        Err(zmq::Error::EAGAIN) => {
+            tracing::debug!(servicio, "sin receptor conectado (EAGAIN), se descarta el envio");
+        }
         Err(err) => tracing::error!(%err, servicio, "fallo al despachar comando"),
     }
 }

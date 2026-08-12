@@ -195,6 +195,12 @@ pub fn process_frame(
 
         if let Some(zona) = zona_activa {
             if let Some(command) = rule_engine.evaluate(entity, zona) {
+                tracing::info!(
+                    "[ALERTA] track_id={} en zone={} -> accion={}",
+                    entity.track_id,
+                    zona.id,
+                    command_to_str(command)
+                );
                 events.push(build_event_json(entity.track_id, zona, command, frame.timestamp_ms));
             }
         }
