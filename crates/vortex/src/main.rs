@@ -51,6 +51,7 @@ async fn main() {
     let ctx = zmq::Context::new();
     let pulse_socket = network::create_push_socket(&ctx, network::PULSE_PUSH_ADDR, "PULSE");
     let blackbox_socket = network::create_push_socket(&ctx, network::BLACKBOX_PUSH_ADDR, "BLACKBOX");
+    let telemetry_socket = network::create_push_socket(&ctx, network::TELEMETRY_PUSH_ADDR, "PULSE_TELEMETRY");
 
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<String>(network::FRAME_CHANNEL_CAPACITY);
     network::spawn_pull_receiver(ctx.clone(), network::ZMQ_PULL_ADDR.to_string(), frame_tx);
@@ -70,7 +71,7 @@ async fn main() {
         };
 
         let inicio = Instant::now();
-        let events = pipeline::process_frame(
+        let resultado = pipeline::process_frame(
             &frame,
             &homography,
             &mut entities,
@@ -85,13 +86,22 @@ async fn main() {
             frame.frame_id,
             latencia,
             frame.detections.len(),
-            events.len()
+            resultado.alert_events.len()
         );
 
-        for event in &events {
+        for event in &resultado.alert_events {
             network::dispatch_event(pulse_socket.as_ref(), event, "PULSE");
             network::dispatch_event(blackbox_socket.as_ref(), event, "BLACKBOX");
         }
+
+        // El mensaje de frame completo se publica SIEMPRE (haya o no
+        // alertas), por un socket SEPARADO del de alertas: el receptor ZMQ
+        // de PULSE en PULSE_PUSH_ADDR interpreta todo mensaje entrante como
+        // una alerta (track_id/zone_id/command). Mezclarlos ahi saturaria
+        // /incidents y el WebSocket con 30 "alertas desconocidas" por
+        // segundo. BLACKBOX tampoco lo recibe: es el log forense de
+        // comandos accionables, no de telemetria de cada frame.
+        network::dispatch_event(telemetry_socket.as_ref(), &resultado.frame_message, "PULSE_TELEMETRY");
     }
 
     tracing::error!("el canal de ingesta ZeroMQ se cerro, deteniendo el motor");

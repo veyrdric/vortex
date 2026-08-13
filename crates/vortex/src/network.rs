@@ -12,6 +12,15 @@ pub const ZMQ_PULL_ADDR: &str = "tcp://localhost:5557";
 pub const PULSE_PUSH_ADDR: &str = "tcp://localhost:5558";
 pub const BLACKBOX_PUSH_ADDR: &str = "tcp://localhost:5559";
 
+/// Canal SEPARADO del de alertas (`PULSE_PUSH_ADDR`) para el mensaje de
+/// telemetria `"type":"frame"` que se publica en CADA frame procesado.
+/// Compartir el socket de alertas seria incorrecto: el receptor ZMQ de
+/// PULSE interpreta todo mensaje entrante ahi como una alerta (extrae
+/// track_id/zone_id/command), asi que a 30fps cada frame de telemetria se
+/// registraria como un incidente falso ("desconocido", track_id=0),
+/// saturando el ring buffer de /incidents y el WebSocket del dashboard.
+pub const TELEMETRY_PUSH_ADDR: &str = "tcp://localhost:5560";
+
 /// Capacidad del canal entre el hilo de recepcion ZeroMQ y el loop principal.
 /// ACOTADA a proposito: en control industrial, un frame viejo encolado es
 /// peor que uno descartado. Un canal infinito podria crecer sin cota bajo

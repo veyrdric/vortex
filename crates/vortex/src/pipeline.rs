@@ -7,10 +7,11 @@ use std::collections::{HashMap, HashSet};
 use nalgebra::Matrix3;
 
 use common::config::{NivelDeRiesgo, ZonaDeRiesgo};
-use common::detection::{BBox, Frame};
+use common::detection::{BBox, Detection, Frame};
+use serde_json::{json, Map, Value};
 
 use crate::config::watcher::SharedConfig;
-use crate::fsm::states::{EntityClass, TrackedEntity};
+use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 use crate::fsm::transitions::RulesEngine as HysteresisRules;
 use crate::geometry::homography::pixel_to_world;
 use crate::geometry::sat::poligonos_se_intersectan;
@@ -73,6 +74,68 @@ fn build_event_json(track_id: u64, zone: &ZonaDeRiesgo, command: Command, timest
     )
 }
 
+fn risk_state_str(state: RiskState) -> &'static str {
+    match state {
+        RiskState::Safe => "safe",
+        RiskState::Approaching { .. } => "approaching",
+        RiskState::Warning { .. } => "warning",
+        RiskState::Critical { .. } => "critical",
+        RiskState::EmergencyStop { .. } => "emergency_stop",
+    }
+}
+
+/// Snapshot de una entidad tal como aparecio en este frame, para el mensaje
+/// `"type":"frame"` que se publica a PULSE (independiente de si dispara una
+/// alerta o no).
+struct TrackSnapshot {
+    track_id: u64,
+    /// `[x_norm, y_norm, w_norm, h_norm]`, normalizado por el ancho/alto del
+    /// propio frame (no un valor fijo): así funciona igual sin importar la
+    /// resolucion real de la camara.
+    bbox_norm: [f64; 4],
+    state: &'static str,
+    class_name: String,
+    en_zona: bool,
+}
+
+fn bbox_normalizado(detection: &Detection, frame: &Frame) -> [f64; 4] {
+    let b = detection.bounding_box();
+    // .max(1.0) blinda contra frame_width/frame_height = 0 (frame corrupto
+    // o pipeline Python mal configurado): sin esto, la division por cero da
+    // f64::INFINITY, que serde_json serializa como `null` (JSON no tiene
+    // Infinity), rompiendo el bbox en el frontend con [null,null,null,null].
+    let ancho = (frame.frame_width as f64).max(1.0);
+    let alto = (frame.frame_height as f64).max(1.0);
+    [b.x_min / ancho, b.y_min / alto, (b.x_max - b.x_min) / ancho, (b.y_max - b.y_min) / alto]
+}
+
+/// Arma el mensaje `{"type":"frame", "ts", "tracks":[...]}` que se publica a
+/// PULSE en CADA frame procesado, tenga o no alertas: representa el estado
+/// completo de todas las entidades detectadas en ese frame, no solo las que
+/// dispararon un comando.
+fn build_frame_message(frame: &Frame, tracks: &[TrackSnapshot]) -> String {
+    let tracks_json: Vec<Value> = tracks
+        .iter()
+        .map(|t| {
+            let mut epp = Map::new();
+            epp.insert(t.class_name.clone(), Value::Bool(t.en_zona));
+            json!({
+                "id": t.track_id,
+                "bbox": t.bbox_norm,
+                "state": t.state,
+                "epp": Value::Object(epp),
+            })
+        })
+        .collect();
+
+    json!({
+        "type": "frame",
+        "ts": frame.timestamp_ms,
+        "tracks": tracks_json,
+    })
+    .to_string()
+}
+
 fn severidad(riesgo: NivelDeRiesgo) -> u8 {
     match riesgo {
         NivelDeRiesgo::Rojo => 2,
@@ -112,8 +175,18 @@ fn bounding_box_of(polygon: &[(f64, f64)]) -> BBox {
     BBox { x_min, y_min, x_max, y_max }
 }
 
+/// Resultado de procesar un frame: los eventos de alerta (solo cuando una
+/// regla dispara un comando) y el mensaje de frame completo (siempre se
+/// produce, tenga o no alertas — representa el estado de todas las
+/// entidades detectadas en este frame).
+pub struct FrameProcessingResult {
+    pub alert_events: Vec<String>,
+    pub frame_message: String,
+}
+
 /// Procesa un frame completo: homografia -> R-Tree -> SAT -> FSM -> reglas.
-/// Devuelve los eventos ya serializados listos para despachar a PULSE/BLACKBOX.
+/// Devuelve los eventos de alerta ya serializados y el mensaje de frame
+/// completo, listos para despachar a PULSE/BLACKBOX.
 pub fn process_frame(
     frame: &Frame,
     homography: &Matrix3<f64>,
@@ -121,22 +194,29 @@ pub fn process_frame(
     last_seen_ms: &mut HashMap<u64, u64>,
     shared: &SharedConfig,
     hysteresis_rules: &HysteresisRules,
-) -> Vec<String> {
+) -> FrameProcessingResult {
     let mut events = Vec::new();
+    let mut tracks = Vec::new();
     let mut detected_ids: HashSet<u64> = HashSet::new();
 
     let zones = match shared.zones.read() {
         Ok(guard) => guard,
         Err(err) => {
             tracing::error!(%err, "lock de zonas envenenado, se descarta el frame");
-            return events;
+            return FrameProcessingResult {
+                alert_events: events,
+                frame_message: build_frame_message(frame, &tracks),
+            };
         }
     };
     let rule_engine = match shared.rules.read() {
         Ok(guard) => guard,
         Err(err) => {
             tracing::error!(%err, "lock de reglas envenenado, se descarta el frame");
-            return events;
+            return FrameProcessingResult {
+                alert_events: events,
+                frame_message: build_frame_message(frame, &tracks),
+            };
         }
     };
 
@@ -193,6 +273,14 @@ pub fn process_frame(
 
         entity.update_state(zona_activa, hysteresis_rules, frame.timestamp_ms);
 
+        tracks.push(TrackSnapshot {
+            track_id: entity.track_id,
+            bbox_norm: bbox_normalizado(detection, frame),
+            state: risk_state_str(entity.state),
+            class_name: detection.class_name.clone(),
+            en_zona: zona_activa.is_some(),
+        });
+
         if let Some(zona) = zona_activa {
             if let Some(command) = rule_engine.evaluate(entity, zona) {
                 tracing::info!(
@@ -229,5 +317,8 @@ pub fn process_frame(
         tracing::info!(track_id, "entidad limpiada por inactividad (>2s sin verse)");
     }
 
-    events
+    FrameProcessingResult {
+        frame_message: build_frame_message(frame, &tracks),
+        alert_events: events,
+    }
 }

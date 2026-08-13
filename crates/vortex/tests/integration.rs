@@ -106,7 +106,7 @@ fn intruder_without_helmet_triggers_emergency_stop_end_to_end() {
             &shared,
             &hysteresis_rules,
         );
-        if events.iter().any(|e| e.contains("emergency_stop")) {
+        if events.alert_events.iter().any(|e| e.contains("emergency_stop")) {
             emergency_stop_emitted = true;
         }
     }
@@ -138,7 +138,7 @@ fn compliant_worker_with_helmet_never_triggers_a_command() {
             &shared,
             &hysteresis_rules,
         );
-        if !events.is_empty() {
+        if !events.alert_events.is_empty() {
             any_event = true;
         }
     }
@@ -235,4 +235,128 @@ fn undetected_entity_still_advances_its_fsm_clock_instead_of_freezing() {
         "el reloj FSM no debe congelarse: al no detectarse este frame, el estado debe \
          re-evaluarse en vez de quedar frozen en Critical"
     );
+}
+
+#[test]
+fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp() {
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    // "helmet" en zona roja no dispara ninguna alerta (regla = "ninguno"),
+    // pero el mensaje de frame debe publicarse de todas formas.
+    let frame = frame_con_deteccion(0, 0, "helmet", 1);
+    let resultado = pipeline::process_frame(
+        &frame,
+        &homography,
+        &mut entities,
+        &mut last_seen_ms,
+        &shared,
+        &hysteresis_rules,
+    );
+
+    assert!(resultado.alert_events.is_empty(), "helmet en zona roja no deberia disparar alertas");
+
+    let mensaje: serde_json::Value =
+        serde_json::from_str(&resultado.frame_message).expect("frame_message debe ser JSON valido");
+
+    assert_eq!(mensaje["type"], "frame");
+    assert_eq!(mensaje["ts"], 0);
+
+    let tracks = mensaje["tracks"].as_array().expect("tracks debe ser un array");
+    assert_eq!(tracks.len(), 1);
+
+    let track = &tracks[0];
+    assert_eq!(track["id"], 1);
+    // La FSM escala por ZONA, no por clase (ver fsm::transitions): entrar
+    // directo a una zona roja desde Safe escala a "critical" sin importar
+    // si la entidad lleva casco. Es la regla de reglas::engine (no la FSM)
+    // la que filtra por clase y decide no disparar ningun comando para
+    // "helmet"+"rojo".
+    assert_eq!(track["state"], "critical");
+    assert_eq!(track["epp"]["helmet"], true); // detection.bbox cae dentro de la zona roja de test
+
+    // bbox = [910,300,990,500] px sobre un frame de 1920x1080 ->
+    // x_norm=910/1920, y_norm=300/1080, w_norm=80/1920, h_norm=200/1080.
+    let bbox = track["bbox"].as_array().expect("bbox debe ser un array de 4");
+    assert_eq!(bbox.len(), 4);
+    assert!((bbox[0].as_f64().unwrap() - 910.0 / 1920.0).abs() < 1e-9);
+    assert!((bbox[1].as_f64().unwrap() - 300.0 / 1080.0).abs() < 1e-9);
+    assert!((bbox[2].as_f64().unwrap() - 80.0 / 1920.0).abs() < 1e-9);
+    assert!((bbox[3].as_f64().unwrap() - 200.0 / 1080.0).abs() < 1e-9);
+}
+
+#[test]
+fn frame_message_reflects_emergency_stop_state_and_is_still_distinct_from_alert_events() {
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    let mut ultimo_resultado = None;
+    for frame_id in 0..20u64 {
+        let frame = frame_con_deteccion(frame_id, frame_id * 33, "no_helmet", 1);
+        ultimo_resultado = Some(pipeline::process_frame(
+            &frame,
+            &homography,
+            &mut entities,
+            &mut last_seen_ms,
+            &shared,
+            &hysteresis_rules,
+        ));
+    }
+
+    let resultado = ultimo_resultado.expect("al menos un frame procesado");
+    let mensaje: serde_json::Value =
+        serde_json::from_str(&resultado.frame_message).expect("frame_message debe ser JSON valido");
+
+    assert_eq!(mensaje["tracks"][0]["state"], "emergency_stop");
+    assert_eq!(mensaje["tracks"][0]["epp"]["no_helmet"], true);
+}
+
+#[test]
+fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
+    // frame_width/frame_height = 0 (frame corrupto o pipeline Python mal
+    // configurado) no debe producir una division por cero: f64::INFINITY
+    // no es representable en JSON, y serde_json lo serializaria como
+    // `null`, rompiendo el bbox en el frontend.
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    let mut frame = frame_con_deteccion(0, 0, "helmet", 1);
+    frame.frame_width = 0;
+    frame.frame_height = 0;
+
+    let resultado = pipeline::process_frame(
+        &frame,
+        &homography,
+        &mut entities,
+        &mut last_seen_ms,
+        &shared,
+        &hysteresis_rules,
+    );
+
+    let mensaje: serde_json::Value =
+        serde_json::from_str(&resultado.frame_message).expect("frame_message debe ser JSON valido");
+    let bbox = mensaje["tracks"][0]["bbox"].as_array().expect("bbox debe ser un array");
+
+    for valor in bbox {
+        assert!(valor.is_number(), "bbox no debe convertirse en null (Infinity no serializable): {valor:?}");
+        assert!(
+            valor.as_f64().expect("es numero").is_finite(),
+            "bbox debe quedar finito aunque frame_width/height sean 0"
+        );
+    }
 }

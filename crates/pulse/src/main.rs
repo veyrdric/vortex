@@ -57,6 +57,7 @@ async fn main() {
         state.ws_tx.clone(),
         state.clone(),
     );
+    zmq_receiver::spawn_telemetry(zmq_receiver::VORTEX_TELEMETRY_BIND_ADDR.to_string(), state.ws_tx.clone());
 
     let allowed_origins = allowed_origins_from_env();
     let app = match pulse::build_router(state, &allowed_origins) {

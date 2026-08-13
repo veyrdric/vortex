@@ -18,7 +18,17 @@ use crate::zones::zone_nombre_by_id;
 
 /// Debe coincidir con `vortex::network::PULSE_PUSH_ADDR` (puerto 5558).
 /// VORTEX conecta como PUSH a `tcp://localhost:5558`; este lado bindea.
+/// Solo recibe alertas (`{"track_id","zone_id","command","timestamp_ms"}`).
 pub const VORTEX_EVENTS_BIND_ADDR: &str = "tcp://*:5558";
+
+/// Debe coincidir con `vortex::network::TELEMETRY_PUSH_ADDR` (puerto 5560).
+/// Canal SEPARADO del de alertas a proposito: el mensaje de telemetria
+/// `{"type":"frame",...}` se publica a 30fps y no tiene track_id/zone_id/
+/// command. Si compartiera el socket de alertas, `traducir_evento` lo
+/// interpretaria como una alerta rota (fallback a track_id=0,
+/// action="desconocido") 30 veces por segundo, saturando /incidents y el
+/// WebSocket del dashboard con basura.
+pub const VORTEX_TELEMETRY_BIND_ADDR: &str = "tcp://*:5560";
 
 /// Traduce el JSON crudo que emite `vortex::pipeline::build_event_json`
 /// (`{"track_id", "zone_id", "command", "timestamp_ms"}`) al formato de
@@ -54,61 +64,77 @@ fn traducir_evento(raw: &Value, zones_path: &Path) -> Value {
 /// y por cada evento recibido: lo traduce, lo publica al broadcast de
 /// WebSocket y lo guarda en el ring buffer de incidentes.
 pub fn spawn(bind_addr: String, zones_path: PathBuf, ws_tx: broadcast::Sender<String>, state: AppState) {
+    run_pull_loop(bind_addr, "eventos", move |raw_json| match serde_json::from_str::<Value>(&raw_json) {
+        Ok(raw) => {
+            let evento = traducir_evento(&raw, &zones_path);
+            let evento_str = evento.to_string();
+
+            // Nadie conectado al WebSocket ahora: no es un error, solo "sin
+            // suscriptores" (broadcast::Sender::send falla si el canal no
+            // tiene receptores vivos).
+            let _ = ws_tx.send(evento_str);
+            state.push_incident(evento);
+        }
+        Err(err) => {
+            tracing::warn!(%err, "evento de VORTEX con JSON invalido, se descarta");
+        }
+    });
+}
+
+/// Bindea el PULL de telemetria (`{"type":"frame",...}`) y retransmite cada
+/// mensaje TAL CUAL al broadcast de WebSocket: VORTEX ya lo emite en el
+/// formato que espera el dashboard, no hace falta traducirlo ni tocar el
+/// ring buffer de incidentes (esto no es una alerta).
+pub fn spawn_telemetry(bind_addr: String, ws_tx: broadcast::Sender<String>) {
+    run_pull_loop(bind_addr, "telemetria", move |raw_json| {
+        let _ = ws_tx.send(raw_json);
+    });
+}
+
+/// Skeleton compartido: bindea un PULL, y por cada mensaje recibido llama a
+/// `on_message`. Reintentos con backoff en vez de matar el hilo ante un
+/// error de ZeroMQ (EINTR, una reconexion momentanea, etc.): el receptor
+/// nunca debe quedar sordo en silencio mientras la API HTTP sigue
+/// respondiendo 200 como si todo estuviera bien.
+fn run_pull_loop(bind_addr: String, etiqueta: &'static str, mut on_message: impl FnMut(String) + Send + 'static) {
     std::thread::spawn(move || {
         let ctx = zmq::Context::new();
         let socket = match ctx.socket(zmq::PULL) {
             Ok(socket) => socket,
             Err(err) => {
-                tracing::error!(%err, "no se pudo crear el socket ZeroMQ PULL de eventos");
+                tracing::error!(%err, etiqueta, "no se pudo crear el socket ZeroMQ PULL");
                 return;
             }
         };
         if let Err(err) = socket.bind(&bind_addr) {
-            tracing::error!(%err, addr = %bind_addr, "no se pudo bindear el socket ZeroMQ PULL de eventos");
+            tracing::error!(%err, addr = %bind_addr, etiqueta, "no se pudo bindear el socket ZeroMQ PULL");
             return;
         }
-        tracing::info!(addr = %bind_addr, "escuchando eventos de VORTEX por ZeroMQ");
+        tracing::info!(addr = %bind_addr, etiqueta, "escuchando por ZeroMQ");
 
-        // Reintentos con backoff en vez de matar el hilo: un error de ZeroMQ
-        // (EINTR, una reconexion momentanea, etc.) no debe dejar a PULSE
-        // sordo para siempre mientras la API HTTP sigue respondiendo 200
-        // como si todo estuviera bien. `fallos_consecutivos` solo se
-        // resetea con una recepcion exitosa (payload valido o no).
+        // `fallos_consecutivos` solo se resetea con una recepcion exitosa
+        // (payload valido o no); solo errores del propio socket cuentan.
         let mut fallos_consecutivos: u32 = 0;
 
         loop {
             match socket.recv_string(0) {
                 Ok(Ok(raw_json)) => {
                     fallos_consecutivos = 0;
-                    match serde_json::from_str::<Value>(&raw_json) {
-                        Ok(raw) => {
-                            let evento = traducir_evento(&raw, &zones_path);
-                            let evento_str = evento.to_string();
-
-                            // Nadie conectado al WebSocket ahora: no es un
-                            // error, solo "sin suscriptores" (broadcast::
-                            // Sender::send falla si el canal no tiene
-                            // receptores vivos).
-                            let _ = ws_tx.send(evento_str);
-                            state.push_incident(evento);
-                        }
-                        Err(err) => {
-                            tracing::warn!(%err, "evento de VORTEX con JSON invalido, se descarta");
-                        }
-                    }
+                    on_message(raw_json);
                 }
                 Ok(Err(_)) => {
                     fallos_consecutivos = 0;
-                    tracing::warn!("evento de VORTEX no es UTF-8 valido, se descarta");
+                    tracing::warn!(etiqueta, "mensaje de VORTEX no es UTF-8 valido, se descarta");
                 }
                 Err(err) => {
                     fallos_consecutivos = fallos_consecutivos.saturating_add(1);
                     let espera = backoff(fallos_consecutivos);
                     tracing::error!(
                         %err,
+                        etiqueta,
                         intento = fallos_consecutivos,
                         espera_ms = espera.as_millis() as u64,
-                        "error recibiendo del socket ZeroMQ de eventos, reintentando (el receptor sigue vivo)"
+                        "error recibiendo del socket ZeroMQ, reintentando (el receptor sigue vivo)"
                     );
                     std::thread::sleep(espera);
                 }
