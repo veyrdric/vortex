@@ -1,0 +1,28 @@
+[package]
+name = "pulse"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# Tipos compartidos del proyecto (ZonaDeRiesgo, NivelDeRiesgo)
+common = { path = "../common" }
+
+axum = { version = "0.7", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.5", features = ["cors"] }
+
+# Binding a libzmq: suscriptor de eventos de VORTEX
+zmq = "0.10"
+
+# Serializacion JSON de la API REST y los mensajes de WebSocket
+serde_json = "1.0"
+
+# Lectura/escritura de config/zones.toml y config/rules.toml
+toml = "0.8"
+
+# Cliente HTTP para el proxy hacia el servidor de control de vision-mock
+reqwest = { version = "0.12", features = ["json"] }
+
+# Logging (nunca println! en codigo de produccion)
+tracing = "0.1"
+tracing-subscriber = "0.3"

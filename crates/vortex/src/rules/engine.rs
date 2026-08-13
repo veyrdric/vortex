@@ -18,6 +18,10 @@ struct Rule {
     class: EntityClass,
     zone_risk: NivelDeRiesgo,
     command: Option<Command>,
+    /// Permite desactivar una regla en caliente (ej. desde el dashboard
+    /// PULSE) sin borrarla del archivo. Default `true` si el campo falta,
+    /// para no romper configs viejas que no lo tenian.
+    activa: bool,
 }
 
 /// Motor de reglas: mapea (clase de deteccion, nivel de riesgo de la zona)
@@ -66,7 +70,7 @@ impl RuleEngine {
         let command = self
             .rules
             .iter()
-            .find(|rule| rule.class == entity.class && rule.zone_risk == zone.riesgo)
+            .find(|rule| rule.activa && rule.class == entity.class && rule.zone_risk == zone.riesgo)
             .and_then(|rule| rule.command)?;
 
         match (command, entity.state) {
@@ -89,6 +93,9 @@ impl RuleEngine {
 }
 
 fn parse_rule(value: &toml::Value) -> Result<Rule, String> {
+    // "nombre" (identificador para PUT /rules/:nombre en PULSE) es ignorado
+    // aca a proposito: vortex solo necesita evaluar reglas por class+zona,
+    // no identificarlas por nombre. Se tolera que este presente en el TOML.
     let class_str = value
         .get("class")
         .and_then(|v| v.as_str())
@@ -98,11 +105,14 @@ fn parse_rule(value: &toml::Value) -> Result<Rule, String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| "regla invalida: falta 'zona_riesgo'".to_string())?;
     let comando_str = value.get("comando").and_then(|v| v.as_str());
+    // Default true si falta: no romper configs viejas sin este campo.
+    let activa = value.get("activa").and_then(|v| v.as_bool()).unwrap_or(true);
 
     Ok(Rule {
         class: parse_entity_class(class_str)?,
         zone_risk: parse_nivel_de_riesgo(zona_str)?,
         command: parse_command(comando_str)?,
+        activa,
     })
 }
 
@@ -141,19 +151,25 @@ mod tests {
 
     const TEST_RULES_TOML: &str = r#"
         [[rules]]
+        nombre = "no_helmet_rojo"
         class = "no_helmet"
         zona_riesgo = "rojo"
         comando = "emergency_stop"
+        activa = true
 
         [[rules]]
+        nombre = "helmet_rojo"
         class = "helmet"
         zona_riesgo = "rojo"
         comando = "ninguno"
+        activa = true
 
         [[rules]]
+        nombre = "person_amarillo"
         class = "person"
         zona_riesgo = "amarillo"
         comando = "warning"
+        activa = true
     "#;
 
     fn zone(riesgo: NivelDeRiesgo) -> ZonaDeRiesgo {
@@ -260,6 +276,56 @@ mod tests {
         let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Amarillo));
 
         assert_eq!(command, None);
+    }
+
+    #[test]
+    fn inactive_rule_never_authorizes_a_command_even_if_fsm_matured() {
+        const RULES_WITH_INACTIVE: &str = r#"
+            [[rules]]
+            nombre = "no_helmet_rojo"
+            class = "no_helmet"
+            zona_riesgo = "rojo"
+            comando = "emergency_stop"
+            activa = false
+        "#;
+        let engine = RuleEngine::from_toml_str(RULES_WITH_INACTIVE).expect("valid rules");
+        let mut entity = TrackedEntity::new(1, EntityClass::NoHelmet);
+        entity.state = RiskState::EmergencyStop {
+            zone_id: 1,
+            triggered_at_ms: 1000,
+        };
+
+        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+
+        assert_eq!(
+            command, None,
+            "una regla desactivada nunca debe autorizar un comando, aunque la FSM ya haya madurado"
+        );
+    }
+
+    #[test]
+    fn rule_without_activa_field_defaults_to_active() {
+        const RULES_WITHOUT_ACTIVA_FIELD: &str = r#"
+            [[rules]]
+            nombre = "no_helmet_rojo"
+            class = "no_helmet"
+            zona_riesgo = "rojo"
+            comando = "emergency_stop"
+        "#;
+        let engine = RuleEngine::from_toml_str(RULES_WITHOUT_ACTIVA_FIELD).expect("valid rules");
+        let mut entity = TrackedEntity::new(1, EntityClass::NoHelmet);
+        entity.state = RiskState::EmergencyStop {
+            zone_id: 1,
+            triggered_at_ms: 1000,
+        };
+
+        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+
+        assert_eq!(
+            command,
+            Some(Command::EmergencyStop),
+            "sin el campo 'activa' en el TOML, la regla debe comportarse como activa (default true)"
+        );
     }
 
     #[test]

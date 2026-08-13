@@ -1,25 +1,28 @@
 # Motor de reglas: mapea clase de deteccion + nivel de riesgo de zona -> comando.
 # Ver crates/vortex/src/rules/engine.rs.
 #
-# NOTA: el campo "activa" (para desactivar reglas en caliente sin borrarlas)
-# todavia NO existe aca a proposito. rules::engine::RuleEngine no lo procesa
-# todavia, y esta sesion tiene prohibido tocar archivos .rs. Agregar el campo
-# sin que el parser lo lea crearia un "boton sin cable": un operador podria
-# creer que desactivo una regla via hot-reload cuando en realidad el motor
-# la sigue evaluando igual. Se agrega en la misma tarea que conecte el campo
-# en rules::engine::RuleEngine::evaluate().
+# "activa" permite desactivar una regla en caliente (via hot-reload, ej. desde
+# el dashboard PULSE) sin borrarla del archivo. vortex::rules::engine::RuleEngine
+# ya la lee y respeta: una regla con activa=false nunca autoriza un comando,
+# sin importar que la FSM haya madurado.
 
 [[rules]]
+nombre = "no_helmet_rojo_emergency"
 class = "no_helmet"
 zona_riesgo = "rojo"
 comando = "emergency_stop"
+activa = true
 
 [[rules]]
+nombre = "no_vest_rojo_emergency"
 class = "no_vest"
 zona_riesgo = "rojo"
 comando = "emergency_stop"
+activa = true
 
 [[rules]]
+nombre = "person_amarillo_warning"
 class = "person"
 zona_riesgo = "amarillo"
 comando = "warning"
+activa = true
