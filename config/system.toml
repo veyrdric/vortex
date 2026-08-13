@@ -1,0 +1,7 @@
+# Configuracion general del sistema VORTEX.
+
+zmq_input = "ipc:///tmp/vortex.sock"
+zmq_pulse = "ipc:///tmp/pulse.sock"
+zmq_blackbox = "ipc:///tmp/blackbox.sock"
+log_level = "info"
+entity_timeout_ms = 2000

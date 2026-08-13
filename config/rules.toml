@@ -1,38 +1,28 @@
 # Motor de reglas: mapea clase de deteccion + nivel de riesgo de zona -> comando.
-# "comando" ausente o "ninguno" significa que la regla no dispara ninguna accion.
 # Ver crates/vortex/src/rules/engine.rs.
+#
+# "activa" permite desactivar una regla en caliente (via hot-reload, ej. desde
+# el dashboard PULSE) sin borrarla del archivo. vortex::rules::engine::RuleEngine
+# ya la lee y respeta: una regla con activa=false nunca autoriza un comando,
+# sin importar que la FSM haya madurado.
 
 [[rules]]
+nombre = "no_helmet_rojo_emergency"
 class = "no_helmet"
 zona_riesgo = "rojo"
 comando = "emergency_stop"
+activa = true
 
 [[rules]]
-class = "no_helmet"
-zona_riesgo = "amarillo"
-comando = "warning"
-
-[[rules]]
-class = "helmet"
-zona_riesgo = "rojo"
-comando = "ninguno"
-
-[[rules]]
-class = "person"
-zona_riesgo = "amarillo"
-comando = "warning"
-
-[[rules]]
-class = "person"
-zona_riesgo = "rojo"
-comando = "emergency_stop"
-
-[[rules]]
+nombre = "no_vest_rojo_emergency"
 class = "no_vest"
 zona_riesgo = "rojo"
 comando = "emergency_stop"
+activa = true
 
 [[rules]]
-class = "no_vest"
+nombre = "person_amarillo_warning"
+class = "person"
 zona_riesgo = "amarillo"
 comando = "warning"
+activa = true

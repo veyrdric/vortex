@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/common",
+    "crates/pulse",
     "crates/vortex",
     "tools/vision-mock",
 ]

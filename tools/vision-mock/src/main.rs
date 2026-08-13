@@ -13,18 +13,32 @@
 //! Producción:  Python  --PUSH-CONNECT-->  VORTEX (PULL-BIND)
 //! Desarrollo:  Mock    --PUSH-BIND-->     VORTEX (PULL-CONNECT)  ← este archivo
 //!
+//! ## Control en caliente vía HTTP
+//!
+//! Además del socket ZeroMQ, el mock levanta un servidor HTTP (axum) en
+//! `0.0.0.0:3001` que permite cambiar el escenario activo sin reiniciar
+//! el proceso — pensado para que el dashboard PULSE controle la demo:
+//!
+//! ```text
+//! GET  /scenario         -> {"scenario": "intruder", "active": true}
+//! POST /scenario         body: {"scenario": "compliant"}
+//! POST /scenario/stop    -> detiene el envio de detecciones (silencio total)
+//! ```
+//!
+//! El escenario activo (`Arc<RwLock<Scenario>>`) se comparte entre el hilo
+//! que envía frames por ZeroMQ y el servidor HTTP.
+//!
 //! ## Uso
 //!
 //! ```bash
 //! # Instalar dependencia del sistema (una sola vez):
 //! sudo apt install libzmq3-dev
 //!
-//! # Escenarios disponibles:
+//! # Escenario inicial opcional (despues se puede cambiar via HTTP):
 //! cargo run -p vision-mock                      # intruder (por defecto)
-//! cargo run -p vision-mock -- intruder          # persona sin casco entra a zona → ALARMA
-//! cargo run -p vision-mock -- compliant         # persona con casco → sin alarma
-//! cargo run -p vision-mock -- flickering        # detección breve → prueba histéresis
-//! cargo run -p vision-mock -- stress            # 20 entidades simultáneas → prueba rendimiento
+//! cargo run -p vision-mock -- compliant
+//! cargo run -p vision-mock -- flickering
+//! cargo run -p vision-mock -- stress
 //! ```
 //!
 //! ## Zona de riesgo simulada (en píxeles para frame 1920x1080)
@@ -34,8 +48,16 @@
 //! Esta coincide con la zona que debe estar definida en config/zones.toml.
 
 use std::io::Write;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde_json::{json, Value};
 
 use common::detection::{Detection, Frame};
 
@@ -48,6 +70,9 @@ const SOCKET_ADDR: &str = "tcp://*:5557";
 /// Dirección que VORTEX usa para conectarse (espejo de SOCKET_ADDR)
 const VORTEX_CONNECT_ADDR: &str = "tcp://localhost:5557";
 
+/// Dirección donde escucha el servidor HTTP de control de escenarios.
+const HTTP_ADDR: &str = "0.0.0.0:3001";
+
 const FPS: u64 = 30;
 const FRAME_WIDTH: u32 = 1920;
 const FRAME_HEIGHT: u32 = 1080;
@@ -59,6 +84,57 @@ const ZONE_X_MIN: f64 = 700.0;
 const ZONE_X_MAX: f64 = 1200.0;
 const ZONE_Y_MIN: f64 = 250.0;
 const ZONE_Y_MAX: f64 = 750.0;
+
+// ─── ESCENARIO ACTIVO (compartido entre el hilo ZeroMQ y el servidor HTTP) ───
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Intruder,
+    Compliant,
+    Flickering,
+    Stress,
+    Stopped,
+}
+
+impl Scenario {
+    fn from_str_opt(s: &str) -> Option<Self> {
+        match s {
+            "intruder" => Some(Scenario::Intruder),
+            "compliant" => Some(Scenario::Compliant),
+            "flickering" => Some(Scenario::Flickering),
+            "stress" => Some(Scenario::Stress),
+            "stop" => Some(Scenario::Stopped),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> &'static str {
+        match self {
+            Scenario::Intruder => "intruder",
+            Scenario::Compliant => "compliant",
+            Scenario::Flickering => "flickering",
+            Scenario::Stress => "stress",
+            Scenario::Stopped => "stop",
+        }
+    }
+}
+
+/// Lee el escenario activo. Si el lock esta envenenado (un hilo paniqueo
+/// mientras lo tenia tomado), recupera el valor igual en vez de propagar
+/// el panic — este mock nunca debe caerse por eso.
+fn read_scenario(lock: &RwLock<Scenario>) -> Scenario {
+    match lock.read() {
+        Ok(guard) => *guard,
+        Err(poisoned) => *poisoned.into_inner(),
+    }
+}
+
+fn write_scenario(lock: &RwLock<Scenario>, value: Scenario) {
+    match lock.write() {
+        Ok(mut guard) => *guard = value,
+        Err(poisoned) => *poisoned.into_inner() = value,
+    }
+}
 
 // ─── ENTIDAD SIMULADA ────────────────────────────────────────────────────────
 
@@ -146,28 +222,102 @@ impl Entidad {
             bbox: [self.x, self.y, self.x + self.bbox_w, self.y + self.bbox_h],
         }
     }
+}
 
-    /// Centro horizontal del bbox (para determinar si está en zona)
-    fn centro_x(&self) -> f64 {
-        self.x + self.bbox_w / 2.0
+// ─── ESTADO DE SIMULACION (steppable, un tick por frame) ─────────────────────
+
+/// Mantiene el estado persistente de los 4 escenarios simultaneamente, para
+/// que cambiar de escenario via HTTP no reinicie la posicion de los demas.
+/// Cada llamada a `tick` avanza SOLO el escenario actualmente activo.
+struct SimulationState {
+    intruder: Entidad,
+    compliant: Entidad,
+    flickering: Entidad,
+    flickering_ciclo: u64,
+    stress: Vec<Entidad>,
+}
+
+impl SimulationState {
+    fn new() -> Self {
+        Self {
+            intruder: Entidad::sin_casco(1, 100.0, 400.0, 6.0),
+            compliant: Entidad::con_casco(1, 100.0, 400.0, 6.0),
+            flickering: Entidad::sin_casco(1, 920.0, 400.0, 0.0),
+            flickering_ciclo: 0,
+            stress: construir_entidades_stress(),
+        }
     }
 
-    /// Pie de la persona (punto inferior central del bbox)
-    fn pie_y(&self) -> f64 {
-        self.y + self.bbox_h
+    /// Avanza un frame del escenario activo y devuelve las detecciones a
+    /// enviar (puede ser una lista vacia: flickering "invisible" o Stopped).
+    fn tick(&mut self, activo: Scenario) -> Vec<Detection> {
+        match activo {
+            Scenario::Stopped => Vec::new(),
+            Scenario::Intruder => step_trayectoria_lineal(&mut self.intruder),
+            Scenario::Compliant => step_trayectoria_lineal(&mut self.compliant),
+            Scenario::Flickering => step_flickering(&mut self.flickering, &mut self.flickering_ciclo),
+            Scenario::Stress => step_stress(&mut self.stress),
+        }
     }
+}
 
-    /// Verifica si la entidad está dentro de la zona de riesgo simulada
-    fn esta_en_zona(&self) -> bool {
-        let cx = self.centro_x();
-        let py = self.pie_y();
-        cx >= ZONE_X_MIN && cx <= ZONE_X_MAX && py >= ZONE_Y_MIN && py <= ZONE_Y_MAX
+/// INTRUDER / COMPLIANT — trayectoria: izquierda (x=100) -> derecha (x=1400),
+/// pasando por la zona de riesgo, con reinicio al llegar al borde derecho.
+fn step_trayectoria_lineal(entidad: &mut Entidad) -> Vec<Detection> {
+    entidad.actualizar();
+    if entidad.x > 1400.0 {
+        entidad.x = 100.0;
     }
+    vec![entidad.a_detection()]
+}
 
-    /// Indica si esta clase debería disparar una alarma
-    fn es_peligrosa(&self) -> bool {
-        matches!(self.class_name, "no_helmet" | "no_vest")
+/// FLICKERING — Persona sin casco aparece brevemente en zona (< tiempo_limite_ms).
+/// Ciclo: 8 frames visible (≈267ms a 30fps) + 45 frames invisible = 53 frames.
+/// Prueba de histéresis: con tiempo_limite_ms=500 en rules.toml, VORTEX NO
+/// debe disparar alarma.
+fn step_flickering(entidad: &mut Entidad, ciclo: &mut u64) -> Vec<Detection> {
+    const FRAMES_VISIBLE: u64 = 8;
+    const FRAMES_CICLO: u64 = 53;
+
+    let en_ciclo = *ciclo % FRAMES_CICLO;
+    let visible = en_ciclo < FRAMES_VISIBLE;
+    *ciclo += 1;
+
+    if visible {
+        vec![entidad.a_detection()]
+    } else {
+        Vec::new()
     }
+}
+
+/// STRESS — 20 entidades simultáneas con distintos niveles de EPP.
+fn step_stress(entidades: &mut [Entidad]) -> Vec<Detection> {
+    for entidad in entidades.iter_mut() {
+        entidad.actualizar();
+        if entidad.x > 1500.0 {
+            entidad.x = 0.0;
+        }
+    }
+    entidades.iter().map(Entidad::a_detection).collect()
+}
+
+/// Mix inicial de STRESS: 10 sin casco, 5 con casco, 5 sin chaleco.
+fn construir_entidades_stress() -> Vec<Entidad> {
+    (0u64..20)
+        .map(|i| {
+            let y = 200.0 + (i as f64 * 40.0);
+            let x_inicio = 50.0 + (i as f64 * 60.0) % 500.0;
+            let velocidad = 3.0 + (i as f64 * 0.4);
+
+            if i < 10 {
+                Entidad::sin_casco(i + 1, x_inicio, y, velocidad)
+            } else if i < 15 {
+                Entidad::con_casco(i + 1, x_inicio, y, velocidad)
+            } else {
+                Entidad::sin_chaleco(i + 1, x_inicio, y, velocidad)
+            }
+        })
+        .collect()
 }
 
 // ─── HELPERS ─────────────────────────────────────────────────────────────────
@@ -176,16 +326,16 @@ impl Entidad {
 fn timestamp_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .expect("El reloj del sistema no puede estar antes de 1970")
-        .as_millis() as u64
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// Pseudo-ruido mínimo para variar la confianza entre frames (sin deps externos)
 fn tiny_noise() -> f32 {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .subsec_nanos();
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
     ((nanos % 200) as f32 - 100.0) / 1000.0
 }
 
@@ -210,325 +360,259 @@ fn enviar_frame(socket: &zmq::Socket, frame_id: u64, detections: Vec<Detection>)
     }
 }
 
-// ─── BANNER ──────────────────────────────────────────────────────────────────
+fn detection_en_zona(d: &Detection) -> bool {
+    let cx = (d.bbox[0] + d.bbox[2]) / 2.0;
+    let py = d.bbox[3];
+    cx >= ZONE_X_MIN && cx <= ZONE_X_MAX && py >= ZONE_Y_MIN && py <= ZONE_Y_MAX
+}
 
-fn imprimir_banner(scenario: &str) {
+fn imprimir_banner(scenario_inicial: Scenario) {
     println!("\n\x1b[1;36m╔══════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[1;36m║     VISION MOCK  —  Simulador de Pipeline    ║\x1b[0m");
     println!("\x1b[1;36m╚══════════════════════════════════════════════╝\x1b[0m");
-    println!("  Escenario  : \x1b[1;33m{}\x1b[0m", scenario);
-    println!("  Socket     : \x1b[1;33m{}\x1b[0m", SOCKET_ADDR);
-    println!("  VORTEX en  : \x1b[1;33m{}\x1b[0m", VORTEX_CONNECT_ADDR);
-    println!("  FPS        : \x1b[1;33m{}\x1b[0m", FPS);
-    println!("  Resolución : \x1b[1;33m{}x{}\x1b[0m", FRAME_WIDTH, FRAME_HEIGHT);
+    println!("  Escenario inicial : \x1b[1;33m{}\x1b[0m", scenario_inicial.as_str());
+    println!("  Socket ZeroMQ     : \x1b[1;33m{}\x1b[0m", SOCKET_ADDR);
+    println!("  VORTEX en         : \x1b[1;33m{}\x1b[0m", VORTEX_CONNECT_ADDR);
+    println!("  Control HTTP      : \x1b[1;33mhttp://{}\x1b[0m", HTTP_ADDR);
+    println!("  FPS               : \x1b[1;33m{}\x1b[0m", FPS);
     println!();
-    println!("  Zona de riesgo simulada (píxeles):");
-    println!(
-        "  X: {:.0}–{:.0}   Y: {:.0}–{:.0}",
-        ZONE_X_MIN, ZONE_X_MAX, ZONE_Y_MIN, ZONE_Y_MAX
-    );
+    println!("  Endpoints de control:");
+    println!("    GET  /scenario       -> escenario activo");
+    println!("    POST /scenario       body: {{\"scenario\": \"intruder\"|\"compliant\"|\"flickering\"|\"stress\"|\"stop\"}}");
+    println!("    POST /scenario/stop  -> silencio total (sin enviar detecciones)");
     println!();
-    println!(
-        "  \x1b[1;90mRecordatorio: VORTEX debe conectarse a {}\x1b[0m",
-        VORTEX_CONNECT_ADDR
-    );
     println!("  \x1b[1;90mPresioná Ctrl+C para detener.\x1b[0m");
     println!("\x1b[1;90m  ──────────────────────────────────────────────\x1b[0m\n");
 }
 
-/// Imprime el estado de una entidad en una línea con colores
-fn imprimir_entidad(frame_id: u64, entidad: &Entidad) {
-    let en_zona = entidad.esta_en_zona();
-    let zona_str = if en_zona {
-        "\x1b[1;31m[EN ZONA ⚠]\x1b[0m"
+/// Imprime el estado del frame actual en una sola línea (se sobreescribe).
+fn imprimir_estado(frame_id: u64, activo: Scenario, detections: &[Detection]) {
+    if activo == Scenario::Stopped {
+        print!("\r  frame:{:>6} | \x1b[1;90m[STOPPED — sin envio de detecciones]\x1b[0m                    ", frame_id);
     } else {
-        "\x1b[1;32m[fuera]     \x1b[0m"
-    };
-
-    let clase_color = if entidad.es_peligrosa() {
-        "\x1b[1;31m"
-    } else {
-        "\x1b[1;32m"
-    };
-
-    println!(
-        "  frame:{:>5} | id:{:>2} | {}{:<10}\x1b[0m | x:{:>6.0} y:{:>6.0} | {}",
-        frame_id,
-        entidad.track_id,
-        clase_color,
-        entidad.class_name,
-        entidad.centro_x(),
-        entidad.pie_y(),
-        zona_str,
-    );
-}
-
-// ─── ESCENARIOS ──────────────────────────────────────────────────────────────
-
-/// INTRUDER — Persona sin casco entra a zona de riesgo.
-///
-/// Trayectoria: izquierda (x=100) → derecha (x=1400), pasando por la zona.
-/// Comportamiento esperado en VORTEX:
-///   - Frames 0-32   → Fuera de zona → estado SAFE
-///   - Frames 32-82  → En zona → APPROACHING → WARNING (si dwell > tiempo_limite_ms)
-///   - Frames 82-99  → Sigue en zona → CRITICAL → EMERGENCY_STOP
-///   - Frames 99-117 → Sale de zona → reset a SAFE
-fn escenario_intruder(socket: &zmq::Socket) {
-    println!("\x1b[1;31m► INTRUDER\x1b[0m: Persona SIN casco entra a zona de riesgo.");
-    println!("  Esperá CRITICAL/EMERGENCY_STOP cuando entre a la zona.\n");
-
-    let frame_duration = Duration::from_millis(1000 / FPS);
-    let mut frame_id: u64 = 0;
-
-    // Velocidad: 6 px/frame a 30fps = 180 px/s
-    // Recorre 1300px en ~7.2 segundos (de x=100 a x=1400)
-    let mut entidad = Entidad::sin_casco(1, 100.0, 400.0, 6.0);
-
-    loop {
-        entidad.actualizar();
-
-        // Al salir por la derecha, reinicia desde la izquierda
-        if entidad.x > 1400.0 {
-            entidad.x = 100.0;
-            println!("\n  \x1b[1;90m[Ciclo completado — reiniciando en 2s]\x1b[0m\n");
-            thread::sleep(Duration::from_secs(2));
-        }
-
-        let enviado = enviar_frame(socket, frame_id, vec![entidad.a_detection()]);
-        if !enviado && frame_id == 0 {
-            println!("  \x1b[1;33m⚠ Ningún receptor conectado aún (normal si VORTEX no está corriendo)\x1b[0m");
-        }
-
-        imprimir_entidad(frame_id, &entidad);
-
-        frame_id += 1;
-        thread::sleep(frame_duration);
-    }
-}
-
-/// COMPLIANT — Persona CON casco recorre la misma trayectoria.
-///
-/// Comportamiento esperado: VORTEX nunca dispara alarma.
-fn escenario_compliant(socket: &zmq::Socket) {
-    println!("\x1b[1;32m► COMPLIANT\x1b[0m: Persona CON casco recorre la zona.");
-    println!("  VORTEX NO debe disparar ninguna alarma.\n");
-
-    let frame_duration = Duration::from_millis(1000 / FPS);
-    let mut frame_id: u64 = 0;
-    let mut entidad = Entidad::con_casco(1, 100.0, 400.0, 6.0);
-
-    loop {
-        entidad.actualizar();
-
-        if entidad.x > 1400.0 {
-            entidad.x = 100.0;
-            println!("\n  \x1b[1;90m[Ciclo completado — reiniciando en 2s]\x1b[0m\n");
-            thread::sleep(Duration::from_secs(2));
-        }
-
-        enviar_frame(socket, frame_id, vec![entidad.a_detection()]);
-        imprimir_entidad(frame_id, &entidad);
-
-        frame_id += 1;
-        thread::sleep(frame_duration);
-    }
-}
-
-/// FLICKERING — Persona sin casco aparece brevemente en zona (< tiempo_limite_ms).
-///
-/// Ciclo: 8 frames visible (≈267ms a 30fps) → 45 frames invisible → repite.
-/// Si tiempo_limite_ms = 500ms en la regla, VORTEX NO debe disparar (histéresis).
-/// Este escenario VALIDA que la histéresis funciona correctamente.
-fn escenario_flickering(socket: &zmq::Socket) {
-    println!("\x1b[1;35m► FLICKERING\x1b[0m: Prueba de histéresis.");
-    println!("  Persona sin casco aparece ~267ms en zona, luego desaparece 1.5s.");
-    println!("  Con tiempo_limite_ms=500 en rules.toml → NO debe alarmar.\n");
-
-    let frame_duration = Duration::from_millis(1000 / FPS);
-    let mut frame_id: u64 = 0;
-    let mut ciclo: u64 = 0;
-
-    // Persona posicionada dentro de la zona
-    let entidad = Entidad::sin_casco(1, 920.0, 400.0, 0.0);
-
-    // Ciclo: 8 frames visible + 45 frames invisible = 53 frames total (≈1.77s por ciclo)
-    const FRAMES_VISIBLE: u64 = 8;
-    const FRAMES_CICLO: u64 = 53;
-
-    loop {
-        let en_ciclo = ciclo % FRAMES_CICLO;
-        let visible = en_ciclo < FRAMES_VISIBLE;
-
-        let detections = if visible {
-            vec![entidad.a_detection()]
+        let en_zona = detections.iter().filter(|d| detection_en_zona(d)).count();
+        let zona_str = if en_zona > 0 {
+            "\x1b[1;31m[EN ZONA ⚠]\x1b[0m"
         } else {
-            vec![] // Frame vacío: ByteTrack perdió la detección
+            "\x1b[1;32m[fuera]     \x1b[0m"
         };
-
-        enviar_frame(socket, frame_id, detections);
-
-        // Output en una sola línea que se sobreescribe
-        if visible {
-            print!(
-                "\r  frame:{:>5} | \x1b[1;31mno_helmet VISIBLE [{:>2}/{:>2}]\x1b[0m | ciclo:{}    ",
-                frame_id, en_ciclo + 1, FRAMES_VISIBLE, ciclo / FRAMES_CICLO
-            );
-        } else {
-            print!(
-                "\r  frame:{:>5} | \x1b[1;90m[invisible  {:.0}ms restantes]\x1b[0m          | ciclo:{}    ",
-                frame_id,
-                (FRAMES_CICLO - en_ciclo) as f64 * (1000.0 / FPS as f64),
-                ciclo / FRAMES_CICLO,
-            );
-        }
-        std::io::stdout().flush().ok();
-
-        frame_id += 1;
-        ciclo += 1;
-        thread::sleep(frame_duration);
-    }
-}
-
-/// STRESS — 20 entidades simultáneas con distintos niveles de EPP.
-///
-/// Mix: 10 sin casco, 5 con casco, 5 sin chaleco.
-/// Mide la latencia real de serialización JSON + envío ZeroMQ por frame.
-/// Cuando VORTEX esté conectado, esta latencia más la de VORTEX = latencia total.
-/// Objetivo del mock: < 500μs por frame. Objetivo de VORTEX: < 20μs de procesamiento.
-fn escenario_stress(socket: &zmq::Socket) {
-    println!("\x1b[1;31m► STRESS\x1b[0m: 20 entidades simultáneas + medición de latencia.");
-    println!("  Mix: 10 sin casco | 5 con casco | 5 sin chaleco.");
-    println!();
-    println!("  \x1b[1;33mColumnas:\x1b[0m frame | dets | en zona | peligrosas | latencia_frame | promedio");
-    println!("  \x1b[1;90mLatencia = tiempo de serializar JSON + enviar por ZeroMQ (no incluye VORTEX aún)\x1b[0m\n");
-
-    let frame_duration = Duration::from_millis(1000 / FPS);
-    let mut frame_id: u64 = 0;
-
-    // Acumulador para calcular latencia promedio (ventana deslizante de 30 frames)
-    let mut latencias_us: Vec<u64> = Vec::with_capacity(30);
-
-    // Generar 20 entidades con distintas posiciones y velocidades
-    let mut entidades: Vec<Entidad> = (0u64..20)
-        .map(|i| {
-            let y = 200.0 + (i as f64 * 40.0);
-            let x_inicio = 50.0 + (i as f64 * 60.0) % 500.0;
-            let velocidad = 3.0 + (i as f64 * 0.4);
-
-            if i < 10 {
-                Entidad::sin_casco(i + 1, x_inicio, y, velocidad)
-            } else if i < 15 {
-                Entidad::con_casco(i + 1, x_inicio, y, velocidad)
-            } else {
-                Entidad::sin_chaleco(i + 1, x_inicio, y, velocidad)
-            }
-        })
-        .collect();
-
-    loop {
-        for entidad in entidades.iter_mut() {
-            entidad.actualizar();
-            if entidad.x > 1500.0 {
-                entidad.x = 0.0;
-            }
-        }
-
-        let detections: Vec<Detection> = entidades.iter().map(|e| e.a_detection()).collect();
-
-        // ── Medir latencia de serialización + envío ───────────────────────────
-        let t_inicio = std::time::Instant::now();
-        enviar_frame(socket, frame_id, detections);
-        let latencia_us = t_inicio.elapsed().as_micros() as u64;
-        // ─────────────────────────────────────────────────────────────────────
-
-        // Ventana deslizante de 30 frames para el promedio
-        if latencias_us.len() >= 30 {
-            latencias_us.remove(0);
-        }
-        latencias_us.push(latencia_us);
-        let promedio_us: u64 = latencias_us.iter().sum::<u64>() / latencias_us.len() as u64;
-
-        let en_zona = entidades.iter().filter(|e| e.esta_en_zona()).count();
-        let peligrosas = entidades
-            .iter()
-            .filter(|e| e.esta_en_zona() && e.es_peligrosa())
-            .count();
-
-        // Color de la latencia: verde < 200μs, amarillo < 1000μs, rojo >= 1000μs
-        let color_lat = if latencia_us < 200 {
-            "\x1b[1;32m"
-        } else if latencia_us < 1000 {
-            "\x1b[1;33m"
-        } else {
-            "\x1b[1;31m"
-        };
-
         print!(
-            "\r  frame:{:>5} | dets:{:>2} | zona:{} | \x1b[1;31m⚠:{}\x1b[0m | {}{}μs\x1b[0m | avg:{:>4}μs   ",
+            "\r  frame:{:>6} | escenario:\x1b[1;33m{:<10}\x1b[0m | dets:{:>2} | {}          ",
             frame_id,
-            entidades.len(),
-            en_zona,
-            peligrosas,
-            color_lat,
-            latencia_us,
-            promedio_us,
+            activo.as_str(),
+            detections.len(),
+            zona_str
         );
-        std::io::stdout().flush().ok();
-
-        // Cada 150 frames (≈5 segundos) imprime un resumen en nueva línea
-        if frame_id > 0 && frame_id % 150 == 0 {
-            let max_us = latencias_us.iter().copied().max().unwrap_or(0);
-            let min_us = latencias_us.iter().copied().min().unwrap_or(0);
-            println!(
-                "\n  \x1b[1;90m[Resumen últimos 30 frames] min:{}μs  avg:{}μs  max:{}μs\x1b[0m",
-                min_us, promedio_us, max_us
-            );
-        }
-
-        frame_id += 1;
-        thread::sleep(frame_duration);
     }
+    std::io::stdout().flush().ok();
 }
 
-// ─── MAIN ─────────────────────────────────────────────────────────────────────
+// ─── HILO ZEROMQ ─────────────────────────────────────────────────────────────
 
-fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let scenario = args.get(1).map(String::as_str).unwrap_or("intruder");
-
-    // ── Configurar ZeroMQ ────────────────────────────────────────────────────
+/// Bindea el socket PUSH y corre el loop de envio de frames para siempre,
+/// re-leyendo el escenario activo compartido en cada tick. Bloqueante a
+/// proposito (usa `thread::sleep` para el pacing de FPS): este es un hilo OS
+/// dedicado, no el hot path de decision de VORTEX, asi que no aplica la
+/// regla de "siempre tokio::time" del motor de produccion.
+fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>) {
     let ctx = zmq::Context::new();
-    let socket = ctx
-        .socket(zmq::PUSH)
-        .expect("No se pudo crear el socket ZeroMQ. ¿Está instalado libzmq?");
+    let socket = match ctx.socket(zmq::PUSH) {
+        Ok(socket) => socket,
+        Err(err) => {
+            eprintln!("\x1b[1;31m✗ No se pudo crear el socket ZeroMQ. ¿Está instalado libzmq? ({err})\x1b[0m");
+            std::process::exit(1);
+        }
+    };
 
     // High-water mark: si no hay receptor, bufferear hasta 1000 mensajes
     socket.set_sndhwm(1000).ok();
 
-    socket.bind(SOCKET_ADDR).unwrap_or_else(|e| {
-        eprintln!("\x1b[1;31m✗ Error al bindear en {}: {}\x1b[0m", SOCKET_ADDR, e);
+    if let Err(err) = socket.bind(SOCKET_ADDR) {
+        eprintln!("\x1b[1;31m✗ Error al bindear en {}: {}\x1b[0m", SOCKET_ADDR, err);
         eprintln!("  Posible causa: otro proceso ya está usando ese puerto.");
         eprintln!("  Intentá: lsof -i :5557");
         std::process::exit(1);
-    });
+    }
 
-    imprimir_banner(scenario);
+    let frame_duration = Duration::from_millis(1000 / FPS);
+    let mut sim = SimulationState::new();
+    let mut frame_id: u64 = 0;
+    let mut primer_envio_sin_receptor_avisado = false;
 
-    // ── Ejecutar escenario ───────────────────────────────────────────────────
-    match scenario {
-        "intruder"   => escenario_intruder(&socket),
-        "compliant"  => escenario_compliant(&socket),
-        "flickering" => escenario_flickering(&socket),
-        "stress"     => escenario_stress(&socket),
-        desconocido => {
-            eprintln!("\x1b[1;31m✗ Escenario desconocido: '{}'\x1b[0m", desconocido);
-            eprintln!();
-            eprintln!("  Opciones disponibles:");
-            eprintln!("    intruder   — Persona sin casco entra a zona (escenario principal)");
-            eprintln!("    compliant  — Persona con casco (no debe alarmar)");
-            eprintln!("    flickering — Detección breve (prueba histéresis de VORTEX)");
-            eprintln!("    stress     — 20 entidades (prueba rendimiento de VORTEX)");
+    loop {
+        let activo = read_scenario(&shared_scenario);
+        let detections = sim.tick(activo);
+
+        if activo != Scenario::Stopped {
+            let enviado = enviar_frame(&socket, frame_id, detections.clone());
+            if !enviado && !primer_envio_sin_receptor_avisado {
+                println!(
+                    "\n  \x1b[1;33m⚠ Ningún receptor conectado aún (normal si VORTEX no está corriendo)\x1b[0m"
+                );
+                primer_envio_sin_receptor_avisado = true;
+            }
+        }
+
+        imprimir_estado(frame_id, activo, &detections);
+
+        frame_id += 1;
+        thread::sleep(frame_duration);
+    }
+}
+
+// ─── SERVIDOR HTTP DE CONTROL ────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct AppState {
+    scenario: Arc<RwLock<Scenario>>,
+}
+
+fn scenario_status_json(activo: Scenario) -> Value {
+    json!({
+        "scenario": activo.as_str(),
+        "active": activo != Scenario::Stopped,
+    })
+}
+
+async fn get_scenario(State(state): State<AppState>) -> Json<Value> {
+    Json(scenario_status_json(read_scenario(&state.scenario)))
+}
+
+async fn set_scenario(State(state): State<AppState>, Json(body): Json<Value>) -> impl IntoResponse {
+    let Some(requested) = body
+        .get("scenario")
+        .and_then(Value::as_str)
+        .and_then(Scenario::from_str_opt)
+    else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "escenario invalido, esperaba uno de: intruder, compliant, flickering, stress, stop"})),
+        )
+            .into_response();
+    };
+
+    write_scenario(&state.scenario, requested);
+    (StatusCode::OK, Json(scenario_status_json(requested))).into_response()
+}
+
+async fn stop_scenario(State(state): State<AppState>) -> impl IntoResponse {
+    write_scenario(&state.scenario, Scenario::Stopped);
+    (StatusCode::OK, Json(scenario_status_json(Scenario::Stopped)))
+}
+
+// ─── MAIN ─────────────────────────────────────────────────────────────────────
+
+#[tokio::main]
+async fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let scenario_inicial = match args.get(1) {
+        Some(arg) => Scenario::from_str_opt(arg).unwrap_or_else(|| {
+            eprintln!(
+                "\x1b[1;33m⚠ Escenario desconocido: '{}', arrancando en 'intruder'\x1b[0m",
+                arg
+            );
+            Scenario::Intruder
+        }),
+        None => Scenario::Intruder,
+    };
+
+    let shared_scenario = Arc::new(RwLock::new(scenario_inicial));
+
+    imprimir_banner(scenario_inicial);
+
+    // El socket ZeroMQ es sincronico/bloqueante (bindings en C sobre libzmq)
+    // y corre para siempre: vive en su propio hilo OS, no en el executor de
+    // Tokio (que queda libre para el servidor HTTP).
+    let zmq_scenario = Arc::clone(&shared_scenario);
+    thread::spawn(move || run_zmq_loop(zmq_scenario));
+
+    let app_state = AppState {
+        scenario: shared_scenario,
+    };
+    let app = Router::new()
+        .route("/scenario", get(get_scenario).post(set_scenario))
+        .route("/scenario/stop", post(stop_scenario))
+        .with_state(app_state);
+
+    let listener = match tokio::net::TcpListener::bind(HTTP_ADDR).await {
+        Ok(listener) => listener,
+        Err(err) => {
+            eprintln!("\x1b[1;31m✗ No se pudo bindear el servidor HTTP en {}: {}\x1b[0m", HTTP_ADDR, err);
             std::process::exit(1);
         }
+    };
+
+    if let Err(err) = axum::serve(listener, app).await {
+        eprintln!("\x1b[1;31m✗ Error en el servidor HTTP de control: {}\x1b[0m", err);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_state() -> AppState {
+        AppState {
+            scenario: Arc::new(RwLock::new(Scenario::Intruder)),
+        }
+    }
+
+    #[test]
+    fn scenario_str_round_trip_for_all_variants() {
+        for scenario in [
+            Scenario::Intruder,
+            Scenario::Compliant,
+            Scenario::Flickering,
+            Scenario::Stress,
+            Scenario::Stopped,
+        ] {
+            assert_eq!(Scenario::from_str_opt(scenario.as_str()), Some(scenario));
+        }
+        assert_eq!(Scenario::from_str_opt("no_existe"), None);
+    }
+
+    #[tokio::test]
+    async fn post_scenario_updates_the_shared_state() {
+        let state = test_state();
+
+        let _ = set_scenario(State(state.clone()), Json(json!({"scenario": "flickering"}))).await;
+
+        assert_eq!(read_scenario(&state.scenario), Scenario::Flickering);
+    }
+
+    #[tokio::test]
+    async fn stop_endpoint_sets_stopped_and_get_scenario_reflects_it() {
+        let state = test_state();
+
+        let _ = stop_scenario(State(state.clone())).await;
+        assert_eq!(read_scenario(&state.scenario), Scenario::Stopped);
+
+        let Json(body) = get_scenario(State(state.clone())).await;
+        assert_eq!(body["scenario"], "stop");
+        assert_eq!(body["active"], false);
+    }
+
+    #[tokio::test]
+    async fn post_scenario_with_invalid_value_rejects_and_does_not_change_state() {
+        let state = test_state();
+
+        let response = set_scenario(State(state.clone()), Json(json!({"scenario": "no_existe"})))
+            .await
+            .into_response();
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        // El estado no debe haber cambiado: sigue en el valor inicial.
+        assert_eq!(read_scenario(&state.scenario), Scenario::Intruder);
+    }
+
+    #[tokio::test]
+    async fn get_scenario_reports_active_true_for_running_scenarios() {
+        let state = test_state();
+        write_scenario(&state.scenario, Scenario::Stress);
+
+        let Json(body) = get_scenario(State(state.clone())).await;
+
+        assert_eq!(body["scenario"], "stress");
+        assert_eq!(body["active"], true);
     }
 }

@@ -1,0 +1,14 @@
+# Configuracion de camaras. La homografia es la matriz 3x3 (fila por fila)
+# que transforma coordenadas de pixel a coordenadas del mundo en metros
+# (ver vortex/src/geometry/homography.rs). La identidad es un placeholder
+# hasta que se calibre la camara real contra el piso de planta.
+
+[[cameras]]
+camera_id = "cam_industrial_01"
+ancho = 1920
+alto = 1080
+homografia = [
+  [1.0, 0.0, 0.0],
+  [0.0, 1.0, 0.0],
+  [0.0, 0.0, 1.0],
+]
