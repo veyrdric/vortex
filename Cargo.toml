@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/blackbox",
     "crates/common",
     "crates/pulse",
     "crates/vortex",

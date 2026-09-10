@@ -3,10 +3,9 @@
 //! VORTEX (`crates/vortex/src/network.rs`) usa un socket PUSH que se
 //! CONECTA a `PULSE_PUSH_ADDR` ("tcp://localhost:5558"). Un PUSH solo se
 //! empareja con un PULL — nunca con un SUB — asi que este receptor bindea
-//! un PULL en el mismo puerto, no un SUB (el ticket original decia "SUB",
-//! pero eso no podria recibir nada de un peer PUSH; ver discusion de la
-//! sesion). Si en el futuro VORTEX migra a PUB (broadcast a N suscriptores
-//! reales), este modulo deberia migrar a SUB en conjunto.
+//! un PULL en el mismo puerto. Si en el futuro VORTEX migra a PUB (broadcast
+//! a multiples suscriptores reales), este modulo deberia migrar a SUB en
+//! conjunto.
 
 use std::path::{Path, PathBuf};
 

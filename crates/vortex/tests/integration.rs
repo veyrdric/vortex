@@ -1,6 +1,6 @@
 //! Tests E2E del pipeline completo (homografia -> R-Tree -> SAT -> FSM ->
 //! reglas), consumiendo la libreria `vortex` externamente, sin sockets
-//! ZeroMQ reales. Migrados desde `main.rs` en VORTEX-11.5.
+//! ZeroMQ reales.
 
 use std::collections::HashMap;
 use std::sync::RwLock;

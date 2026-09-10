@@ -6,9 +6,7 @@
 pub const ZMQ_PULL_ADDR: &str = "tcp://localhost:5557";
 
 /// Direcciones de despacho hacia PULSE (dashboard) y BLACKBOX (log forense).
-/// Ninguno de los dos servicios existe todavia (crates futuros del roadmap):
-/// son placeholders de puerto para no bloquear esta tarea. PUSH conecta sin
-/// fallar aunque no haya nadie escuchando todavia.
+/// PUSH conecta sin fallar aunque no haya nadie escuchando del otro lado.
 pub const PULSE_PUSH_ADDR: &str = "tcp://localhost:5558";
 pub const BLACKBOX_PUSH_ADDR: &str = "tcp://localhost:5559";
 

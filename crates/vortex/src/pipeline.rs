@@ -25,15 +25,16 @@ const STALE_ENTITY_TIMEOUT_MS: u64 = 2000;
 /// Tamaño maximo del historial de posicion por entidad.
 const POSITION_HISTORY_MAX_LEN: usize = 30;
 
-/// Timeout de la zona critica (Critical -> EmergencyStop). Placeholder
-/// hardcodeado: `config/rules.toml` todavia no tiene un campo dedicado para
-/// esto (ver `fsm::transitions::RulesEngine`).
+/// Timeout de la zona critica (Critical -> EmergencyStop). Configurado aca
+/// hasta que `config/rules.toml` exponga un campo dedicado para esto (ver
+/// `fsm::transitions::RulesEngine`).
 pub const CRITICAL_TIMEOUT_MS: u64 = 500;
 
-/// Calibracion de camara placeholder: mapea el frame completo (1920x1080,
+/// Calibracion de camara por defecto: mapea el frame completo (1920x1080,
 /// resolucion usada por `tools/vision-mock`) a un rectangulo de 10m x 5.625m
-/// del piso de planta (mismo factor de escala que homography::tests). No
-/// existe todavia una tarea/config dedicada de calibracion de camara.
+/// del piso de planta (mismo factor de escala que homography::tests).
+/// Se reemplaza por la calibracion real una vez definido el procedimiento
+/// de calibracion de camara en planta.
 pub const CALIBRATION_PIXEL_POINTS: [(f64, f64); 4] = [
     (0.0, 0.0),
     (1920.0, 0.0),

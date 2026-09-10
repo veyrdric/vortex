@@ -1,5 +1,5 @@
-//! Proxy hacia el servidor de control HTTP de `tools/vision-mock`
-//! (ver VORTEX-02b), para que React no tenga que conocer esa direccion.
+//! Proxy hacia el servidor de control HTTP de `tools/vision-mock`, para
+//! que el frontend no necesite conocer esa direccion directamente.
 
 use axum::extract::State;
 use axum::http::StatusCode;

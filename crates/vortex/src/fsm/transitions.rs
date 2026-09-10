@@ -112,8 +112,8 @@ impl TrackedEntity {
                 _ => RiskState::Safe,
             },
 
-            // Estado terminal: requiere reset manual/operador, fuera de alcance
-            // de esta tarea (no se implementa recuperacion automatica).
+            // Estado terminal: requiere reset manual/operador; no hay
+            // recuperacion automatica.
             RiskState::EmergencyStop { .. } => current,
         };
     }

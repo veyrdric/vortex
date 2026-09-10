@@ -173,7 +173,7 @@ async fn websocket_endpoint_accepts_the_upgrade_handshake() {
 
 /// Complementa el test anterior verificando que, una vez aceptada la
 /// conexion, un evento publicado en el broadcast de `AppState` efectivamente
-/// llega al cliente conectado (la parte de "recibe mensajes" del ticket).
+/// llega al cliente conectado.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_client_receives_broadcast_messages_end_to_end() {
     let dir = unique_test_dir("pulse_ws_e2e_test");

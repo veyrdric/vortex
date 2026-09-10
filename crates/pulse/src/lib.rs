@@ -77,8 +77,8 @@ async fn stream_not_implemented() -> impl axum::response::IntoResponse {
     (
         axum::http::StatusCode::NOT_IMPLEMENTED,
         axum::Json(serde_json::json!({
-            "error": "MJPEG stream no implementado: falta la URL RTSP en config/cameras.toml \
-                      y un crate de transcodificacion de video (fuera del alcance de esta tarea).",
+            "error": "MJPEG stream no implementado todavia: pendiente configurar la URL RTSP \
+                      de la camara y el pipeline de transcodificacion de video.",
         })),
     )
 }

@@ -1,0 +1,18 @@
+[package]
+name = "blackbox"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hmac = "0.12"
+sha2 = "0.10"
+zmq = "0.10"
+serde_json = "1.0"
+anyhow = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# tokio esta en la lista de crates permitidos para esta sesion, pero blackbox
+# no tiene ningun I/O async: es un loop ZeroMQ bloqueante + escritura sync a
+# disco (mismo patron que los hilos receptores de vortex/pulse). Agregar un
+# runtime async sin usarlo seria complejidad de mas, asi que no se incluye.

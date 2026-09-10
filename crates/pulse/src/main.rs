@@ -4,14 +4,13 @@ use pulse::cameras::load_homography;
 use pulse::state::AppState;
 use pulse::zmq_receiver;
 
-/// Direccion HTTP donde PULSE expone su API REST + WebSocket. No esta
-/// especificada en el ticket; se elige un puerto de backend convencional.
+/// Direccion HTTP donde PULSE expone su API REST + WebSocket.
 const HTTP_ADDR: &str = "0.0.0.0:8080";
 
 /// Debe coincidir con `camera_id` en `config/cameras.toml`.
 const CAMERA_ID: &str = "cam_industrial_01";
 
-/// Direccion del servidor de control HTTP de `tools/vision-mock` (VORTEX-02b).
+/// Direccion del servidor de control HTTP de `tools/vision-mock`.
 const MOCK_BASE_URL: &str = "http://localhost:3001";
 
 /// Origenes permitidos para CORS: lista separada por comas en
