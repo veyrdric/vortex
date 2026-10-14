@@ -16,12 +16,43 @@ pub enum Command {
 
 struct Rule {
     class: EntityClass,
-    zone_risk: RiskLevel,
+
+    /// Alcance por color de zona. `None` = la regla no discrimina por color
+    /// y aplica a cualquier zona (siempre que el resto del alcance matchee).
+    zone_risk: Option<RiskLevel>,
+
+    /// Alcance por zona concreta. `None` = la regla aplica a todas las zonas
+    /// que cumplan el resto del alcance. Es lo que permite que "casco
+    /// obligatorio" valga en la zona de la prensa y no en el pasillo, aunque
+    /// ambas esten pintadas de rojo.
+    zone_id: Option<u32>,
+
     command: Option<Command>,
+
     /// Permite desactivar una regla en caliente (ej. desde el dashboard
     /// PULSE) sin borrarla del archivo. Default `true` si el campo falta,
     /// para no romper configs viejas que no lo tenian.
     enabled: bool,
+}
+
+impl Rule {
+    /// Una regla matchea si esta activa, la clase coincide, y CADA criterio
+    /// de alcance declarado coincide. Un criterio ausente (`None`) no
+    /// restringe: es un comodin, no un "no matchea".
+    fn matches(&self, class: EntityClass, zone: &RiskZone) -> bool {
+        self.enabled
+            && self.class == class
+            && self.zone_risk.is_none_or(|risk| risk == zone.risk)
+            && self.zone_id.is_none_or(|id| id == zone.id)
+    }
+
+    /// Cuan especifica es la regla: cuantos criterios de alcance declara, con
+    /// `zone_id` pesando mas que `zone_risk`. Apuntar a una zona concreta es
+    /// una decision deliberada del operador sobre ESA zona; el color es una
+    /// generalizacion. Ante dos reglas que matchean, gana la mas especifica.
+    fn specificity(&self) -> u8 {
+        2 * u8::from(self.zone_id.is_some()) + u8::from(self.zone_risk.is_some())
+    }
 }
 
 /// Motor de reglas: mapea (clase de deteccion, nivel de riesgo de la zona)
@@ -67,16 +98,27 @@ impl RuleEngine {
 
     /// Evalua que comando corresponde a una entidad dentro de una zona de
     /// riesgo. La tabla de reglas autoriza QUE comando corresponde segun
-    /// clase + nivel de riesgo de la zona; el estado de la FSM (`entity.state`)
+    /// clase + alcance de la regla; el estado de la FSM (`entity.state`)
     /// autoriza CUANDO: actua como interlock para que la regla espacial nunca
     /// puentee la histeresis temporal ya resuelta por `fsm::transitions`.
     /// Devuelve `None` si no hay regla, si la regla no dispara ninguna accion,
     /// o si la FSM todavia no maduro lo suficiente para autorizar el comando.
+    ///
+    /// Cuando varias reglas matchean gana UNA sola: la mas especifica (ver
+    /// `Rule::specificity`), y su comando es final. No hay fallthrough hacia
+    /// las mas generales, y eso es justamente lo que permite excluir una zona:
+    /// una regla apuntada a esa zona con `command = "none"` apaga ahi la regla
+    /// generica de su color, sin desactivarla en el resto de la planta.
     pub fn evaluate(&self, entity: &TrackedEntity, zone: &RiskZone) -> Option<Command> {
         let command = self
             .rules
             .iter()
-            .find(|rule| rule.enabled && rule.class == entity.class && rule.zone_risk == zone.risk)
+            .filter(|rule| rule.matches(entity.class, zone))
+            // `min_by_key` con la especificidad invertida devuelve el PRIMER
+            // elemento de los maximos; `max_by_key` devolveria el ultimo. Ante
+            // un empate de especificidad manda el orden del archivo, que es lo
+            // que el operador ve al abrirlo.
+            .min_by_key(|rule| std::cmp::Reverse(rule.specificity()))
             .and_then(|rule| rule.command)?;
 
         match (command, entity.state) {
@@ -106,20 +148,49 @@ fn parse_rule(value: &toml::Value) -> Result<Rule, String> {
         .get("class")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "regla invalida: falta 'class'".to_string())?;
-    let zone_str = value
-        .get("zone_risk")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "regla invalida: falta 'zone_risk'".to_string())?;
     let command_str = value.get("command").and_then(|v| v.as_str());
     // Default true si falta: no romper configs viejas sin este campo.
     let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
 
     Ok(Rule {
         class: parse_entity_class(class_str)?,
-        zone_risk: parse_risk_level(zone_str)?,
+        zone_risk: parse_optional_risk_level(value)?,
+        zone_id: parse_optional_zone_id(value)?,
         command: parse_command(command_str)?,
         enabled,
     })
+}
+
+/// `zone_risk` ausente significa "cualquier color". Pero presente y mal
+/// escrito es un error, no un comodin: tratar `zone_risk = "rojo"` como
+/// ausente convertiria un typo en una regla que aplica a TODA la planta,
+/// exactamente al reves de lo que el operador quiso.
+fn parse_optional_risk_level(value: &toml::Value) -> Result<Option<RiskLevel>, String> {
+    match value.get("zone_risk") {
+        None => Ok(None),
+        Some(raw) => {
+            let s = raw
+                .as_str()
+                .ok_or_else(|| "regla invalida: 'zone_risk' debe ser un string".to_string())?;
+            parse_risk_level(s).map(Some)
+        }
+    }
+}
+
+/// Mismo criterio que `zone_risk`: ausente es comodin, presente debe ser un
+/// entero valido que entre en `u32` (el tipo de `RiskZone::id`).
+fn parse_optional_zone_id(value: &toml::Value) -> Result<Option<u32>, String> {
+    match value.get("zone_id") {
+        None => Ok(None),
+        Some(raw) => {
+            let n = raw
+                .as_integer()
+                .ok_or_else(|| "regla invalida: 'zone_id' debe ser un entero".to_string())?;
+            u32::try_from(n)
+                .map(Some)
+                .map_err(|_| format!("regla invalida: zone_id fuera de rango: {n}"))
+        }
+    }
 }
 
 fn parse_entity_class(raw: &str) -> Result<EntityClass, String> {
@@ -179,8 +250,12 @@ mod tests {
     "#;
 
     fn zone(risk: RiskLevel) -> RiskZone {
+        zone_with_id(1, risk)
+    }
+
+    fn zone_with_id(id: u32, risk: RiskLevel) -> RiskZone {
         RiskZone {
-            id: 1,
+            id,
             name: "zona_test".to_string(),
             polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
             risk,
@@ -349,6 +424,189 @@ mod tests {
     #[test]
     fn rejects_a_rules_key_that_is_not_an_array() {
         assert!(RuleEngine::from_toml_str("rules = 42").is_err());
+    }
+
+    // --- Alcance por zona (VORTEX-23) ---
+
+    /// La regla generica de casco en rojo, mas una excepcion apuntada a la
+    /// zona 7: mismo color, distinta obligacion.
+    const RULES_WITH_ZONE_EXCEPTION: &str = r#"
+        [[rules]]
+        name = "no_helmet_red_emergency"
+        class = "no_helmet"
+        zone_risk = "red"
+        command = "emergency_stop"
+
+        [[rules]]
+        name = "no_helmet_hallway_exempt"
+        class = "no_helmet"
+        zone_id = 7
+        command = "none"
+    "#;
+
+    fn matured_entity(class: EntityClass) -> TrackedEntity {
+        let mut entity = TrackedEntity::new(1, class);
+        entity.state = RiskState::EmergencyStop {
+            zone_id: 1,
+            triggered_at_ms: 1000,
+        };
+        entity
+    }
+
+    #[test]
+    fn a_zone_scoped_exception_silences_the_generic_rule_only_in_that_zone() {
+        // El bug que motivo VORTEX-23: una zona roja donde el casco no era
+        // obligatorio disparaba igual, porque la regla solo miraba el color.
+        let engine = RuleEngine::from_toml_str(RULES_WITH_ZONE_EXCEPTION).expect("valid rules");
+        let entity = matured_entity(EntityClass::NoHelmet);
+
+        assert_eq!(
+            engine.evaluate(&entity, &zone_with_id(1, RiskLevel::Red)),
+            Some(Command::EmergencyStop),
+            "en la zona sin excepcion la regla generica debe seguir frenando"
+        );
+        assert_eq!(
+            engine.evaluate(&entity, &zone_with_id(7, RiskLevel::Red)),
+            None,
+            "la zona exenta no debe disparar aunque sea roja y la FSM haya madurado"
+        );
+    }
+
+    #[test]
+    fn the_more_specific_rule_wins_regardless_of_its_position_in_the_file() {
+        // La especificidad no puede depender del orden en que el operador
+        // agrego las reglas al archivo: con la excepcion escrita DESPUES de
+        // la generica el resultado tiene que ser el mismo.
+        const EXCEPTION_FIRST: &str = r#"
+            [[rules]]
+            name = "no_helmet_hallway_exempt"
+            class = "no_helmet"
+            zone_id = 7
+            command = "none"
+
+            [[rules]]
+            name = "no_helmet_red_emergency"
+            class = "no_helmet"
+            zone_risk = "red"
+            command = "emergency_stop"
+        "#;
+
+        let entity = matured_entity(EntityClass::NoHelmet);
+        let hallway = zone_with_id(7, RiskLevel::Red);
+
+        for toml_str in [RULES_WITH_ZONE_EXCEPTION, EXCEPTION_FIRST] {
+            let engine = RuleEngine::from_toml_str(toml_str).expect("valid rules");
+            assert_eq!(engine.evaluate(&entity, &hallway), None);
+        }
+    }
+
+    #[test]
+    fn a_zone_scoped_rule_can_add_an_action_where_no_generic_rule_exists() {
+        const ONLY_ONE_ZONE: &str = r#"
+            [[rules]]
+            name = "person_near_press"
+            class = "person"
+            zone_id = 3
+            command = "warning"
+        "#;
+        let engine = RuleEngine::from_toml_str(ONLY_ONE_ZONE).expect("valid rules");
+        let mut entity = TrackedEntity::new(1, EntityClass::Person);
+        entity.state = RiskState::Warning {
+            since_ms: 0,
+            zone_id: 3,
+        };
+
+        assert_eq!(
+            engine.evaluate(&entity, &zone_with_id(3, RiskLevel::Green)),
+            Some(Command::Warning),
+            "una regla por zona vale por si misma, sin depender del color"
+        );
+        assert_eq!(
+            engine.evaluate(&entity, &zone_with_id(4, RiskLevel::Green)),
+            None,
+            "y no debe alcanzar a ninguna otra zona"
+        );
+    }
+
+    #[test]
+    fn a_rule_without_zone_risk_applies_to_any_color() {
+        const NO_SCOPE: &str = r#"
+            [[rules]]
+            name = "no_vest_anywhere"
+            class = "no_vest"
+            command = "warning"
+        "#;
+        let engine = RuleEngine::from_toml_str(NO_SCOPE).expect("valid rules");
+        let mut entity = TrackedEntity::new(1, EntityClass::NoVest);
+        entity.state = RiskState::Warning {
+            since_ms: 0,
+            zone_id: 1,
+        };
+
+        for risk in [RiskLevel::Green, RiskLevel::Yellow, RiskLevel::Red] {
+            assert_eq!(engine.evaluate(&entity, &zone(risk)), Some(Command::Warning));
+        }
+    }
+
+    #[test]
+    fn a_misspelled_zone_risk_is_rejected_instead_of_becoming_a_wildcard() {
+        // Si un typo se leyera como "campo ausente", la regla pasaria de
+        // aplicar a las zonas rojas a aplicar a TODA la planta. Debe fallar.
+        const TYPO: &str = r#"
+            [[rules]]
+            name = "no_helmet_rojo"
+            class = "no_helmet"
+            zone_risk = "rojo"
+            command = "emergency_stop"
+        "#;
+        assert!(RuleEngine::from_toml_str(TYPO).is_err());
+    }
+
+    #[test]
+    fn rejects_a_zone_id_that_is_not_a_valid_u32() {
+        const AS_STRING: &str = r#"
+            [[rules]]
+            name = "mal_tipada"
+            class = "no_helmet"
+            zone_id = "7"
+            command = "emergency_stop"
+        "#;
+        const NEGATIVE: &str = r#"
+            [[rules]]
+            name = "negativa"
+            class = "no_helmet"
+            zone_id = -1
+            command = "emergency_stop"
+        "#;
+        assert!(RuleEngine::from_toml_str(AS_STRING).is_err());
+        assert!(RuleEngine::from_toml_str(NEGATIVE).is_err());
+    }
+
+    #[test]
+    fn a_disabled_specific_rule_falls_back_to_the_generic_one() {
+        // Desactivar la excepcion desde el dashboard debe devolver la zona al
+        // comportamiento generico de su color, no dejarla sin regla.
+        const DISABLED_EXCEPTION: &str = r#"
+            [[rules]]
+            name = "no_helmet_red_emergency"
+            class = "no_helmet"
+            zone_risk = "red"
+            command = "emergency_stop"
+
+            [[rules]]
+            name = "no_helmet_hallway_exempt"
+            class = "no_helmet"
+            zone_id = 7
+            command = "none"
+            enabled = false
+        "#;
+        let engine = RuleEngine::from_toml_str(DISABLED_EXCEPTION).expect("valid rules");
+        let entity = matured_entity(EntityClass::NoHelmet);
+
+        assert_eq!(
+            engine.evaluate(&entity, &zone_with_id(7, RiskLevel::Red)),
+            Some(Command::EmergencyStop)
+        );
     }
 
     #[test]
