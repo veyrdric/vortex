@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::sync::RwLock;
 
-use nalgebra::Matrix3;
+use common::homography::{Matrix3, compute};
 
 use common::detection::{Detection, Frame};
 
@@ -13,7 +13,6 @@ use vortex::config::watcher::SharedConfig;
 use vortex::config::zones::load_zones_from_toml_str;
 use vortex::fsm::states::{RiskState, TrackedEntity};
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::homography::compute_homography;
 use vortex::geometry::rtree::ZoneIndex;
 use vortex::pipeline::{self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS};
 use vortex::rules::engine::RuleEngine;
@@ -48,8 +47,8 @@ fn test_shared_config() -> SharedConfig {
     }
 }
 
-fn test_homography() -> Matrix3<f64> {
-    compute_homography(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS).expect("calibracion de test valida")
+fn test_homography() -> Matrix3 {
+    compute(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS).expect("calibracion de test valida")
 }
 
 /// bbox centrado en el mundo en (~4.95m, ~2.60m), dentro de la zona roja de
@@ -379,7 +378,7 @@ fn run_frames(
     desde_frame: u64,
     n: u64,
     shared: &SharedConfig,
-    homography: &Matrix3<f64>,
+    homography: &Matrix3,
     hysteresis_rules: &HysteresisRules,
     entities: &mut HashMap<u64, TrackedEntity>,
     last_seen_ms: &mut HashMap<u64, u64>,

@@ -22,7 +22,7 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-fn identity() -> pulse::homography::Matrix3 {
+fn identity() -> common::homography::Matrix3 {
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 }
 

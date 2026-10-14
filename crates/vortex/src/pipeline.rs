@@ -4,16 +4,14 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nalgebra::Matrix3;
-
 use common::config::{RiskLevel, RiskZone};
+use common::homography::{self, Matrix3, QuadPoints};
 use common::detection::{BBox, Detection, Frame};
 use serde_json::{Map, Value, json};
 
 use crate::config::watcher::SharedConfig;
 use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 use crate::fsm::transitions::RulesEngine as HysteresisRules;
-use crate::geometry::homography::{QuadPoints, pixel_to_world};
 use crate::geometry::rtree::ZoneIndex;
 use crate::geometry::sat::polygons_intersect;
 use crate::rules::engine::Command;
@@ -125,10 +123,10 @@ struct TrackSnapshot {
 /// Devuelve `None` si alguno de los dos extremos se proyecta al horizonte, que
 /// es como la homografia expresa "ese pixel no corresponde a ningun punto del
 /// piso" (ver `geometry::homography`).
-fn floor_footprint(detection: &Detection, homography: &Matrix3<f64>) -> Option<Vec<(f64, f64)>> {
+fn floor_footprint(detection: &Detection, homography: &Matrix3) -> Option<Vec<(f64, f64)>> {
     let ((left_px, left_py), (right_px, right_py)) = detection.bottom_edge();
-    let left = pixel_to_world(left_px, left_py, homography)?;
-    let right = pixel_to_world(right_px, right_py, homography)?;
+    let left = homography::apply(homography, left_px, left_py)?;
+    let right = homography::apply(homography, right_px, right_py)?;
 
     let (dx, dy) = (right.0 - left.0, right.1 - left.1);
     let width = dx.hypot(dy);
@@ -295,7 +293,7 @@ pub struct FrameProcessingResult {
 /// completo, listos para despachar a PULSE/BLACKBOX.
 pub fn process_frame(
     frame: &Frame,
-    homography: &Matrix3<f64>,
+    homography: &Matrix3,
     entities: &mut HashMap<u64, TrackedEntity>,
     last_seen_ms: &mut HashMap<u64, u64>,
     shared: &SharedConfig,
@@ -333,7 +331,7 @@ pub fn process_frame(
         };
 
         let (feet_px, feet_py) = detection.center_bottom();
-        let Some(feet_world) = pixel_to_world(feet_px, feet_py, homography) else {
+        let Some(feet_world) = homography::apply(homography, feet_px, feet_py) else {
             tracing::warn!(
                 track_id = detection.track_id,
                 "punto de pies proyectado al horizonte, se ignora esta deteccion"
@@ -432,7 +430,7 @@ pub fn process_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::homography::compute_homography;
+    use common::homography::compute;
 
     /// Camara inclinada mirando el piso: el rectangulo del piso se ve como un
     /// TRAPECIO (borde cercano ancho abajo, borde lejano angosto arriba). Es la
@@ -441,10 +439,10 @@ mod tests {
     const PISO_PIXEL: QuadPoints = [(200.0, 1000.0), (1720.0, 1000.0), (1200.0, 400.0), (720.0, 400.0)];
     const PISO_MUNDO: QuadPoints = [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)];
 
-    fn persona_en(x: f64, y: f64) -> (Detection, Matrix3<f64>) {
-        let p2w = compute_homography(&PISO_PIXEL, &PISO_MUNDO).expect("homografia valida");
-        let w2p = compute_homography(&PISO_MUNDO, &PISO_PIXEL).expect("inversa valida");
-        let pies = pixel_to_world(x, y, &w2p).expect("el punto cae en el frame");
+    fn persona_en(x: f64, y: f64) -> (Detection, Matrix3) {
+        let p2w = compute(&PISO_PIXEL, &PISO_MUNDO).expect("homografia valida");
+        let w2p = compute(&PISO_MUNDO, &PISO_PIXEL).expect("inversa valida");
+        let pies = homography::apply(&w2p, x, y).expect("el punto cae en el frame");
         let det = Detection {
             track_id: 1,
             class_id: 0,
@@ -495,7 +493,7 @@ mod tests {
         let b = det.bounding_box();
 
         // Esquina superior izquierda: la cabeza, a ~1.75 m del suelo.
-        let techo = pixel_to_world(b.x_min, b.y_min, &h).expect("se proyecta a algun lado");
+        let techo = homography::apply(&h, b.x_min, b.y_min).expect("se proyecta a algun lado");
         let lejania = (techo.1 - 2.0).abs();
 
         assert!(
@@ -524,10 +522,10 @@ mod tests {
         // Y el metodo viejo si la intersectaba: se deja asentado el defecto.
         let b = det.bounding_box();
         let estirado = vec![
-            pixel_to_world(b.x_min, b.y_min, &h).unwrap(),
-            pixel_to_world(b.x_max, b.y_min, &h).unwrap(),
-            pixel_to_world(b.x_max, b.y_max, &h).unwrap(),
-            pixel_to_world(b.x_min, b.y_max, &h).unwrap(),
+            homography::apply(&h, b.x_min, b.y_min).unwrap(),
+            homography::apply(&h, b.x_max, b.y_min).unwrap(),
+            homography::apply(&h, b.x_max, b.y_max).unwrap(),
+            homography::apply(&h, b.x_min, b.y_max).unwrap(),
         ];
         assert!(
             polygons_intersect(&estirado, &zona),

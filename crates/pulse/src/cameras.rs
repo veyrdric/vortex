@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
-use crate::homography::Matrix3;
+use common::homography::Matrix3;
 
 pub fn load_homography(path: &Path, camera_id: &str) -> Result<Matrix3, String> {
     let contents =

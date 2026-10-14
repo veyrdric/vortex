@@ -218,9 +218,9 @@ mod tests {
 
         // El alcance por zona tiene que sobrevivir al round-trip: si se
         // perdiera, la excepcion pasaria a aplicar a toda la planta.
-        let exenta = &releidas[2];
-        assert_eq!(exenta.zone_id, Some(7));
-        assert_eq!(exenta.zone_risk, None);
+        let exempt = &releidas[2];
+        assert_eq!(exempt.zone_id, Some(7));
+        assert_eq!(exempt.zone_risk, None);
     }
 
     #[test]
@@ -236,9 +236,9 @@ mod tests {
         save_rules(&path, &reglas).expect("reescribir reglas");
 
         let releidas = load_rules(&path).expect("releer reglas");
-        let exenta = releidas.iter().find(|r| r.zone_id == Some(7)).expect("la excepcion sigue ahi");
-        assert_eq!(exenta.zone_risk, None);
-        assert_eq!(exenta.command, Some("none".to_string()));
+        let exempt = releidas.iter().find(|r| r.zone_id == Some(7)).expect("la excepcion sigue ahi");
+        assert_eq!(exempt.zone_risk, None);
+        assert_eq!(exempt.command, Some("none".to_string()));
         assert!(!releidas[0].enabled);
     }
 
