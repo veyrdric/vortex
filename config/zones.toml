@@ -3,24 +3,24 @@
 # ya transformadas por vortex/src/geometry/homography.rs a partir
 # de la matriz de homografia de la camara. No usar coordenadas de pixel aqui.
 
-[[zonas]]
+[[zones]]
 id = 1
-nombre = "Zona Paletizadora A"
-riesgo = "rojo"
-tiempo_limite_ms = 500
-poligono = [
+name = "Zona Paletizadora A"
+risk = "red"
+dwell_time_ms = 500
+polygon = [
   [0.0, 0.0],
   [2.5, 0.0],
   [2.5, 3.0],
   [0.0, 3.0],
 ]
 
-[[zonas]]
+[[zones]]
 id = 2
-nombre = "Perimetro Advertencia"
-riesgo = "amarillo"
-tiempo_limite_ms = 1000
-poligono = [
+name = "Perimetro Advertencia"
+risk = "yellow"
+dwell_time_ms = 1000
+polygon = [
   [-1.0, -1.0],
   [3.5, -1.0],
   [3.5, 4.0],

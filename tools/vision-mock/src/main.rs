@@ -205,7 +205,7 @@ impl Entidad {
     }
 
     /// Actualiza la posición según la velocidad
-    fn actualizar(&mut self) {
+    fn update(&mut self) {
         self.x += self.vx;
         self.y += self.vy;
     }
@@ -253,8 +253,8 @@ impl SimulationState {
     fn tick(&mut self, activo: Scenario) -> Vec<Detection> {
         match activo {
             Scenario::Stopped => Vec::new(),
-            Scenario::Intruder => step_trayectoria_lineal(&mut self.intruder),
-            Scenario::Compliant => step_trayectoria_lineal(&mut self.compliant),
+            Scenario::Intruder => step_linear_path(&mut self.intruder),
+            Scenario::Compliant => step_linear_path(&mut self.compliant),
             Scenario::Flickering => step_flickering(&mut self.flickering, &mut self.flickering_ciclo),
             Scenario::Stress => step_stress(&mut self.stress),
         }
@@ -263,17 +263,17 @@ impl SimulationState {
 
 /// INTRUDER / COMPLIANT — trayectoria: izquierda (x=100) -> derecha (x=1400),
 /// pasando por la zona de riesgo, con reinicio al llegar al borde derecho.
-fn step_trayectoria_lineal(entidad: &mut Entidad) -> Vec<Detection> {
-    entidad.actualizar();
+fn step_linear_path(entidad: &mut Entidad) -> Vec<Detection> {
+    entidad.update();
     if entidad.x > 1400.0 {
         entidad.x = 100.0;
     }
     vec![entidad.a_detection()]
 }
 
-/// FLICKERING — Persona sin casco aparece brevemente en zona (< tiempo_limite_ms).
+/// FLICKERING — Persona sin casco aparece brevemente en zona (< dwell_time_ms).
 /// Ciclo: 8 frames visible (≈267ms a 30fps) + 45 frames invisible = 53 frames.
-/// Prueba de histéresis: con tiempo_limite_ms=500 en rules.toml, VORTEX NO
+/// Prueba de histéresis: con dwell_time_ms=500 en rules.toml, VORTEX NO
 /// debe disparar alarma.
 fn step_flickering(entidad: &mut Entidad, ciclo: &mut u64) -> Vec<Detection> {
     const FRAMES_VISIBLE: u64 = 8;
@@ -293,7 +293,7 @@ fn step_flickering(entidad: &mut Entidad, ciclo: &mut u64) -> Vec<Detection> {
 /// STRESS — 20 entidades simultáneas con distintos niveles de EPP.
 fn step_stress(entidades: &mut [Entidad]) -> Vec<Detection> {
     for entidad in entidades.iter_mut() {
-        entidad.actualizar();
+        entidad.update();
         if entidad.x > 1500.0 {
             entidad.x = 0.0;
         }
@@ -360,10 +360,10 @@ fn enviar_frame(socket: &zmq::Socket, frame_id: u64, detections: Vec<Detection>)
     }
 }
 
-fn detection_en_zona(d: &Detection) -> bool {
+fn detection_in_zone(d: &Detection) -> bool {
     let cx = (d.bbox[0] + d.bbox[2]) / 2.0;
     let py = d.bbox[3];
-    cx >= ZONE_X_MIN && cx <= ZONE_X_MAX && py >= ZONE_Y_MIN && py <= ZONE_Y_MAX
+    (ZONE_X_MIN..=ZONE_X_MAX).contains(&cx) && (ZONE_Y_MIN..=ZONE_Y_MAX).contains(&py)
 }
 
 fn imprimir_banner(scenario_inicial: Scenario) {
@@ -386,12 +386,12 @@ fn imprimir_banner(scenario_inicial: Scenario) {
 }
 
 /// Imprime el estado del frame actual en una sola línea (se sobreescribe).
-fn imprimir_estado(frame_id: u64, activo: Scenario, detections: &[Detection]) {
+fn print_status(frame_id: u64, activo: Scenario, detections: &[Detection]) {
     if activo == Scenario::Stopped {
         print!("\r  frame:{:>6} | \x1b[1;90m[STOPPED — sin envio de detecciones]\x1b[0m                    ", frame_id);
     } else {
-        let en_zona = detections.iter().filter(|d| detection_en_zona(d)).count();
-        let zona_str = if en_zona > 0 {
+        let in_zone = detections.iter().filter(|d| detection_in_zone(d)).count();
+        let zone_str = if in_zone > 0 {
             "\x1b[1;31m[EN ZONA ⚠]\x1b[0m"
         } else {
             "\x1b[1;32m[fuera]     \x1b[0m"
@@ -401,7 +401,7 @@ fn imprimir_estado(frame_id: u64, activo: Scenario, detections: &[Detection]) {
             frame_id,
             activo.as_str(),
             detections.len(),
-            zona_str
+            zone_str
         );
     }
     std::io::stdout().flush().ok();
@@ -437,23 +437,23 @@ fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>) {
     let frame_duration = Duration::from_millis(1000 / FPS);
     let mut sim = SimulationState::new();
     let mut frame_id: u64 = 0;
-    let mut primer_envio_sin_receptor_avisado = false;
+    let mut missing_receiver_warned = false;
 
     loop {
         let activo = read_scenario(&shared_scenario);
         let detections = sim.tick(activo);
 
         if activo != Scenario::Stopped {
-            let enviado = enviar_frame(&socket, frame_id, detections.clone());
-            if !enviado && !primer_envio_sin_receptor_avisado {
+            let sent = enviar_frame(&socket, frame_id, detections.clone());
+            if !sent && !missing_receiver_warned {
                 println!(
                     "\n  \x1b[1;33m⚠ Ningún receptor conectado aún (normal si VORTEX no está corriendo)\x1b[0m"
                 );
-                primer_envio_sin_receptor_avisado = true;
+                missing_receiver_warned = true;
             }
         }
 
-        imprimir_estado(frame_id, activo, &detections);
+        print_status(frame_id, activo, &detections);
 
         frame_id += 1;
         thread::sleep(frame_duration);

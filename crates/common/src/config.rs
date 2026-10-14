@@ -1,25 +1,35 @@
 use serde::{Deserialize, Serialize};
 
-// Nivel de gravedad de la zona de riesgo
+/// Nivel de gravedad de una zona de riesgo.
+///
+/// Decide hasta donde puede escalar la FSM: rojo llega hasta paro de
+/// emergencia, amarillo solo hasta advertencia, y verde nunca autoriza un
+/// comando (una entidad en zona verde se queda en Safe).
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
-pub enum NivelDeRiesgo {
-  Verde, // Zona segura
-  Amarillo, // Preocupación / Advertencia
-  Rojo // Peligro inminente / paro de Máquina
+pub enum RiskLevel {
+    /// Zona segura.
+    Green,
+    /// Preocupacion / advertencia.
+    Yellow,
+    /// Peligro inminente / paro de maquina.
+    Red,
 }
 
-// Representa una zona de riesgo en la máquina de producción
+/// Una zona de riesgo del piso de planta.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ZonaDeRiesgo {
-  pub id: u32,
-  pub nombre: String,
+pub struct RiskZone {
+    pub id: u32,
+    pub name: String,
 
-  // Los vertices (X, Y) del polígono en la imagen
-  pub poligono: Vec<(f64, f64)>,
-  pub riesgo: NivelDeRiesgo,
+    /// Vertices (X, Y) del poligono en METROS sobre el piso, no en pixeles:
+    /// ya pasaron por la homografia de la camara. Es lo que permite que una
+    /// misma zona sirva para varias camaras que miran el mismo piso.
+    pub polygon: Vec<(f64, f64)>,
+    pub risk: RiskLevel,
 
-  // Histéresis: Tiempo en milisegundos que un objeto debe permanecer
-  // en la zona antes de que se dispare una alerta (evita falsos positivos porparpadeos)
-  pub tiempo_limite_ms: u64,
+    /// Histeresis: cuanto tiempo debe permanecer una entidad dentro antes de
+    /// que la FSM avance de estado. Filtra los falsos positivos por
+    /// detecciones transitorias y por parpadeo del detector.
+    pub dwell_time_ms: u64,
 }

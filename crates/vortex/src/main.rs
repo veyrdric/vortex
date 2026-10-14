@@ -71,7 +71,7 @@ async fn main() {
         };
 
         let inicio = Instant::now();
-        let resultado = pipeline::process_frame(
+        let result = pipeline::process_frame(
             &frame,
             &homography,
             &mut entities,
@@ -86,10 +86,10 @@ async fn main() {
             frame.frame_id,
             latencia,
             frame.detections.len(),
-            resultado.alert_events.len()
+            result.alert_events.len()
         );
 
-        for event in &resultado.alert_events {
+        for event in &result.alert_events {
             network::dispatch_event(pulse_socket.as_ref(), event, "PULSE");
             network::dispatch_event(blackbox_socket.as_ref(), event, "BLACKBOX");
         }
@@ -101,7 +101,7 @@ async fn main() {
         // /incidents y el WebSocket con 30 "alertas desconocidas" por
         // segundo. BLACKBOX tampoco lo recibe: es el log forense de
         // comandos accionables, no de telemetria de cada frame.
-        network::dispatch_event(telemetry_socket.as_ref(), &resultado.frame_message, "PULSE_TELEMETRY");
+        network::dispatch_event(telemetry_socket.as_ref(), &result.frame_message, "PULSE_TELEMETRY");
     }
 
     tracing::error!("el canal de ingesta ZeroMQ se cerro, deteniendo el motor");

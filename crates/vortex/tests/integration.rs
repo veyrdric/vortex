@@ -14,37 +14,37 @@ use vortex::config::zones::load_zones_from_toml_str;
 use vortex::fsm::states::{RiskState, TrackedEntity};
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
 use vortex::geometry::homography::compute_homography;
-use vortex::geometry::rtree::IndiceZonas;
+use vortex::geometry::rtree::ZoneIndex;
 use vortex::pipeline::{self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS};
 use vortex::rules::engine::RuleEngine;
 
 const TEST_ZONES_TOML: &str = r#"
-    [[zonas]]
+    [[zones]]
     id = 1
-    nombre = "zona_test_rojo"
-    riesgo = "rojo"
-    tiempo_limite_ms = 500
-    poligono = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
+    name = "zona_test_rojo"
+    risk = "red"
+    dwell_time_ms = 500
+    polygon = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
 "#;
 
 const TEST_RULES_TOML: &str = r#"
     [[rules]]
     class = "no_helmet"
-    zona_riesgo = "rojo"
-    comando = "emergency_stop"
+    zone_risk = "red"
+    command = "emergency_stop"
 
     [[rules]]
     class = "helmet"
-    zona_riesgo = "rojo"
-    comando = "ninguno"
+    zone_risk = "red"
+    command = "ninguno"
 "#;
 
 fn test_shared_config() -> SharedConfig {
-    let zonas = load_zones_from_toml_str(TEST_ZONES_TOML).expect("zonas de test validas");
+    let zones = load_zones_from_toml_str(TEST_ZONES_TOML).expect("zonas de test validas");
     let rules = RuleEngine::from_toml_str(TEST_RULES_TOML).expect("reglas de test validas");
     SharedConfig {
         rules: RwLock::new(rules),
-        zones: RwLock::new(IndiceZonas::nuevo(zonas)),
+        zones: RwLock::new(ZoneIndex::nuevo(zones)),
     }
 }
 
@@ -55,7 +55,7 @@ fn test_homography() -> Matrix3<f64> {
 /// bbox centrado en el mundo en (~4.95m, ~2.60m), dentro de la zona roja de
 /// test ((2,1)-(6,3.5)) y de la zona de riesgo simulada por
 /// `tools/vision-mock` (X:700-1200, Y:250-750 px).
-fn frame_con_deteccion(frame_id: u64, timestamp_ms: u64, class_name: &str, track_id: u64) -> Frame {
+fn frame_with_detection(frame_id: u64, timestamp_ms: u64, class_name: &str, track_id: u64) -> Frame {
     Frame {
         frame_id,
         timestamp_ms,
@@ -72,7 +72,7 @@ fn frame_con_deteccion(frame_id: u64, timestamp_ms: u64, class_name: &str, track
     }
 }
 
-fn frame_sin_detecciones(frame_id: u64, timestamp_ms: u64) -> Frame {
+fn frame_without_detections(frame_id: u64, timestamp_ms: u64) -> Frame {
     Frame {
         frame_id,
         timestamp_ms,
@@ -97,7 +97,7 @@ fn intruder_without_helmet_triggers_emergency_stop_end_to_end() {
     // 20 frames a ~33ms (30fps) = ~660ms: suficiente para superar
     // CRITICAL_TIMEOUT_MS (500ms) desde que entra a la zona roja.
     for frame_id in 0..20u64 {
-        let frame = frame_con_deteccion(frame_id, frame_id * 33, "no_helmet", 1);
+        let frame = frame_with_detection(frame_id, frame_id * 33, "no_helmet", 1);
         let events = pipeline::process_frame(
             &frame,
             &homography,
@@ -129,7 +129,7 @@ fn compliant_worker_with_helmet_never_triggers_a_command() {
 
     let mut any_event = false;
     for frame_id in 0..20u64 {
-        let frame = frame_con_deteccion(frame_id, frame_id * 33, "helmet", 1);
+        let frame = frame_with_detection(frame_id, frame_id * 33, "helmet", 1);
         let events = pipeline::process_frame(
             &frame,
             &homography,
@@ -160,7 +160,7 @@ fn stale_entity_is_removed_after_2_seconds_of_silence() {
     let mut last_seen_ms = HashMap::new();
 
     pipeline::process_frame(
-        &frame_con_deteccion(0, 0, "no_helmet", 1),
+        &frame_with_detection(0, 0, "no_helmet", 1),
         &homography,
         &mut entities,
         &mut last_seen_ms,
@@ -173,7 +173,7 @@ fn stale_entity_is_removed_after_2_seconds_of_silence() {
     // un "ahora" mas alla del timeout de inactividad. La entidad 1 no vuelve
     // a aparecer en ningun frame intermedio.
     pipeline::process_frame(
-        &frame_con_deteccion(1, 2500, "no_helmet", 2),
+        &frame_with_detection(1, 2500, "no_helmet", 2),
         &homography,
         &mut entities,
         &mut last_seen_ms,
@@ -200,7 +200,7 @@ fn undetected_entity_still_advances_its_fsm_clock_instead_of_freezing() {
 
     // Frame 0: la entidad entra a la zona roja -> Critical.
     pipeline::process_frame(
-        &frame_con_deteccion(0, 0, "no_helmet", 1),
+        &frame_with_detection(0, 0, "no_helmet", 1),
         &homography,
         &mut entities,
         &mut last_seen_ms,
@@ -218,7 +218,7 @@ fn undetected_entity_still_advances_its_fsm_clock_instead_of_freezing() {
     // congelado en Critical indefinidamente; con el fix, update_state se
     // llama igual con zone=None y la FSM re-evalua su estado.
     pipeline::process_frame(
-        &frame_sin_detecciones(1, 33),
+        &frame_without_detections(1, 33),
         &homography,
         &mut entities,
         &mut last_seen_ms,
@@ -249,8 +249,8 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
 
     // "helmet" en zona roja no dispara ninguna alerta (regla = "ninguno"),
     // pero el mensaje de frame debe publicarse de todas formas.
-    let frame = frame_con_deteccion(0, 0, "helmet", 1);
-    let resultado = pipeline::process_frame(
+    let frame = frame_with_detection(0, 0, "helmet", 1);
+    let result = pipeline::process_frame(
         &frame,
         &homography,
         &mut entities,
@@ -259,10 +259,10 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
         &hysteresis_rules,
     );
 
-    assert!(resultado.alert_events.is_empty(), "helmet en zona roja no deberia disparar alertas");
+    assert!(result.alert_events.is_empty(), "helmet en zona roja no deberia disparar alertas");
 
     let mensaje: serde_json::Value =
-        serde_json::from_str(&resultado.frame_message).expect("frame_message debe ser JSON valido");
+        serde_json::from_str(&result.frame_message).expect("frame_message debe ser JSON valido");
 
     assert_eq!(mensaje["type"], "frame");
     assert_eq!(mensaje["ts"], 0);
@@ -300,10 +300,10 @@ fn frame_message_reflects_emergency_stop_state_and_is_still_distinct_from_alert_
     let mut entities = HashMap::new();
     let mut last_seen_ms = HashMap::new();
 
-    let mut ultimo_resultado = None;
+    let mut last_result = None;
     for frame_id in 0..20u64 {
-        let frame = frame_con_deteccion(frame_id, frame_id * 33, "no_helmet", 1);
-        ultimo_resultado = Some(pipeline::process_frame(
+        let frame = frame_with_detection(frame_id, frame_id * 33, "no_helmet", 1);
+        last_result = Some(pipeline::process_frame(
             &frame,
             &homography,
             &mut entities,
@@ -313,9 +313,9 @@ fn frame_message_reflects_emergency_stop_state_and_is_still_distinct_from_alert_
         ));
     }
 
-    let resultado = ultimo_resultado.expect("al menos un frame procesado");
+    let result = last_result.expect("al menos un frame procesado");
     let mensaje: serde_json::Value =
-        serde_json::from_str(&resultado.frame_message).expect("frame_message debe ser JSON valido");
+        serde_json::from_str(&result.frame_message).expect("frame_message debe ser JSON valido");
 
     assert_eq!(mensaje["tracks"][0]["state"], "emergency_stop");
     assert_eq!(mensaje["tracks"][0]["epp"]["no_helmet"], true);
@@ -335,11 +335,11 @@ fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
     let mut entities = HashMap::new();
     let mut last_seen_ms = HashMap::new();
 
-    let mut frame = frame_con_deteccion(0, 0, "helmet", 1);
+    let mut frame = frame_with_detection(0, 0, "helmet", 1);
     frame.frame_width = 0;
     frame.frame_height = 0;
 
-    let resultado = pipeline::process_frame(
+    let result = pipeline::process_frame(
         &frame,
         &homography,
         &mut entities,
@@ -349,7 +349,7 @@ fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
     );
 
     let mensaje: serde_json::Value =
-        serde_json::from_str(&resultado.frame_message).expect("frame_message debe ser JSON valido");
+        serde_json::from_str(&result.frame_message).expect("frame_message debe ser JSON valido");
     let bbox = mensaje["tracks"][0]["bbox"].as_array().expect("bbox debe ser un array");
 
     for valor in bbox {
@@ -365,17 +365,17 @@ fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
 /// amarilla: sirve para probar que el enclavamiento tambien se suelta cuando
 /// la zona sigue existiendo pero ya no es roja.
 const TEST_ZONES_TOML_DEGRADADA_A_AMARILLA: &str = r#"
-    [[zonas]]
+    [[zones]]
     id = 1
-    nombre = "zona_test_rojo"
-    riesgo = "amarillo"
-    tiempo_limite_ms = 500
-    poligono = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
+    name = "zona_test_rojo"
+    risk = "yellow"
+    dwell_time_ms = 500
+    polygon = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
 "#;
 
 /// Corre `n` frames de 33ms con la entidad quieta dentro de la zona, a partir
 /// de `desde_frame`, y devuelve el estado de la FSM al final.
-fn correr_frames(
+fn run_frames(
     desde_frame: u64,
     n: u64,
     shared: &SharedConfig,
@@ -385,7 +385,7 @@ fn correr_frames(
     last_seen_ms: &mut HashMap<u64, u64>,
 ) -> RiskState {
     for frame_id in desde_frame..desde_frame + n {
-        let frame = frame_con_deteccion(frame_id, frame_id * 33, "no_helmet", 1);
+        let frame = frame_with_detection(frame_id, frame_id * 33, "no_helmet", 1);
         pipeline::process_frame(&frame, homography, entities, last_seen_ms, shared, hysteresis_rules);
     }
     entities.get(&1).expect("la entidad sigue viva").state
@@ -406,20 +406,20 @@ fn deleting_the_zone_releases_an_entity_already_latched_in_emergency_stop() {
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
 
-    let estado = correr_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    let state = run_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
     assert!(
-        matches!(estado, RiskState::EmergencyStop { .. }),
-        "precondicion: la entidad debe quedar enclavada, estado={estado:?}"
+        matches!(state, RiskState::EmergencyStop { .. }),
+        "precondicion: la entidad debe quedar enclavada, estado={state:?}"
     );
 
     // El operador borra la zona (equivale al DELETE /zones/:id de PULSE mas el
     // hot-reload del watcher).
-    *shared.zones.write().expect("lock de zonas") = IndiceZonas::nuevo(Vec::new());
+    *shared.zones.write().expect("lock de zonas") = ZoneIndex::nuevo(Vec::new());
 
     // La entidad NO se mueve: sigue detectada en el mismo lugar, frame a frame.
-    let estado = correr_frames(20, 5, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    let state = run_frames(20, 5, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
     assert_eq!(
-        estado,
+        state,
         RiskState::Safe,
         "al borrar la zona que lo justificaba, el enclavamiento debe soltarse"
     );
@@ -437,18 +437,18 @@ fn downgrading_the_zone_to_yellow_also_releases_the_latch() {
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
 
-    let estado = correr_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
-    assert!(matches!(estado, RiskState::EmergencyStop { .. }), "precondicion");
+    let state = run_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    assert!(matches!(state, RiskState::EmergencyStop { .. }), "precondicion");
 
-    let zonas = load_zones_from_toml_str(TEST_ZONES_TOML_DEGRADADA_A_AMARILLA).expect("zonas validas");
-    *shared.zones.write().expect("lock de zonas") = IndiceZonas::nuevo(zonas);
+    let zones = load_zones_from_toml_str(TEST_ZONES_TOML_DEGRADADA_A_AMARILLA).expect("zonas validas");
+    *shared.zones.write().expect("lock de zonas") = ZoneIndex::nuevo(zones);
 
     // Se suelta el enclave y la FSM re-evalua desde Safe: como la entidad
     // sigue dentro de la (ahora) zona amarilla, arranca de nuevo en Approaching.
-    let estado = correr_frames(20, 2, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    let state = run_frames(20, 2, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
     assert!(
-        matches!(estado, RiskState::Approaching { .. }),
-        "se esperaba re-evaluacion como zona amarilla, estado={estado:?}"
+        matches!(state, RiskState::Approaching { .. }),
+        "se esperaba re-evaluacion como zona amarilla, estado={state:?}"
     );
 }
 
@@ -465,13 +465,13 @@ fn latch_is_not_released_while_its_red_zone_still_exists() {
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
 
-    let estado = correr_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
-    assert!(matches!(estado, RiskState::EmergencyStop { .. }), "precondicion");
+    let state = run_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    assert!(matches!(state, RiskState::EmergencyStop { .. }), "precondicion");
 
     // La entidad deja de detectarse (salio de la zona), pero sin llegar a los
     // 2s que disparan la limpieza de entidades rancias.
     for frame_id in 20..40u64 {
-        let frame = frame_sin_detecciones(frame_id, frame_id * 33);
+        let frame = frame_without_detections(frame_id, frame_id * 33);
         pipeline::process_frame(
             &frame,
             &homography,

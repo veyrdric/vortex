@@ -6,16 +6,16 @@ use std::collections::{HashMap, HashSet};
 
 use nalgebra::Matrix3;
 
-use common::config::{NivelDeRiesgo, ZonaDeRiesgo};
+use common::config::{RiskLevel, RiskZone};
 use common::detection::{BBox, Detection, Frame};
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::config::watcher::SharedConfig;
 use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 use crate::fsm::transitions::RulesEngine as HysteresisRules;
-use crate::geometry::homography::pixel_to_world;
-use crate::geometry::rtree::IndiceZonas;
-use crate::geometry::sat::poligonos_se_intersectan;
+use crate::geometry::homography::{QuadPoints, pixel_to_world};
+use crate::geometry::rtree::ZoneIndex;
+use crate::geometry::sat::polygons_intersect;
 use crate::rules::engine::Command;
 
 /// Umbral de limpieza de entidades: si no se ve un track_id por mas de esto
@@ -36,13 +36,9 @@ pub const CRITICAL_TIMEOUT_MS: u64 = 500;
 /// del piso de planta (mismo factor de escala que homography::tests).
 /// Se reemplaza por la calibracion real una vez definido el procedimiento
 /// de calibracion de camara en planta.
-pub const CALIBRATION_PIXEL_POINTS: [(f64, f64); 4] = [
-    (0.0, 0.0),
-    (1920.0, 0.0),
-    (1920.0, 1080.0),
-    (0.0, 1080.0),
-];
-pub const CALIBRATION_WORLD_POINTS: [(f64, f64); 4] =
+pub const CALIBRATION_PIXEL_POINTS: QuadPoints =
+    [(0.0, 0.0), (1920.0, 0.0), (1920.0, 1080.0), (0.0, 1080.0)];
+pub const CALIBRATION_WORLD_POINTS: QuadPoints =
     [(0.0, 0.0), (10.0, 0.0), (10.0, 5.625), (0.0, 5.625)];
 
 fn parse_entity_class(class_name: &str) -> Option<EntityClass> {
@@ -66,7 +62,7 @@ fn command_to_str(command: Command) -> &'static str {
 /// Serializa el evento a despachar. Formato manual (no serde) porque todos
 /// los campos son valores controlados internamente (no texto arbitrario de
 /// entrada), asi que no hace falta un serializador JSON completo para esto.
-fn build_event_json(track_id: u64, zone: &ZonaDeRiesgo, command: Command, timestamp_ms: u64) -> String {
+fn build_event_json(track_id: u64, zone: &RiskZone, command: Command, timestamp_ms: u64) -> String {
     format!(
         r#"{{"track_id":{},"zone_id":{},"command":"{}","timestamp_ms":{}}}"#,
         track_id,
@@ -97,10 +93,10 @@ struct TrackSnapshot {
     bbox_norm: [f64; 4],
     state: &'static str,
     class_name: String,
-    en_zona: bool,
+    in_zone: bool,
 }
 
-fn bbox_normalizado(detection: &Detection, frame: &Frame) -> [f64; 4] {
+fn normalized_bbox(detection: &Detection, frame: &Frame) -> [f64; 4] {
     let b = detection.bounding_box();
     // .max(1.0) blinda contra frame_width/frame_height = 0 (frame corrupto
     // o pipeline Python mal configurado): sin esto, la division por cero da
@@ -108,7 +104,12 @@ fn bbox_normalizado(detection: &Detection, frame: &Frame) -> [f64; 4] {
     // Infinity), rompiendo el bbox en el frontend con [null,null,null,null].
     let ancho = (frame.frame_width as f64).max(1.0);
     let alto = (frame.frame_height as f64).max(1.0);
-    [b.x_min / ancho, b.y_min / alto, (b.x_max - b.x_min) / ancho, (b.y_max - b.y_min) / alto]
+    [
+        b.x_min / ancho,
+        b.y_min / alto,
+        (b.x_max - b.x_min) / ancho,
+        (b.y_max - b.y_min) / alto,
+    ]
 }
 
 /// Arma el mensaje `{"type":"frame", "ts", "tracks":[...]}` que se publica a
@@ -120,7 +121,7 @@ fn build_frame_message(frame: &Frame, tracks: &[TrackSnapshot]) -> String {
         .iter()
         .map(|t| {
             let mut epp = Map::new();
-            epp.insert(t.class_name.clone(), Value::Bool(t.en_zona));
+            epp.insert(t.class_name.clone(), Value::Bool(t.in_zone));
             json!({
                 "id": t.track_id,
                 "bbox": t.bbox_norm,
@@ -138,19 +139,19 @@ fn build_frame_message(frame: &Frame, tracks: &[TrackSnapshot]) -> String {
     .to_string()
 }
 
-fn severidad(riesgo: NivelDeRiesgo) -> u8 {
-    match riesgo {
-        NivelDeRiesgo::Rojo => 2,
-        NivelDeRiesgo::Amarillo => 1,
-        NivelDeRiesgo::Verde => 0,
+fn severity(risk: RiskLevel) -> u8 {
+    match risk {
+        RiskLevel::Red => 2,
+        RiskLevel::Yellow => 1,
+        RiskLevel::Green => 0,
     }
 }
 
 /// Entre las zonas cuyo poligono realmente intersecta (confirmado por SAT),
 /// elige la de mayor severidad. Una zona roja anidada dentro de un perimetro
 /// amarillo siempre prevalece sobre el perimetro que la contiene.
-fn zona_mas_severa(zonas: Vec<&ZonaDeRiesgo>) -> Option<&ZonaDeRiesgo> {
-    zonas.into_iter().max_by_key(|z| severidad(z.riesgo))
+fn most_severe_zone(zones: Vec<&RiskZone>) -> Option<&RiskZone> {
+    zones.into_iter().max_by_key(|z| severity(z.risk))
 }
 
 fn bounding_box_of(polygon: &[(f64, f64)]) -> BBox {
@@ -174,7 +175,12 @@ fn bounding_box_of(polygon: &[(f64, f64)]) -> BBox {
         }
     }
 
-    BBox { x_min, y_min, x_max, y_max }
+    BBox {
+        x_min,
+        y_min,
+        x_max,
+        y_max,
+    }
 }
 
 /// Libera el enclavamiento de `EmergencyStop` cuando la zona que lo justifico
@@ -196,14 +202,14 @@ fn bounding_box_of(polygon: &[(f64, f64)]) -> BBox {
 /// operador sobre la config, no el mero paso del tiempo ni el movimiento de la
 /// entidad. Si sigue dentro de OTRA zona roja, `update_state` la vuelve a
 /// escalar en este mismo frame.
-fn liberar_enclavamiento_huerfano(entity: &mut TrackedEntity, zonas: &IndiceZonas) {
+fn release_orphaned_latch(entity: &mut TrackedEntity, zones: &ZoneIndex) {
     let RiskState::EmergencyStop { zone_id, .. } = entity.state else {
         return;
     };
 
-    let premisa_vigente = zonas
-        .zona_por_id(zone_id)
-        .is_some_and(|z| z.riesgo == NivelDeRiesgo::Rojo);
+    let premisa_vigente = zones
+        .zone_by_id(zone_id)
+        .is_some_and(|z| z.risk == RiskLevel::Red);
 
     if !premisa_vigente {
         tracing::info!(
@@ -301,37 +307,47 @@ pub fn process_frame(
             .entry(detection.track_id)
             .or_insert_with(|| TrackedEntity::new(detection.track_id, class));
         entity.class = class;
-        entity.push_position(feet_world.0, feet_world.1, frame.timestamp_ms, POSITION_HISTORY_MAX_LEN);
-        liberar_enclavamiento_huerfano(entity, &zones);
+        entity.push_position(
+            feet_world.0,
+            feet_world.1,
+            frame.timestamp_ms,
+            POSITION_HISTORY_MAX_LEN,
+        );
+        release_orphaned_latch(entity, &zones);
 
         let world_bbox = bounding_box_of(&polygon_world);
-        let candidatas = zones.zonas_cercanas(&world_bbox);
-        let confirmadas: Vec<&ZonaDeRiesgo> = candidatas
+        let candidates = zones.nearby_zones(&world_bbox);
+        let confirmed: Vec<&RiskZone> = candidates
             .into_iter()
-            .filter(|zona| poligonos_se_intersectan(&polygon_world, &zona.poligono))
+            .filter(|zone| polygons_intersect(&polygon_world, &zone.polygon))
             .collect();
-        let zona_activa = zona_mas_severa(confirmadas);
+        let active_zone = most_severe_zone(confirmed);
 
-        entity.update_state(zona_activa, hysteresis_rules, frame.timestamp_ms);
+        entity.update_state(active_zone, hysteresis_rules, frame.timestamp_ms);
 
         tracks.push(TrackSnapshot {
             track_id: entity.track_id,
-            bbox_norm: bbox_normalizado(detection, frame),
+            bbox_norm: normalized_bbox(detection, frame),
             state: risk_state_str(entity.state),
             class_name: detection.class_name.clone(),
-            en_zona: zona_activa.is_some(),
+            in_zone: active_zone.is_some(),
         });
 
-        if let Some(zona) = zona_activa {
-            if let Some(command) = rule_engine.evaluate(entity, zona) {
-                tracing::info!(
-                    "[ALERTA] track_id={} en zone={} -> accion={}",
-                    entity.track_id,
-                    zona.id,
-                    command_to_str(command)
-                );
-                events.push(build_event_json(entity.track_id, zona, command, frame.timestamp_ms));
-            }
+        if let Some(zone) = active_zone
+            && let Some(command) = rule_engine.evaluate(entity, zone)
+        {
+            tracing::info!(
+                "[ALERTA] track_id={} en zone={} -> accion={}",
+                entity.track_id,
+                zone.id,
+                command_to_str(command)
+            );
+            events.push(build_event_json(
+                entity.track_id,
+                zone,
+                command,
+                frame.timestamp_ms,
+            ));
         }
     }
 
@@ -343,7 +359,7 @@ pub fn process_frame(
     // pausada indefinidamente hasta el barrido de limpieza de 2s.
     for (track_id, entity) in entities.iter_mut() {
         if !detected_ids.contains(track_id) {
-            liberar_enclavamiento_huerfano(entity, &zones);
+            release_orphaned_latch(entity, &zones);
             entity.update_state(None, hysteresis_rules, frame.timestamp_ms);
         }
     }

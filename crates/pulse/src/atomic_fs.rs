@@ -5,8 +5,8 @@
 //! (`zones.toml`/`rules.toml`) nunca queda en un estado parcialmente
 //! escrito e invalido para el hot-reload de VORTEX.
 //!
-//! Nota de arquitectura: el nombre del temporal incluye `std::process::id()`
-//! + un contador in-process, lo cual es suficiente para un unico proceso
+//! Nota de arquitectura: el nombre del temporal combina `std::process::id()`
+//! con un contador in-process, lo cual es suficiente para un unico proceso
 //! PULSE (la arquitectura actual). Si en el futuro se corrieran multiples
 //! instancias de PULSE compartiendo el mismo directorio de config bajo un
 //! PID namespace donde los pids se reciclan (ej. multiples contenedores),
@@ -36,8 +36,8 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
         ));
     }
 
-    let nombre = path.file_name().and_then(|n| n.to_str()).unwrap_or("atomic");
-    let tmp_path = dir.join(format!(".{nombre}.tmp-{}-{n}", std::process::id()));
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("atomic");
+    let tmp_path = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
 
     fs::write(&tmp_path, contents)
         .map_err(|e| format!("no se pudo escribir temporal {}: {e}", tmp_path.display()))?;
@@ -73,11 +73,11 @@ mod tests {
 
         atomic_write(&path, "contenido").expect("escritura atomica");
 
-        let entradas: Vec<_> = fs::read_dir(&dir)
+        let entries: Vec<_> = fs::read_dir(&dir)
             .expect("leer directorio")
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().to_string())
             .collect();
-        assert_eq!(entradas, vec!["archivo.toml".to_string()]);
+        assert_eq!(entries, vec!["archivo.toml".to_string()]);
     }
 }

@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
-use common::config::{NivelDeRiesgo, ZonaDeRiesgo};
+use common::config::{RiskLevel, RiskZone};
 
 use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 
@@ -16,12 +16,12 @@ pub enum Command {
 
 struct Rule {
     class: EntityClass,
-    zone_risk: NivelDeRiesgo,
+    zone_risk: RiskLevel,
     command: Option<Command>,
     /// Permite desactivar una regla en caliente (ej. desde el dashboard
     /// PULSE) sin borrarla del archivo. Default `true` si el campo falta,
     /// para no romper configs viejas que no lo tenian.
-    activa: bool,
+    enabled: bool,
 }
 
 /// Motor de reglas: mapea (clase de deteccion, nivel de riesgo de la zona)
@@ -72,11 +72,11 @@ impl RuleEngine {
     /// puentee la histeresis temporal ya resuelta por `fsm::transitions`.
     /// Devuelve `None` si no hay regla, si la regla no dispara ninguna accion,
     /// o si la FSM todavia no maduro lo suficiente para autorizar el comando.
-    pub fn evaluate(&self, entity: &TrackedEntity, zone: &ZonaDeRiesgo) -> Option<Command> {
+    pub fn evaluate(&self, entity: &TrackedEntity, zone: &RiskZone) -> Option<Command> {
         let command = self
             .rules
             .iter()
-            .find(|rule| rule.activa && rule.class == entity.class && rule.zone_risk == zone.riesgo)
+            .find(|rule| rule.enabled && rule.class == entity.class && rule.zone_risk == zone.risk)
             .and_then(|rule| rule.command)?;
 
         match (command, entity.state) {
@@ -106,19 +106,19 @@ fn parse_rule(value: &toml::Value) -> Result<Rule, String> {
         .get("class")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "regla invalida: falta 'class'".to_string())?;
-    let zona_str = value
-        .get("zona_riesgo")
+    let zone_str = value
+        .get("zone_risk")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "regla invalida: falta 'zona_riesgo'".to_string())?;
-    let comando_str = value.get("comando").and_then(|v| v.as_str());
+        .ok_or_else(|| "regla invalida: falta 'zone_risk'".to_string())?;
+    let command_str = value.get("command").and_then(|v| v.as_str());
     // Default true si falta: no romper configs viejas sin este campo.
-    let activa = value.get("activa").and_then(|v| v.as_bool()).unwrap_or(true);
+    let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
 
     Ok(Rule {
         class: parse_entity_class(class_str)?,
-        zone_risk: parse_nivel_de_riesgo(zona_str)?,
-        command: parse_command(comando_str)?,
-        activa,
+        zone_risk: parse_risk_level(zone_str)?,
+        command: parse_command(command_str)?,
+        enabled,
     })
 }
 
@@ -133,11 +133,11 @@ fn parse_entity_class(raw: &str) -> Result<EntityClass, String> {
     }
 }
 
-fn parse_nivel_de_riesgo(raw: &str) -> Result<NivelDeRiesgo, String> {
+fn parse_risk_level(raw: &str) -> Result<RiskLevel, String> {
     match raw {
-        "verde" => Ok(NivelDeRiesgo::Verde),
-        "amarillo" => Ok(NivelDeRiesgo::Amarillo),
-        "rojo" => Ok(NivelDeRiesgo::Rojo),
+        "green" => Ok(RiskLevel::Green),
+        "yellow" => Ok(RiskLevel::Yellow),
+        "red" => Ok(RiskLevel::Red),
         other => Err(format!("nivel de riesgo desconocido: {other}")),
     }
 }
@@ -157,34 +157,34 @@ mod tests {
 
     const TEST_RULES_TOML: &str = r#"
         [[rules]]
-        nombre = "no_helmet_rojo"
+        name = "no_helmet_rojo"
         class = "no_helmet"
-        zona_riesgo = "rojo"
-        comando = "emergency_stop"
-        activa = true
+        zone_risk = "red"
+        command = "emergency_stop"
+        enabled = true
 
         [[rules]]
-        nombre = "helmet_rojo"
+        name = "helmet_rojo"
         class = "helmet"
-        zona_riesgo = "rojo"
-        comando = "ninguno"
-        activa = true
+        zone_risk = "red"
+        command = "ninguno"
+        enabled = true
 
         [[rules]]
-        nombre = "person_amarillo"
+        name = "person_amarillo"
         class = "person"
-        zona_riesgo = "amarillo"
-        comando = "warning"
-        activa = true
+        zone_risk = "yellow"
+        command = "warning"
+        enabled = true
     "#;
 
-    fn zone(riesgo: NivelDeRiesgo) -> ZonaDeRiesgo {
-        ZonaDeRiesgo {
+    fn zone(risk: RiskLevel) -> RiskZone {
+        RiskZone {
             id: 1,
-            nombre: "zona_test".to_string(),
-            poligono: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
-            riesgo,
-            tiempo_limite_ms: 500,
+            name: "zona_test".to_string(),
+            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            risk,
+            dwell_time_ms: 500,
         }
     }
 
@@ -197,7 +197,7 @@ mod tests {
             triggered_at_ms: 1000,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+        let command = engine.evaluate(&entity, &zone(RiskLevel::Red));
 
         assert_eq!(command, Some(Command::EmergencyStop));
     }
@@ -211,7 +211,7 @@ mod tests {
             zone_id: 1,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Amarillo));
+        let command = engine.evaluate(&entity, &zone(RiskLevel::Yellow));
 
         assert_eq!(command, Some(Command::Warning));
     }
@@ -225,7 +225,7 @@ mod tests {
             triggered_at_ms: 1000,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+        let command = engine.evaluate(&entity, &zone(RiskLevel::Red));
 
         assert_eq!(command, None);
     }
@@ -239,7 +239,7 @@ mod tests {
             triggered_at_ms: 1000,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+        let command = engine.evaluate(&entity, &zone(RiskLevel::Red));
 
         assert_eq!(command, None);
     }
@@ -253,7 +253,7 @@ mod tests {
         // EmergencyStop hasta que la histeresis realmente escale.
         let entity_safe = TrackedEntity::new(1, EntityClass::NoHelmet);
         assert_eq!(
-            engine.evaluate(&entity_safe, &zone(NivelDeRiesgo::Rojo)),
+            engine.evaluate(&entity_safe, &zone(RiskLevel::Red)),
             None
         );
 
@@ -265,7 +265,7 @@ mod tests {
             zone_id: 1,
         };
         assert_eq!(
-            engine.evaluate(&entity_critical, &zone(NivelDeRiesgo::Rojo)),
+            engine.evaluate(&entity_critical, &zone(RiskLevel::Red)),
             None
         );
     }
@@ -279,7 +279,7 @@ mod tests {
             zone_id: 1,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Amarillo));
+        let command = engine.evaluate(&entity, &zone(RiskLevel::Yellow));
 
         assert_eq!(command, None);
     }
@@ -288,11 +288,11 @@ mod tests {
     fn inactive_rule_never_authorizes_a_command_even_if_fsm_matured() {
         const RULES_WITH_INACTIVE: &str = r#"
             [[rules]]
-            nombre = "no_helmet_rojo"
+            name = "no_helmet_rojo"
             class = "no_helmet"
-            zona_riesgo = "rojo"
-            comando = "emergency_stop"
-            activa = false
+            zone_risk = "red"
+            command = "emergency_stop"
+            enabled = false
         "#;
         let engine = RuleEngine::from_toml_str(RULES_WITH_INACTIVE).expect("valid rules");
         let mut entity = TrackedEntity::new(1, EntityClass::NoHelmet);
@@ -301,7 +301,7 @@ mod tests {
             triggered_at_ms: 1000,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+        let command = engine.evaluate(&entity, &zone(RiskLevel::Red));
 
         assert_eq!(
             command, None,
@@ -310,13 +310,13 @@ mod tests {
     }
 
     #[test]
-    fn rule_without_activa_field_defaults_to_active() {
+    fn rule_without_enabled_field_defaults_to_enabled() {
         const RULES_WITHOUT_ACTIVA_FIELD: &str = r#"
             [[rules]]
-            nombre = "no_helmet_rojo"
+            name = "no_helmet_rojo"
             class = "no_helmet"
-            zona_riesgo = "rojo"
-            comando = "emergency_stop"
+            zone_risk = "red"
+            command = "emergency_stop"
         "#;
         let engine = RuleEngine::from_toml_str(RULES_WITHOUT_ACTIVA_FIELD).expect("valid rules");
         let mut entity = TrackedEntity::new(1, EntityClass::NoHelmet);
@@ -325,12 +325,12 @@ mod tests {
             triggered_at_ms: 1000,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+        let command = engine.evaluate(&entity, &zone(RiskLevel::Red));
 
         assert_eq!(
             command,
             Some(Command::EmergencyStop),
-            "sin el campo 'activa' en el TOML, la regla debe comportarse como activa (default true)"
+            "sin el campo 'enabled' en el TOML, la regla debe comportarse como activa (default true)"
         );
     }
 
@@ -343,7 +343,7 @@ mod tests {
             triggered_at_ms: 1000,
         };
 
-        assert_eq!(engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo)), None);
+        assert_eq!(engine.evaluate(&entity, &zone(RiskLevel::Red)), None);
     }
 
     #[test]

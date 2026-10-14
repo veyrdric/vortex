@@ -1,9 +1,9 @@
 # Motor de reglas: mapea clase de deteccion + nivel de riesgo de zona -> comando.
 # Ver crates/vortex/src/rules/engine.rs.
 #
-# "activa" permite desactivar una regla en caliente (via hot-reload, ej. desde
+# "enabled" permite desactivar una regla en caliente (via hot-reload, ej. desde
 # el dashboard PULSE) sin borrarla del archivo. vortex::rules::engine::RuleEngine
-# ya la lee y respeta: una regla con activa=false nunca autoriza un comando,
+# ya la lee y respeta: una regla con enabled=false nunca autoriza un comando,
 # sin importar que la FSM haya madurado.
 #
 # Una regla que matchea no alcanza: la tabla autoriza QUE comando corresponde,
@@ -12,36 +12,36 @@
 # EmergencyStop.
 
 [[rules]]
-nombre = "no_helmet_rojo_emergency"
+name = "no_helmet_red_emergency"
 class = "no_helmet"
-zona_riesgo = "rojo"
-comando = "emergency_stop"
-activa = true
+zone_risk = "red"
+command = "emergency_stop"
+enabled = true
 
 [[rules]]
-nombre = "no_vest_rojo_emergency"
+name = "no_vest_red_emergency"
 class = "no_vest"
-zona_riesgo = "rojo"
-comando = "emergency_stop"
-activa = true
+zone_risk = "red"
+command = "emergency_stop"
+enabled = true
 
 [[rules]]
-nombre = "person_amarillo_warning"
+name = "person_yellow_warning"
 class = "person"
-zona_riesgo = "amarillo"
-comando = "warning"
-activa = true
+zone_risk = "yellow"
+command = "warning"
+enabled = true
 
 [[rules]]
-nombre = "no_vest_amarillo_warning"
+name = "no_vest_yellow_warning"
 class = "no_vest"
-zona_riesgo = "amarillo"
-comando = "warning"
-activa = true
+zone_risk = "yellow"
+command = "warning"
+enabled = true
 
 [[rules]]
-nombre = "no_helmet_amarillo_warning"
+name = "no_helmet_yellow_warning"
 class = "no_helmet"
-zona_riesgo = "amarillo"
-comando = "warning"
-activa = true
+zone_risk = "yellow"
+command = "warning"
+enabled = true

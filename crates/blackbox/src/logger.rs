@@ -24,10 +24,11 @@ pub struct LogEntry {
 /// asegura que cada llamada escribe al final del archivo (nunca sobreescribe
 /// ni trunca lo ya escrito) — append-only tal como pide la tarea.
 pub fn append_entry(path: &Path, entry: &LogEntry, secret: &[u8]) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        if !dir.as_os_str().is_empty() {
-            std::fs::create_dir_all(dir).with_context(|| format!("no se pudo crear el directorio {}", dir.display()))?;
-        }
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("no se pudo crear el directorio {}", dir.display()))?;
     }
 
     let hmac = integrity::compute_hmac(entry.timestamp_ns, entry.track_id, entry.zone_id, &entry.class, &entry.action, secret)?;
@@ -76,17 +77,17 @@ pub fn verify_log_integrity(path: &str) -> Result<bool> {
     let file = File::open(path).with_context(|| format!("no se pudo leer {path}"))?;
     let reader = BufReader::new(file);
 
-    for (numero_linea, linea_res) in reader.lines().enumerate() {
+    for (line_number, linea_res) in reader.lines().enumerate() {
         let linea =
-            linea_res.with_context(|| format!("{path}: error leyendo la linea {}", numero_linea + 1))?;
+            linea_res.with_context(|| format!("{path}: error leyendo la linea {}", line_number + 1))?;
         if linea.trim().is_empty() {
             continue;
         }
-        let entrada: Value = serde_json::from_str(&linea)
-            .with_context(|| format!("{path}: la linea {} no es JSON valido", numero_linea + 1))?;
+        let entry: Value = serde_json::from_str(&linea)
+            .with_context(|| format!("{path}: la linea {} no es JSON valido", line_number + 1))?;
 
-        if !integrity::verify_entry(&entrada, &secret)
-            .with_context(|| format!("{path}: la linea {} no tiene la forma esperada", numero_linea + 1))?
+        if !integrity::verify_entry(&entry, &secret)
+            .with_context(|| format!("{path}: la linea {} no tiene la forma esperada", line_number + 1))?
         {
             return Ok(false);
         }
@@ -109,10 +110,10 @@ mod tests {
         }
     }
 
-    fn test_log_path(nombre: &str) -> std::path::PathBuf {
+    fn test_log_path(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("blackbox_logger_test_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        dir.join(nombre)
+        dir.join(name)
     }
 
     #[test]
@@ -131,8 +132,8 @@ mod tests {
         let lineas: Vec<&str> = contenido.lines().collect();
         assert_eq!(lineas.len(), 3);
         for linea in lineas {
-            let entrada: serde_json::Value = serde_json::from_str(linea).expect("JSON valido");
-            assert!(integrity::verify_entry(&entrada, secret).expect("entrada bien formada"));
+            let entry: serde_json::Value = serde_json::from_str(linea).expect("JSON valido");
+            assert!(integrity::verify_entry(&entry, secret).expect("entrada bien formada"));
         }
     }
 
@@ -163,8 +164,8 @@ mod tests {
         // Simula la edicion manual de una linea: cambia track_id sin
         // recalcular el hmac.
         let contenido = std::fs::read_to_string(&path).expect("leer log");
-        let alterado = contenido.replace("\"track_id\":2", "\"track_id\":999");
-        std::fs::write(&path, alterado).expect("escribir log alterado");
+        let tampered = contenido.replace("\"track_id\":2", "\"track_id\":999");
+        std::fs::write(&path, tampered).expect("escribir log alterado");
 
         let valido = verify_log_integrity(path.to_str().expect("ruta valida")).expect("archivo legible");
         assert!(!valido, "una entrada modificada a mano debe fallar la verificacion");

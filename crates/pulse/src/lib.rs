@@ -61,7 +61,7 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Result<Route
         .route("/zones", get(zones::get_zones).post(zones::post_zone))
         .route("/zones/:id", put(zones::put_zone).delete(zones::delete_zone))
         .route("/rules", get(rules::get_rules))
-        .route("/rules/:nombre", put(rules::put_rule))
+        .route("/rules/:name", put(rules::put_rule))
         .route("/incidents", get(incidents::get_incidents))
         .route("/stream", get(stream_not_implemented))
         .route(
