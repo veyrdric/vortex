@@ -10,6 +10,24 @@
 # y el estado de la FSM autoriza CUANDO. Un warning recien se libera cuando la
 # entidad llego a Warning/Critical/EmergencyStop; un emergency_stop, solo en
 # EmergencyStop.
+#
+# ALCANCE (VORTEX-23). Una regla declara a que zonas alcanza con dos campos,
+# los dos opcionales:
+#
+#   zone_risk = "red"   -> a todas las zonas de ese color
+#   zone_id   = 7       -> a esa zona y solo a esa
+#
+# Ausente = comodin. Si matchea mas de una regla gana UNA: la mas especifica,
+# y zone_id pesa mas que zone_risk. El comando de esa regla es final, no hay
+# fallthrough hacia las mas generales. Eso es lo que permite exceptuar una zona
+# sin apagar la regla en el resto de la planta:
+#
+#   [[rules]]
+#   name = "no_helmet_pasillo_exento"
+#   class = "no_helmet"
+#   zone_id = 7            # el pasillo esta pintado de rojo por el montacargas,
+#   command = "none"       # pero ahi el casco no es obligatorio
+#   enabled = true
 
 [[rules]]
 name = "no_helmet_red_emergency"

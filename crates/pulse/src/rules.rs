@@ -21,7 +21,13 @@ use crate::toml_util::escape_toml_string;
 struct RuleEntry {
     name: String,
     class: String,
-    zone_risk: String,
+    /// Alcance de la regla. Ambos son opcionales desde VORTEX-23: una regla
+    /// puede apuntar a un color, a una zona concreta, o a ambos. PULSE no los
+    /// interpreta, pero SI tiene que conservarlos: togglear `enabled` reescribe
+    /// el archivo entero, y un campo que no se re-serializa se pierde en
+    /// silencio y cambia el alcance de la regla.
+    zone_risk: Option<String>,
+    zone_id: Option<u32>,
     command: Option<String>,
     enabled: bool,
 }
@@ -37,11 +43,16 @@ fn parse_rule(value: &toml::Value) -> Result<RuleEntry, String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| "regla invalida: falta 'class'".to_string())?
         .to_string();
-    let zone_risk = value
-        .get("zone_risk")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| "regla invalida: falta 'zone_risk'".to_string())?
-        .to_string();
+    let zone_risk = value.get("zone_risk").and_then(|v| v.as_str()).map(str::to_string);
+    let zone_id = match value.get("zone_id") {
+        None => None,
+        Some(raw) => {
+            let n = raw
+                .as_integer()
+                .ok_or_else(|| "regla invalida: 'zone_id' debe ser un entero".to_string())?;
+            Some(u32::try_from(n).map_err(|_| format!("regla invalida: zone_id fuera de rango: {n}"))?)
+        }
+    };
     let command = value.get("command").and_then(|v| v.as_str()).map(str::to_string);
     let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
 
@@ -49,6 +60,7 @@ fn parse_rule(value: &toml::Value) -> Result<RuleEntry, String> {
         name,
         class,
         zone_risk,
+        zone_id,
         command,
         enabled,
     })
@@ -70,15 +82,27 @@ fn load_rules(path: &Path) -> Result<Vec<RuleEntry>, String> {
 }
 
 fn rule_to_toml_block(r: &RuleEntry) -> String {
+    // Los campos opcionales se omiten cuando faltan en vez de escribirse
+    // vacios: `zone_risk = ""` no es un comodin para el motor, es un error
+    // de parseo.
+    let zone_risk_line = match &r.zone_risk {
+        Some(z) => format!("zone_risk = \"{}\"\n", escape_toml_string(z)),
+        None => String::new(),
+    };
+    let zone_id_line = match r.zone_id {
+        Some(id) => format!("zone_id = {id}\n"),
+        None => String::new(),
+    };
     let command_line = match &r.command {
         Some(c) => format!("command = \"{}\"\n", escape_toml_string(c)),
         None => String::new(),
     };
     format!(
-        "[[rules]]\nname = \"{}\"\nclass = \"{}\"\nzone_risk = \"{}\"\n{}enabled = {}\n",
+        "[[rules]]\nname = \"{}\"\nclass = \"{}\"\n{}{}{}enabled = {}\n",
         escape_toml_string(&r.name),
         escape_toml_string(&r.class),
-        escape_toml_string(&r.zone_risk),
+        zone_risk_line,
+        zone_id_line,
         command_line,
         r.enabled
     )
@@ -97,6 +121,7 @@ fn rule_to_json(r: &RuleEntry) -> Value {
         "name": r.name,
         "class": r.class,
         "zone_risk": r.zone_risk,
+        "zone_id": r.zone_id,
         "command": r.command,
         "enabled": r.enabled,
     })
@@ -152,15 +177,26 @@ mod tests {
             RuleEntry {
                 name: "no_helmet_rojo".to_string(),
                 class: "no_helmet".to_string(),
-                zone_risk: "red".to_string(),
+                zone_risk: Some("red".to_string()),
+                zone_id: None,
                 command: Some("emergency_stop".to_string()),
                 enabled: true,
             },
             RuleEntry {
                 name: "person_amarillo".to_string(),
                 class: "person".to_string(),
-                zone_risk: "yellow".to_string(),
+                zone_risk: Some("yellow".to_string()),
+                zone_id: None,
                 command: Some("warning".to_string()),
+                enabled: true,
+            },
+            // Excepcion por zona (VORTEX-23): sin color, apuntada a la zona 7.
+            RuleEntry {
+                name: "no_helmet_pasillo_exento".to_string(),
+                class: "no_helmet".to_string(),
+                zone_risk: None,
+                zone_id: Some(7),
+                command: Some("none".to_string()),
                 enabled: true,
             },
         ]
@@ -175,10 +211,35 @@ mod tests {
         save_rules(&path, &rules_fixture()).expect("guardar reglas");
         let releidas = load_rules(&path).expect("leer reglas");
 
-        assert_eq!(releidas.len(), 2);
+        assert_eq!(releidas.len(), 3);
         assert_eq!(releidas[0].name, "no_helmet_rojo");
         assert_eq!(releidas[0].command, Some("emergency_stop".to_string()));
         assert!(releidas[0].enabled);
+
+        // El alcance por zona tiene que sobrevivir al round-trip: si se
+        // perdiera, la excepcion pasaria a aplicar a toda la planta.
+        let exenta = &releidas[2];
+        assert_eq!(exenta.zone_id, Some(7));
+        assert_eq!(exenta.zone_risk, None);
+    }
+
+    #[test]
+    fn toggling_a_rule_preserves_the_scope_of_every_other_rule() {
+        let dir = std::env::temp_dir().join(format!("pulse_rules_test_scope_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("rules.toml");
+        save_rules(&path, &rules_fixture()).expect("guardar reglas");
+
+        // Simula lo que hace `put_rule`: cargar, tocar UNA regla, reescribir todo.
+        let mut reglas = load_rules(&path).expect("leer reglas");
+        reglas[0].enabled = false;
+        save_rules(&path, &reglas).expect("reescribir reglas");
+
+        let releidas = load_rules(&path).expect("releer reglas");
+        let exenta = releidas.iter().find(|r| r.zone_id == Some(7)).expect("la excepcion sigue ahi");
+        assert_eq!(exenta.zone_risk, None);
+        assert_eq!(exenta.command, Some("none".to_string()));
+        assert!(!releidas[0].enabled);
     }
 
     #[tokio::test]
