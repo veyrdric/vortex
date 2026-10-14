@@ -5,6 +5,11 @@
 # el dashboard PULSE) sin borrarla del archivo. vortex::rules::engine::RuleEngine
 # ya la lee y respeta: una regla con activa=false nunca autoriza un comando,
 # sin importar que la FSM haya madurado.
+#
+# Una regla que matchea no alcanza: la tabla autoriza QUE comando corresponde,
+# y el estado de la FSM autoriza CUANDO. Un warning recien se libera cuando la
+# entidad llego a Warning/Critical/EmergencyStop; un emergency_stop, solo en
+# EmergencyStop.
 
 [[rules]]
 nombre = "no_helmet_rojo_emergency"
@@ -23,6 +28,20 @@ activa = true
 [[rules]]
 nombre = "person_amarillo_warning"
 class = "person"
+zona_riesgo = "amarillo"
+comando = "warning"
+activa = true
+
+[[rules]]
+nombre = "no_vest_amarillo_warning"
+class = "no_vest"
+zona_riesgo = "amarillo"
+comando = "warning"
+activa = true
+
+[[rules]]
+nombre = "no_helmet_amarillo_warning"
+class = "no_helmet"
 zona_riesgo = "amarillo"
 comando = "warning"
 activa = true
