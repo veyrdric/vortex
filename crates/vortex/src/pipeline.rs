@@ -23,6 +23,24 @@ use crate::rules::engine::Command;
 /// descarta su estado de la FSM.
 const STALE_ENTITY_TIMEOUT_MS: u64 = 2000;
 
+/// Profundidad de la huella de una entidad sobre el piso, en metros.
+///
+/// El borde inferior del bounding box entrega el ANCHO real de la persona,
+/// pero una sola camara no puede medir su PROFUNDIDAD: la dimension que se
+/// aleja del lente queda comprimida en la imagen y no hay forma de
+/// recuperarla sin una segunda vista. 0.35 m es la profundidad tipica del
+/// cuerpo de un adulto de pie.
+pub const FOOTPRINT_DEPTH_M: f64 = 0.35;
+
+/// Ancho minimo de la huella, en metros.
+///
+/// Un bounding box degenerado (ancho cero, por una deteccion rota o un
+/// recorte en el borde del frame) produciria un poligono sin area, que para
+/// SAT no intersecta nada: la entidad se volveria invisible para el motor.
+/// Fallar hacia una huella pequeña pero real es mas seguro que fallar hacia
+/// ninguna.
+pub const FOOTPRINT_MIN_WIDTH_M: f64 = 0.20;
+
 /// Tamaño maximo del historial de posicion por entidad.
 const POSITION_HISTORY_MAX_LEN: usize = 30;
 
@@ -94,6 +112,48 @@ struct TrackSnapshot {
     state: &'static str,
     class_name: String,
     in_zone: bool,
+}
+
+/// Construye la HUELLA de una entidad sobre el piso de planta.
+///
+/// Proyecta unicamente el borde inferior del bounding box —el unico que esta
+/// sobre el plano calibrado— y le da profundidad perpendicular para formar un
+/// rectangulo. El resultado refleja el ancho verdadero de la persona: si
+/// extiende los brazos, el bbox se ensancha, el borde inferior se ensancha y
+/// la huella crece.
+///
+/// Devuelve `None` si alguno de los dos extremos se proyecta al horizonte, que
+/// es como la homografia expresa "ese pixel no corresponde a ningun punto del
+/// piso" (ver `geometry::homography`).
+fn floor_footprint(detection: &Detection, homography: &Matrix3<f64>) -> Option<Vec<(f64, f64)>> {
+    let ((left_px, left_py), (right_px, right_py)) = detection.bottom_edge();
+    let left = pixel_to_world(left_px, left_py, homography)?;
+    let right = pixel_to_world(right_px, right_py, homography)?;
+
+    let (dx, dy) = (right.0 - left.0, right.1 - left.1);
+    let width = dx.hypot(dy);
+
+    // Direccion del ancho y su perpendicular (la profundidad). Con un ancho
+    // degenerado no hay perpendicular definida: se toman ejes arbitrarios, que
+    // para un rectangulo centrado dan el mismo resultado.
+    let (ux, uy, px, py) = if width > f64::EPSILON {
+        (dx / width, dy / width, -dy / width, dx / width)
+    } else {
+        (1.0, 0.0, 0.0, 1.0)
+    };
+
+    // Se ensancha simetricamente hasta el minimo, sin mover el centro.
+    let grow = ((FOOTPRINT_MIN_WIDTH_M - width) / 2.0).max(0.0);
+    let (ax, ay) = (left.0 - ux * grow, left.1 - uy * grow);
+    let (bx, by) = (right.0 + ux * grow, right.1 + uy * grow);
+
+    let half = FOOTPRINT_DEPTH_M / 2.0;
+    Some(vec![
+        (ax - px * half, ay - py * half),
+        (bx - px * half, by - py * half),
+        (bx + px * half, by + py * half),
+        (ax + px * half, ay + py * half),
+    ])
 }
 
 fn normalized_bbox(detection: &Detection, frame: &Frame) -> [f64; 4] {
@@ -281,25 +341,13 @@ pub fn process_frame(
             continue;
         };
 
-        let corners_px = detection.as_polygon();
-        let mut polygon_world = Vec::with_capacity(corners_px.len());
-        let mut corners_ok = true;
-        for (px, py) in &corners_px {
-            match pixel_to_world(*px, *py, homography) {
-                Some(point) => polygon_world.push(point),
-                None => {
-                    corners_ok = false;
-                    break;
-                }
-            }
-        }
-        if !corners_ok {
+        let Some(polygon_world) = floor_footprint(detection, homography) else {
             tracing::warn!(
                 track_id = detection.track_id,
-                "poligono proyectado al horizonte, se ignora esta deteccion"
+                "huella proyectada al horizonte, se ignora esta deteccion"
             );
             continue;
-        }
+        };
 
         last_seen_ms.insert(detection.track_id, frame.timestamp_ms);
         detected_ids.insert(detection.track_id);
@@ -378,5 +426,129 @@ pub fn process_frame(
     FrameProcessingResult {
         frame_message: build_frame_message(frame, &tracks),
         alert_events: events,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::homography::compute_homography;
+
+    /// Camara inclinada mirando el piso: el rectangulo del piso se ve como un
+    /// TRAPECIO (borde cercano ancho abajo, borde lejano angosto arriba). Es la
+    /// unica forma de exponer el defecto: la calibracion de referencia del
+    /// modulo mapea rectangulo a rectangulo y no tiene perspectiva.
+    const PISO_PIXEL: QuadPoints = [(200.0, 1000.0), (1720.0, 1000.0), (1200.0, 400.0), (720.0, 400.0)];
+    const PISO_MUNDO: QuadPoints = [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)];
+
+    fn persona_en(x: f64, y: f64) -> (Detection, Matrix3<f64>) {
+        let p2w = compute_homography(&PISO_PIXEL, &PISO_MUNDO).expect("homografia valida");
+        let w2p = compute_homography(&PISO_MUNDO, &PISO_PIXEL).expect("inversa valida");
+        let pies = pixel_to_world(x, y, &w2p).expect("el punto cae en el frame");
+        let det = Detection {
+            track_id: 1,
+            class_id: 0,
+            class_name: "person".to_string(),
+            confidence: 0.9,
+            bbox: [pies.0 - 40.0, pies.1 - 300.0, pies.0 + 40.0, pies.1],
+        };
+        (det, p2w)
+    }
+
+    fn extremos(poly: &[(f64, f64)]) -> (f64, f64, f64, f64) {
+        let xs: Vec<f64> = poly.iter().map(|p| p.0).collect();
+        let ys: Vec<f64> = poly.iter().map(|p| p.1).collect();
+        (
+            xs.iter().cloned().fold(f64::INFINITY, f64::min),
+            xs.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+            ys.iter().cloned().fold(f64::INFINITY, f64::min),
+            ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max),
+        )
+    }
+
+    /// La huella queda donde la persona esta PARADA y con tamaño de persona.
+    #[test]
+    fn la_huella_queda_a_los_pies_bajo_perspectiva_real() {
+        let (det, h) = persona_en(3.0, 2.0);
+        let huella = floor_footprint(&det, &h).expect("la huella cae dentro del piso");
+
+        let (x_min, x_max, y_min, y_max) = extremos(&huella);
+        let centro = ((x_min + x_max) / 2.0, (y_min + y_max) / 2.0);
+
+        assert!(
+            (centro.0 - 3.0).abs() < 0.05 && (centro.1 - 2.0).abs() < 0.05,
+            "la huella deberia centrarse en los pies (3.0, 2.0), quedo en {centro:?}"
+        );
+        assert!(
+            x_max - x_min < 1.0 && y_max - y_min < 1.0,
+            "una persona no mide mas de un metro de huella: {:.2} x {:.2}",
+            x_max - x_min,
+            y_max - y_min
+        );
+    }
+
+    /// El porque del cambio, dejado como test para que no se reintroduzca:
+    /// la homografia del piso solo vale para puntos DEL piso.
+    #[test]
+    fn proyectar_el_techo_del_bbox_aterriza_metros_lejos_de_la_persona() {
+        let (det, h) = persona_en(3.0, 2.0);
+        let b = det.bounding_box();
+
+        // Esquina superior izquierda: la cabeza, a ~1.75 m del suelo.
+        let techo = pixel_to_world(b.x_min, b.y_min, &h).expect("se proyecta a algun lado");
+        let lejania = (techo.1 - 2.0).abs();
+
+        assert!(
+            lejania > 5.0,
+            "se esperaba que el techo del bbox cayera lejos de los pies, cayo a {lejania:.2} m"
+        );
+    }
+
+    /// La regresion que importa: antes, el cuadrilatero estirado hacia el
+    /// horizonte intersectaba zonas donde la persona NO estaba parada.
+    #[test]
+    fn una_persona_fuera_de_la_zona_ya_no_la_intersecta() {
+        use crate::geometry::sat::polygons_intersect;
+
+        let (det, h) = persona_en(3.0, 2.0);
+        let huella = floor_footprint(&det, &h).expect("huella valida");
+
+        // Franja del piso entre 4 m y 7 m: la persona esta a 2 m, fuera de ella.
+        let zona = vec![(0.0, 4.0), (10.0, 4.0), (10.0, 7.0), (0.0, 7.0)];
+
+        assert!(
+            !polygons_intersect(&huella, &zona),
+            "la persona esta parada a 2 m y la zona empieza a 4 m: no deberia intersectar"
+        );
+
+        // Y el metodo viejo si la intersectaba: se deja asentado el defecto.
+        let b = det.bounding_box();
+        let estirado = vec![
+            pixel_to_world(b.x_min, b.y_min, &h).unwrap(),
+            pixel_to_world(b.x_max, b.y_min, &h).unwrap(),
+            pixel_to_world(b.x_max, b.y_max, &h).unwrap(),
+            pixel_to_world(b.x_min, b.y_max, &h).unwrap(),
+        ];
+        assert!(
+            polygons_intersect(&estirado, &zona),
+            "precondicion del test: el metodo viejo SI cruzaba la zona"
+        );
+    }
+
+    /// Un bbox degenerado no puede volver invisible a la entidad.
+    #[test]
+    fn un_bbox_sin_ancho_igual_produce_una_huella_con_area() {
+        let (mut det, h) = persona_en(5.0, 3.0);
+        det.bbox[2] = det.bbox[0]; // ancho cero
+
+        let huella = floor_footprint(&det, &h).expect("huella valida");
+        let (x_min, x_max, y_min, y_max) = extremos(&huella);
+
+        assert!(
+            x_max - x_min >= FOOTPRINT_MIN_WIDTH_M - 1e-9 && y_max - y_min > 0.0,
+            "se esperaba una huella con area, quedo {:.3} x {:.3}",
+            x_max - x_min,
+            y_max - y_min
+        );
     }
 }
