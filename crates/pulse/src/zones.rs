@@ -143,10 +143,16 @@ pub fn load_zones(path: &Path) -> Result<Vec<ZonaDeRiesgo>, String> {
     let contents =
         fs::read_to_string(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
     let value = toml::Value::from_str(&contents).map_err(|e| format!("TOML invalido: {e}"))?;
-    let zonas = value
-        .get("zonas")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "config de zonas invalida: falta la clave [[zonas]]".to_string())?;
+    // `save_zones` con la lista vacia escribe solo el header de comentarios:
+    // sin la clave [[zonas]]. Si eso fuese un error, borrar la ultima zona
+    // dejaba TODA la API de zonas devolviendo 500 —incluido el POST que
+    // crearia la siguiente—, y el dashboard sin forma de salir del pozo.
+    let Some(raw) = value.get("zonas") else {
+        return Ok(Vec::new());
+    };
+    let zonas = raw.as_array().ok_or_else(|| {
+        "config de zonas invalida: 'zonas' debe ser un array de tablas [[zonas]]".to_string()
+    })?;
     zonas.iter().map(parse_zone).collect()
 }
 
@@ -375,6 +381,26 @@ mod tests {
             riesgo: NivelDeRiesgo::Rojo,
             tiempo_limite_ms: 500,
         }
+    }
+
+    #[test]
+    fn deleting_the_last_zone_round_trips_as_an_empty_list() {
+        // El caso que rompia todo: al borrar la ultima zona, `save_zones`
+        // escribe solo el header (sin [[zonas]]) y a partir de ahi CUALQUIER
+        // operacion sobre zonas —incluido crear una nueva— fallaba con 500.
+        let dir = std::env::temp_dir().join(format!("pulse_zones_test_vacio_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("zones.toml");
+
+        save_zones(&path, &[zone_fixture()]).expect("guardar una zona");
+        save_zones(&path, &[]).expect("borrar la ultima zona");
+
+        let releidas = load_zones(&path).expect("un archivo sin zonas sigue siendo valido");
+        assert!(releidas.is_empty());
+
+        // Y se puede volver a crear una: el estado vacio no es un callejon sin salida.
+        save_zones(&path, &[zone_fixture()]).expect("crear una zona nueva");
+        assert_eq!(load_zones(&path).expect("leer zonas").len(), 1);
     }
 
     #[test]

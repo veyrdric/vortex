@@ -58,10 +58,14 @@ fn load_rules(path: &Path) -> Result<Vec<RuleEntry>, String> {
     let contents =
         fs::read_to_string(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
     let value = toml::Value::from_str(&contents).map_err(|e| format!("TOML invalido: {e}"))?;
-    let reglas = value
-        .get("rules")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "config de reglas invalida: falta la clave [[rules]]".to_string())?;
+    // Igual que en `zones`: una tabla de reglas vacia se escribe sin la clave
+    // [[rules]], y eso es un estado valido, no un archivo corrupto.
+    let Some(raw) = value.get("rules") else {
+        return Ok(Vec::new());
+    };
+    let reglas = raw.as_array().ok_or_else(|| {
+        "config de reglas invalida: 'rules' debe ser un array de tablas [[rules]]".to_string()
+    })?;
     reglas.iter().map(parse_rule).collect()
 }
 

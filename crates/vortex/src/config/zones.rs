@@ -15,10 +15,19 @@ pub fn load_zones_from_file(path: &Path) -> Result<Vec<ZonaDeRiesgo>, String> {
 pub fn load_zones_from_toml_str(toml_str: &str) -> Result<Vec<ZonaDeRiesgo>, String> {
     let value = toml::Value::from_str(toml_str).map_err(|e| format!("TOML invalido: {e}"))?;
 
-    let raw_zonas = value
-        .get("zonas")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "config de zonas invalida: falta la clave [[zonas]]".to_string())?;
+    // Un archivo SIN la clave [[zonas]] no esta roto: describe una planta sin
+    // zonas configuradas (o a la que le borraron la ultima). Tratarlo como
+    // error hacia que el hot-reload fallara y `reload_zones` conservara "la
+    // configuracion anterior": el motor seguia evaluando para siempre las
+    // zonas viejas que ya solo existian en RAM, mientras el dashboard mostraba
+    // el archivo real —vacio—. Ausente => lista vacia; presente pero con el
+    // tipo equivocado => si es un error de config.
+    let Some(raw) = value.get("zonas") else {
+        return Ok(Vec::new());
+    };
+    let raw_zonas = raw.as_array().ok_or_else(|| {
+        "config de zonas invalida: 'zonas' debe ser un array de tablas [[zonas]]".to_string()
+    })?;
 
     raw_zonas.iter().map(parse_zone).collect()
 }
@@ -125,8 +134,24 @@ mod tests {
     fn loads_the_real_config_zones_toml() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/zones.toml");
 
-        let zonas = load_zones_from_file(&path).expect("config/zones.toml debe ser valido");
+        // Solo se exige que el archivo real sea PARSEABLE. Que tenga o no
+        // zonas depende de lo que el operador haya dibujado en el dashboard:
+        // cero zonas es un estado valido, no una config rota.
+        load_zones_from_file(&path).expect("config/zones.toml debe ser valido");
+    }
 
-        assert!(!zonas.is_empty());
+    #[test]
+    fn a_file_without_the_zonas_key_loads_as_an_empty_list() {
+        // Es lo que PULSE escribe al borrar la ultima zona: solo el header de
+        // comentarios. Si esto fuese un error, el hot-reload lo descartaria y
+        // el motor se quedaria con las zonas viejas en memoria para siempre.
+        let zonas = load_zones_from_toml_str("# sin zonas todavia\n").expect("archivo valido");
+
+        assert!(zonas.is_empty());
+    }
+
+    #[test]
+    fn rejects_a_zonas_key_that_is_not_an_array() {
+        assert!(load_zones_from_toml_str("zonas = 42").is_err());
     }
 }
