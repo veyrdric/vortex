@@ -46,6 +46,16 @@ impl IndiceZonas {
         }
     }
 
+    /// Busca una zona por id.
+    ///
+    /// Recorre el indice entero: no hay indice secundario por id, y no hace
+    /// falta. Las zonas son pocas (las dibuja un operador a mano) y esto se
+    /// consulta solo para las entidades enclavadas en EmergencyStop, que son
+    /// la excepcion — no por cada deteccion de cada frame.
+    pub fn zona_por_id(&self, id: u32) -> Option<&ZonaDeRiesgo> {
+        self.tree.iter().map(|z| &z.zona).find(|z| z.id == id)
+    }
+
     /// Retorna las zonas cuyo "bounding box" (envelope) se solapa con el BBox dado
     pub fn zonas_cercanas(&self, bbox: &BBox) -> Vec<&ZonaDeRiesgo> {
         let envelope = AABB::from_corners(

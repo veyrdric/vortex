@@ -360,3 +360,133 @@ fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
         );
     }
 }
+
+/// Zona con la MISMA geometria que `TEST_ZONES_TOML` pero degradada a
+/// amarilla: sirve para probar que el enclavamiento tambien se suelta cuando
+/// la zona sigue existiendo pero ya no es roja.
+const TEST_ZONES_TOML_DEGRADADA_A_AMARILLA: &str = r#"
+    [[zonas]]
+    id = 1
+    nombre = "zona_test_rojo"
+    riesgo = "amarillo"
+    tiempo_limite_ms = 500
+    poligono = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
+"#;
+
+/// Corre `n` frames de 33ms con la entidad quieta dentro de la zona, a partir
+/// de `desde_frame`, y devuelve el estado de la FSM al final.
+fn correr_frames(
+    desde_frame: u64,
+    n: u64,
+    shared: &SharedConfig,
+    homography: &Matrix3<f64>,
+    hysteresis_rules: &HysteresisRules,
+    entities: &mut HashMap<u64, TrackedEntity>,
+    last_seen_ms: &mut HashMap<u64, u64>,
+) -> RiskState {
+    for frame_id in desde_frame..desde_frame + n {
+        let frame = frame_con_deteccion(frame_id, frame_id * 33, "no_helmet", 1);
+        pipeline::process_frame(&frame, homography, entities, last_seen_ms, shared, hysteresis_rules);
+    }
+    entities.get(&1).expect("la entidad sigue viva").state
+}
+
+/// El bug: borrar la zona desde el dashboard dejaba a la entidad marcada como
+/// en zona de riesgo para siempre. `EmergencyStop` es terminal y la FSM nunca
+/// lo revisa, asi que con la persona quieta frente a la camara —sin salir del
+/// frame los 2s que activan el barrido de entidades rancias— el estado quedaba
+/// pegado aunque ya no quedara ni una sola zona configurada.
+#[test]
+fn deleting_the_zone_releases_an_entity_already_latched_in_emergency_stop() {
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    let estado = correr_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    assert!(
+        matches!(estado, RiskState::EmergencyStop { .. }),
+        "precondicion: la entidad debe quedar enclavada, estado={estado:?}"
+    );
+
+    // El operador borra la zona (equivale al DELETE /zones/:id de PULSE mas el
+    // hot-reload del watcher).
+    *shared.zones.write().expect("lock de zonas") = IndiceZonas::nuevo(Vec::new());
+
+    // La entidad NO se mueve: sigue detectada en el mismo lugar, frame a frame.
+    let estado = correr_frames(20, 5, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    assert_eq!(
+        estado,
+        RiskState::Safe,
+        "al borrar la zona que lo justificaba, el enclavamiento debe soltarse"
+    );
+}
+
+/// Misma liberacion, pero cuando la zona sigue existiendo y solo se le baja el
+/// nivel de riesgo: la premisa del enclave ("la zona 1 es roja") tambien murio.
+#[test]
+fn downgrading_the_zone_to_yellow_also_releases_the_latch() {
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    let estado = correr_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    assert!(matches!(estado, RiskState::EmergencyStop { .. }), "precondicion");
+
+    let zonas = load_zones_from_toml_str(TEST_ZONES_TOML_DEGRADADA_A_AMARILLA).expect("zonas validas");
+    *shared.zones.write().expect("lock de zonas") = IndiceZonas::nuevo(zonas);
+
+    // Se suelta el enclave y la FSM re-evalua desde Safe: como la entidad
+    // sigue dentro de la (ahora) zona amarilla, arranca de nuevo en Approaching.
+    let estado = correr_frames(20, 2, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    assert!(
+        matches!(estado, RiskState::Approaching { .. }),
+        "se esperaba re-evaluacion como zona amarilla, estado={estado:?}"
+    );
+}
+
+/// El contrapeso del test anterior: mientras la zona roja SIGA existiendo, el
+/// enclavamiento no se toca. Que el operario salga caminando no rearma la
+/// maquina — para eso `EmergencyStop` es terminal.
+#[test]
+fn latch_is_not_released_while_its_red_zone_still_exists() {
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    let estado = correr_frames(0, 20, &shared, &homography, &hysteresis_rules, &mut entities, &mut last_seen_ms);
+    assert!(matches!(estado, RiskState::EmergencyStop { .. }), "precondicion");
+
+    // La entidad deja de detectarse (salio de la zona), pero sin llegar a los
+    // 2s que disparan la limpieza de entidades rancias.
+    for frame_id in 20..40u64 {
+        let frame = frame_sin_detecciones(frame_id, frame_id * 33);
+        pipeline::process_frame(
+            &frame,
+            &homography,
+            &mut entities,
+            &mut last_seen_ms,
+            &shared,
+            &hysteresis_rules,
+        );
+    }
+
+    assert!(
+        matches!(
+            entities.get(&1).expect("la entidad sigue viva").state,
+            RiskState::EmergencyStop { .. }
+        ),
+        "el paro de emergencia no debe rearmarse solo porque la entidad se fue"
+    );
+}
