@@ -14,6 +14,7 @@ use crate::config::watcher::SharedConfig;
 use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 use crate::fsm::transitions::RulesEngine as HysteresisRules;
 use crate::geometry::homography::pixel_to_world;
+use crate::geometry::rtree::IndiceZonas;
 use crate::geometry::sat::poligonos_se_intersectan;
 use crate::rules::engine::Command;
 
@@ -176,6 +177,44 @@ fn bounding_box_of(polygon: &[(f64, f64)]) -> BBox {
     BBox { x_min, y_min, x_max, y_max }
 }
 
+/// Libera el enclavamiento de `EmergencyStop` cuando la zona que lo justifico
+/// dejo de existir en la config (o dejo de ser roja).
+///
+/// `EmergencyStop` es un estado TERMINAL a proposito: que el operario salga
+/// caminando de la zona no puede rearmar la maquina sola. Pero ese enclave se
+/// sostiene sobre una premisa —"la zona `zone_id` es una zona roja"— y cuando
+/// el operador BORRA esa zona del dashboard, la premisa desaparece.
+///
+/// Sin esto, borrar la zona dejaba a toda entidad ya enclavada marcada como en
+/// zona de riesgo para siempre: la FSM nunca revisa `EmergencyStop`, asi que el
+/// unico escape era que la persona desapareciera del frame >2s y el barrido de
+/// entidades rancias la borrara. Con la persona quieta frente a la camara, el
+/// estado quedaba pegado aunque ya no hubiera ni una sola zona configurada.
+///
+/// Esto NO es recuperacion automatica de un paro de emergencia: es soltar un
+/// enclave huerfano. La liberacion la dispara una accion explicita del
+/// operador sobre la config, no el mero paso del tiempo ni el movimiento de la
+/// entidad. Si sigue dentro de OTRA zona roja, `update_state` la vuelve a
+/// escalar en este mismo frame.
+fn liberar_enclavamiento_huerfano(entity: &mut TrackedEntity, zonas: &IndiceZonas) {
+    let RiskState::EmergencyStop { zone_id, .. } = entity.state else {
+        return;
+    };
+
+    let premisa_vigente = zonas
+        .zona_por_id(zone_id)
+        .is_some_and(|z| z.riesgo == NivelDeRiesgo::Rojo);
+
+    if !premisa_vigente {
+        tracing::info!(
+            track_id = entity.track_id,
+            zone_id,
+            "enclavamiento de emergency_stop liberado: su zona ya no existe en la config"
+        );
+        entity.state = RiskState::Safe;
+    }
+}
+
 /// Resultado de procesar un frame: los eventos de alerta (solo cuando una
 /// regla dispara un comando) y el mensaje de frame completo (siempre se
 /// produce, tenga o no alertas — representa el estado de todas las
@@ -263,6 +302,7 @@ pub fn process_frame(
             .or_insert_with(|| TrackedEntity::new(detection.track_id, class));
         entity.class = class;
         entity.push_position(feet_world.0, feet_world.1, frame.timestamp_ms, POSITION_HISTORY_MAX_LEN);
+        liberar_enclavamiento_huerfano(entity, &zones);
 
         let world_bbox = bounding_box_of(&polygon_world);
         let candidatas = zones.zonas_cercanas(&world_bbox);
@@ -303,6 +343,7 @@ pub fn process_frame(
     // pausada indefinidamente hasta el barrido de limpieza de 2s.
     for (track_id, entity) in entities.iter_mut() {
         if !detected_ids.contains(track_id) {
+            liberar_enclavamiento_huerfano(entity, &zones);
             entity.update_state(None, hysteresis_rules, frame.timestamp_ms);
         }
     }
