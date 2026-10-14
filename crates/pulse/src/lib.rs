@@ -1,6 +1,5 @@
 pub mod atomic_fs;
 pub mod cameras;
-pub mod homography;
 pub mod incidents;
 pub mod mock_proxy;
 pub mod rules;

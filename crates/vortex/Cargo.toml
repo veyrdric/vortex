@@ -6,7 +6,6 @@ edition = "2024"
 [dependencies]
 common = { path = "../common" }
 rstar = "0.12"
-nalgebra = "0.33"
 toml = "0.8"
 notify = "6"
 tracing = "0.1"

@@ -8,7 +8,7 @@ use common::detection::Frame;
 use vortex::config::watcher::{ConfigWatcher, SharedConfig};
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::homography::compute_homography;
+use common::homography::compute;
 use vortex::{network, pipeline};
 
 #[tokio::main]
@@ -35,7 +35,7 @@ async fn main() {
         }
     };
 
-    let homography = match compute_homography(&pipeline::CALIBRATION_PIXEL_POINTS, &pipeline::CALIBRATION_WORLD_POINTS)
+    let homography = match compute(&pipeline::CALIBRATION_PIXEL_POINTS, &pipeline::CALIBRATION_WORLD_POINTS)
     {
         Ok(h) => h,
         Err(err) => {

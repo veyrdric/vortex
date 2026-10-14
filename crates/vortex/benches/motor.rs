@@ -28,7 +28,7 @@ use common::detection::{BBox, Detection, Frame};
 use vortex::config::watcher::SharedConfig;
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::homography::compute_homography;
+use common::homography::compute;
 use vortex::geometry::rtree::ZoneIndex;
 use vortex::geometry::sat::polygons_intersect;
 use vortex::pipeline::{
@@ -241,7 +241,7 @@ fn build_200_detections(iteration: u64) -> Vec<Detection> {
 /// incluya trabajo real de transicion de la FSM, no solo estados ya
 /// congelados en `EmergencyStop`.
 fn bench_evaluate_frame_nominal(c: &mut Criterion) {
-    let homography = compute_homography(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS)
+    let homography = compute(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS)
         .expect("la calibracion por defecto de vortex::pipeline es valida");
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
@@ -302,7 +302,7 @@ fn bench_evaluate_frame_nominal(c: &mut Criterion) {
 /// tiempo total de este benchmark contra ese presupuesto muestra el margen
 /// real del motor incluso en el peor caso de una escena saturada de gente.
 fn bench_evaluate_frame_stress(c: &mut Criterion) {
-    let homography = compute_homography(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS)
+    let homography = compute(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS)
         .expect("la calibracion por defecto de vortex::pipeline es valida");
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
