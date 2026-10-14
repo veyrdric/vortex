@@ -46,10 +46,16 @@ impl RuleEngine {
         let value =
             toml::Value::from_str(toml_str).map_err(|e| format!("TOML invalido: {e}"))?;
 
-        let raw_rules = value
-            .get("rules")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| "config de reglas invalida: falta la clave [[rules]]".to_string())?;
+        // Sin la clave [[rules]] el motor no tiene reglas: es una tabla vacia,
+        // no un archivo corrupto. Mismo criterio que `config::zones`: si esto
+        // fuese un error, borrar la ultima regla dejaria al motor recargando
+        // para siempre la tabla anterior desde memoria.
+        let Some(raw) = value.get("rules") else {
+            return Ok(Self { rules: Vec::new() });
+        };
+        let raw_rules = raw.as_array().ok_or_else(|| {
+            "config de reglas invalida: 'rules' debe ser un array de tablas [[rules]]".to_string()
+        })?;
 
         let rules = raw_rules
             .iter()
@@ -329,18 +335,31 @@ mod tests {
     }
 
     #[test]
-    fn from_file_loads_the_real_config_rules_toml() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/rules.toml");
-
-        let engine = RuleEngine::from_file(&path).expect("config/rules.toml debe ser valido");
+    fn a_file_without_the_rules_key_loads_an_empty_table() {
+        let engine = RuleEngine::from_toml_str("# sin reglas\n").expect("archivo valido");
         let mut entity = TrackedEntity::new(1, EntityClass::NoHelmet);
         entity.state = RiskState::EmergencyStop {
             zone_id: 1,
             triggered_at_ms: 1000,
         };
 
-        let command = engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo));
+        assert_eq!(engine.evaluate(&entity, &zone(NivelDeRiesgo::Rojo)), None);
+    }
 
-        assert_eq!(command, Some(Command::EmergencyStop));
+    #[test]
+    fn rejects_a_rules_key_that_is_not_an_array() {
+        assert!(RuleEngine::from_toml_str("rules = 42").is_err());
+    }
+
+    #[test]
+    fn from_file_loads_the_real_config_rules_toml() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/rules.toml");
+
+        // Solo se exige que el archivo real sea PARSEABLE. Que una regla
+        // concreta dispare o no depende de su `activa`, que el operador
+        // togglea en caliente desde el dashboard: afirmar aca que
+        // no_helmet+rojo frena la maquina ata el test al estado operativo
+        // del momento y lo hace fallar apenas alguien pausa esa regla.
+        RuleEngine::from_file(&path).expect("config/rules.toml debe ser valido");
     }
 }
