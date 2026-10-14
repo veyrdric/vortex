@@ -26,9 +26,17 @@ pub fn pixel_to_world(px: f64, py: f64, h: &Matrix3<f64>) -> Option<(f64, f64)> 
 /// Devuelve `Err` si el sistema es singular (puntos de control colineales
 /// o duplicados) en vez de entrar en panic, ya que estos puntos suelen
 /// venir de una calibracion de camara editada por un operador.
+/// Los CUATRO puntos de correspondencia que definen una homografia.
+///
+/// Son cuatro y no una cantidad variable porque una homografia plana queda
+/// determinada exactamente por cuatro pares: con tres no hay solucion unica
+/// y con cinco habria que resolver por minimos cuadrados. Tenerlo en el tipo
+/// convierte ese requisito en un error de compilacion en vez de uno en planta.
+pub type QuadPoints = [(f64, f64); 4];
+
 pub fn compute_homography(
-    pixel_points: &[(f64, f64); 4],
-    world_points: &[(f64, f64); 4],
+    pixel_points: &QuadPoints,
+    world_points: &QuadPoints,
 ) -> Result<Matrix3<f64>, &'static str> {
     let mut a = SMatrix::<f64, 8, 8>::zeros();
     let mut b = SVector::<f64, 8>::zeros();
@@ -70,7 +78,7 @@ pub fn compute_homography(
 mod tests {
     use super::*;
 
-    fn control_points() -> ([(f64, f64); 4], [(f64, f64); 4]) {
+    fn control_points() -> (QuadPoints, QuadPoints) {
         // Frame de 1920x1080 mapeado a una zona de 10m x 5m del piso de planta.
         let pixel_points = [
             (0.0, 0.0),

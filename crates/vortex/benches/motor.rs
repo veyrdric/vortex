@@ -22,15 +22,15 @@ use std::sync::RwLock;
 
 use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, criterion_main};
 
-use common::config::{NivelDeRiesgo, ZonaDeRiesgo};
+use common::config::{RiskLevel, RiskZone};
 use common::detection::{BBox, Detection, Frame};
 
 use vortex::config::watcher::SharedConfig;
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
 use vortex::geometry::homography::compute_homography;
-use vortex::geometry::rtree::IndiceZonas;
-use vortex::geometry::sat::poligonos_se_intersectan;
+use vortex::geometry::rtree::ZoneIndex;
+use vortex::geometry::sat::polygons_intersect;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS,
 };
@@ -60,7 +60,7 @@ fn rotated_track_id(slot: u64, iteration: u64, pool_size: u64) -> u64 {
 
 // bench_sat
 
-/// Mide `poligonos_se_intersectan()` en aislamiento total: sin R-Tree, sin
+/// Mide `polygons_intersect()` en aislamiento total: sin R-Tree, sin
 /// FSM, sin motor de reglas. Es el costo minimo irreducible de UNA sola
 /// colision exacta poligono-poligono (SAT). Para el jurado: este numero
 /// pone un piso — si esto ya esta cerca del limite, el resto del pipeline
@@ -84,7 +84,7 @@ fn bench_sat(c: &mut Criterion) {
     let person_bbox: Vec<(f64, f64)> = vec![(3.0, 3.0), (4.0, 3.0), (4.0, 5.0), (3.0, 5.0)];
 
     c.bench_function("sat_8_vertices_vs_bbox", |b| {
-        b.iter(|| poligonos_se_intersectan(black_box(&octagon), black_box(&person_bbox)))
+        b.iter(|| polygons_intersect(black_box(&octagon), black_box(&person_bbox)))
     });
 }
 
@@ -94,22 +94,22 @@ fn bench_sat(c: &mut Criterion) {
 /// x=[i*10, i*10+10], y=[0,10]) — mismo layout que
 /// `geometry::rtree::tests::test_50_zonas_encuentra_3`, para que el bbox de
 /// consulta solape exactamente 3 zonas (10, 11 y 12).
-fn build_50_strip_zones() -> Vec<ZonaDeRiesgo> {
+fn build_50_strip_zones() -> Vec<RiskZone> {
     (0..50u32)
         .map(|i| {
             let x = i as f64 * 10.0;
-            ZonaDeRiesgo {
+            RiskZone {
                 id: i,
-                nombre: format!("Zone {i}"),
-                poligono: vec![(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)],
-                riesgo: NivelDeRiesgo::Rojo,
-                tiempo_limite_ms: 500,
+                name: format!("Zone {i}"),
+                polygon: vec![(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)],
+                risk: RiskLevel::Red,
+                dwell_time_ms: 500,
             }
         })
         .collect()
 }
 
-/// Mide SOLO la consulta espacial `zonas_cercanas()` — el R-Tree ya viene
+/// Mide SOLO la consulta espacial `nearby_zones()` — el R-Tree ya viene
 /// construido de antemano (bulk-load, fuera del tiempo medido: eso es costo
 /// de arranque/hot-reload, no del hot path por frame). Para el jurado: este
 /// numero demuestra que filtrar "cuales de 50 zonas hay que chequear con
@@ -118,7 +118,7 @@ fn build_50_strip_zones() -> Vec<ZonaDeRiesgo> {
 ///
 /// Input: bbox que solapa exactamente 3 de las 50 zonas indexadas.
 fn bench_rtree(c: &mut Criterion) {
-    let index = IndiceZonas::nuevo(build_50_strip_zones());
+    let index = ZoneIndex::nuevo(build_50_strip_zones());
     let bbox = BBox {
         x_min: 105.0,
         y_min: 2.0,
@@ -127,7 +127,7 @@ fn bench_rtree(c: &mut Criterion) {
     };
 
     c.bench_function("rtree_50_zonas_bbox_3_candidatas", |b| {
-        b.iter(|| index.zonas_cercanas(black_box(&bbox)))
+        b.iter(|| index.nearby_zones(black_box(&bbox)))
     });
 }
 
@@ -141,7 +141,7 @@ fn bench_rtree(c: &mut Criterion) {
 /// pasar por la homografia, para que el pipeline completo tenga trabajo
 /// real de SAT/FSM/reglas que medir (no solo R-Tree devolviendo vacio
 /// siempre).
-fn build_50_grid_zones() -> Vec<ZonaDeRiesgo> {
+fn build_50_grid_zones() -> Vec<RiskZone> {
     (0..50u32)
         .map(|i| {
             let col = (i % 10) as f64;
@@ -149,21 +149,21 @@ fn build_50_grid_zones() -> Vec<ZonaDeRiesgo> {
             let x_min = col * 1.0;
             let y_min = row * 1.125;
             let risk_level = if i % 2 == 0 {
-                NivelDeRiesgo::Rojo
+                RiskLevel::Red
             } else {
-                NivelDeRiesgo::Amarillo
+                RiskLevel::Yellow
             };
-            ZonaDeRiesgo {
+            RiskZone {
                 id: i + 1,
-                nombre: format!("Zone {}", i + 1),
-                poligono: vec![
+                name: format!("Zone {}", i + 1),
+                polygon: vec![
                     (x_min, y_min),
                     (x_min + 1.0, y_min),
                     (x_min + 1.0, y_min + 1.125),
                     (x_min, y_min + 1.125),
                 ],
-                riesgo: risk_level,
-                tiempo_limite_ms: 500,
+                risk: risk_level,
+                dwell_time_ms: 500,
             }
         })
         .collect()
@@ -174,18 +174,18 @@ const EPP_CLASSES: [&str; 5] = ["no_helmet", "helmet", "person", "no_vest", "ves
 const RULES_TOML_BENCH: &str = r#"
     [[rules]]
     class = "no_helmet"
-    zona_riesgo = "rojo"
-    comando = "emergency_stop"
+    zone_risk = "red"
+    command = "emergency_stop"
 
     [[rules]]
     class = "no_vest"
-    zona_riesgo = "rojo"
-    comando = "emergency_stop"
+    zone_risk = "red"
+    command = "emergency_stop"
 
     [[rules]]
     class = "person"
-    zona_riesgo = "amarillo"
-    comando = "warning"
+    zone_risk = "yellow"
+    command = "warning"
 "#;
 
 /// Una unica deteccion en la esquina superior izquierda del frame (mapea a
@@ -250,7 +250,7 @@ fn bench_evaluate_frame_nominal(c: &mut Criterion) {
         rules: RwLock::new(
             RuleEngine::from_toml_str(RULES_TOML_BENCH).expect("reglas de benchmark validas"),
         ),
-        zones: RwLock::new(IndiceZonas::nuevo(build_50_grid_zones())),
+        zones: RwLock::new(ZoneIndex::nuevo(build_50_grid_zones())),
     };
 
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
@@ -311,7 +311,7 @@ fn bench_evaluate_frame_stress(c: &mut Criterion) {
         rules: RwLock::new(
             RuleEngine::from_toml_str(RULES_TOML_BENCH).expect("reglas de benchmark validas"),
         ),
-        zones: RwLock::new(IndiceZonas::nuevo(build_50_grid_zones())),
+        zones: RwLock::new(ZoneIndex::nuevo(build_50_grid_zones())),
     };
 
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();

@@ -33,12 +33,12 @@ fn write_fixture_configs(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     std::fs::write(
         &zones_path,
         r#"
-            [[zonas]]
+            [[zones]]
             id = 1
-            nombre = "Zona Test"
-            riesgo = "rojo"
-            tiempo_limite_ms = 500
-            poligono = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+            name = "Zona Test"
+            risk = "red"
+            dwell_time_ms = 500
+            polygon = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
         "#,
     )
     .expect("escribir zones.toml de fixture");
@@ -47,11 +47,11 @@ fn write_fixture_configs(dir: &std::path::Path) -> (PathBuf, PathBuf) {
         &rules_path,
         r#"
             [[rules]]
-            nombre = "no_helmet_rojo"
+            name = "no_helmet_rojo"
             class = "no_helmet"
-            zona_riesgo = "rojo"
-            comando = "emergency_stop"
-            activa = true
+            zone_risk = "red"
+            command = "emergency_stop"
+            enabled = true
         "#,
     )
     .expect("escribir rules.toml de fixture");
@@ -89,36 +89,36 @@ async fn get_zones_returns_valid_json_with_pixel_coordinates() {
     assert_eq!(respuesta.status(), 200);
 
     let body: serde_json::Value = respuesta.json().await.expect("JSON valido");
-    let zonas = body.as_array().expect("la respuesta es un array");
-    assert_eq!(zonas.len(), 1);
-    assert_eq!(zonas[0]["nombre"], "Zona Test");
-    assert_eq!(zonas[0]["riesgo"], "rojo");
+    let zones = body.as_array().expect("la respuesta es un array");
+    assert_eq!(zones.len(), 1);
+    assert_eq!(zones[0]["name"], "Zona Test");
+    assert_eq!(zones[0]["risk"], "red");
     // Con homografia identidad, el poligono en pixeles es igual al de metros.
-    assert_eq!(zonas[0]["poligono"][2], serde_json::json!([2.0, 2.0]));
+    assert_eq!(zones[0]["polygon"][2], serde_json::json!([2.0, 2.0]));
 }
 
 #[tokio::test]
-async fn put_rules_with_activa_false_updates_the_file_on_disk() {
+async fn put_rules_with_enabled_false_updates_the_file_on_disk() {
     let addr = spawn_test_server().await;
     let client = reqwest::Client::new();
 
     let respuesta = client
         .put(format!("http://{addr}/rules/no_helmet_rojo"))
-        .json(&serde_json::json!({"activa": false}))
+        .json(&serde_json::json!({"enabled": false}))
         .send()
         .await
         .expect("request exitoso");
 
     assert_eq!(respuesta.status(), 200);
     let body: serde_json::Value = respuesta.json().await.expect("JSON valido");
-    assert_eq!(body["activa"], false);
+    assert_eq!(body["enabled"], false);
 
     // GET /rules debe reflejar el cambio persistido, no solo la respuesta
     // del PUT (verifica que realmente se escribio el archivo).
     let respuesta_get = reqwest::get(format!("http://{addr}/rules")).await.expect("request exitoso");
     let reglas: serde_json::Value = respuesta_get.json().await.expect("JSON valido");
-    assert_eq!(reglas[0]["nombre"], "no_helmet_rojo");
-    assert_eq!(reglas[0]["activa"], false);
+    assert_eq!(reglas[0]["name"], "no_helmet_rojo");
+    assert_eq!(reglas[0]["enabled"], false);
 }
 
 #[tokio::test]
@@ -128,7 +128,7 @@ async fn put_rules_on_unknown_name_returns_404_and_does_not_error_the_server() {
 
     let respuesta = client
         .put(format!("http://{addr}/rules/regla_que_no_existe"))
-        .json(&serde_json::json!({"activa": false}))
+        .json(&serde_json::json!({"enabled": false}))
         .send()
         .await
         .expect("request exitoso");
@@ -212,8 +212,8 @@ async fn websocket_client_receives_broadcast_messages_end_to_end() {
     // (el upgrade ya respondio, pero el handler async recien arranca).
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
-    let publicados = ws_tx.send("{\"type\":\"alert\",\"track_id\":7}".to_string());
-    assert!(publicados.is_ok(), "deberia haber al menos un suscriptor (este cliente WS)");
+    let published = ws_tx.send("{\"type\":\"alert\",\"track_id\":7}".to_string());
+    assert!(published.is_ok(), "deberia haber al menos un suscriptor (este cliente WS)");
 
     stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok();
     let mut frame_buf = [0u8; 512];

@@ -1,11 +1,11 @@
-use common::config::{NivelDeRiesgo, ZonaDeRiesgo};
+use common::config::{RiskLevel, RiskZone};
 
 use super::states::{RiskState, TrackedEntity};
 
 /// Configuracion de histeresis del motor de reglas. Placeholder minimo:
 /// el motor de reglas TOML real (con hot-reload) es una tarea posterior
-/// del Sprint 2 (`rules/`). `tiempo_limite_ms` para la transicion
-/// Approaching -> Warning ya vive en cada `ZonaDeRiesgo`; lo unico que
+/// del Sprint 2 (`rules/`). `dwell_time_ms` para la transicion
+/// Approaching -> Warning ya vive en cada `RiskZone`; lo unico que
 /// falta modelar aca es el timeout de la zona critica.
 #[derive(Debug, Clone, Copy)]
 pub struct RulesEngine {
@@ -19,19 +19,19 @@ impl TrackedEntity {
     /// (ya resuelta por el caller via R-Tree + SAT), o `None` si no esta
     /// dentro de ninguna zona. `now_ms` es el `timestamp_ms` del frame
     /// sensado, no el reloj de la CPU receptora (ver modulo `states`).
-    pub fn update_state(&mut self, zone: Option<&ZonaDeRiesgo>, rules: &RulesEngine, now_ms: u64) {
+    pub fn update_state(&mut self, zone: Option<&RiskZone>, rules: &RulesEngine, now_ms: u64) {
         let current = self.state;
 
         self.state = match current {
             RiskState::Safe => match zone {
-                Some(z) if z.riesgo == NivelDeRiesgo::Amarillo => RiskState::Approaching {
+                Some(z) if z.risk == RiskLevel::Yellow => RiskState::Approaching {
                     since_ms: now_ms,
                     zone_id: z.id,
                 },
                 // Entrada directa a zona roja sin pasar por amarilla no esta en los
                 // criterios de aceptacion, pero quedarse en Safe aca seria un hueco
                 // de seguridad: se escala directo a Critical con timer propio.
-                Some(z) if z.riesgo == NivelDeRiesgo::Rojo => RiskState::Critical {
+                Some(z) if z.risk == RiskLevel::Red => RiskState::Critical {
                     since_ms: now_ms,
                     zone_id: z.id,
                 },
@@ -39,12 +39,12 @@ impl TrackedEntity {
             },
 
             RiskState::Approaching { since_ms, zone_id } => match zone {
-                Some(z) if z.riesgo == NivelDeRiesgo::Rojo => RiskState::Critical {
+                Some(z) if z.risk == RiskLevel::Red => RiskState::Critical {
                     since_ms: now_ms,
                     zone_id: z.id,
                 },
-                Some(z) if z.id == zone_id && z.riesgo == NivelDeRiesgo::Amarillo => {
-                    if now_ms.saturating_sub(since_ms) >= z.tiempo_limite_ms {
+                Some(z) if z.id == zone_id && z.risk == RiskLevel::Yellow => {
+                    if now_ms.saturating_sub(since_ms) >= z.dwell_time_ms {
                         RiskState::Warning { since_ms, zone_id }
                     } else {
                         RiskState::Approaching { since_ms, zone_id }
@@ -54,7 +54,7 @@ impl TrackedEntity {
                 // bounding box en la frontera entre dos zonas): sigue Approaching
                 // y HEREDA since_ms — la exposicion al riesgo es ininterrumpida,
                 // resetear el timer aca anularia por completo el timeout.
-                Some(z) if z.riesgo == NivelDeRiesgo::Amarillo => RiskState::Approaching {
+                Some(z) if z.risk == RiskLevel::Yellow => RiskState::Approaching {
                     since_ms,
                     zone_id: z.id,
                 },
@@ -63,17 +63,17 @@ impl TrackedEntity {
             },
 
             RiskState::Warning { since_ms, zone_id } => match zone {
-                Some(z) if z.riesgo == NivelDeRiesgo::Rojo => RiskState::Critical {
+                Some(z) if z.risk == RiskLevel::Red => RiskState::Critical {
                     since_ms: now_ms,
                     zone_id: z.id,
                 },
-                Some(z) if z.id == zone_id && z.riesgo == NivelDeRiesgo::Amarillo => {
+                Some(z) if z.id == zone_id && z.risk == RiskLevel::Yellow => {
                     RiskState::Warning { since_ms, zone_id }
                 }
                 // Cambio a OTRA zona amarilla contigua: ya estaba escalado a
                 // Warning, se mantiene Warning en la nueva zona y HEREDA
                 // since_ms (misma razon que en Approaching).
-                Some(z) if z.riesgo == NivelDeRiesgo::Amarillo => RiskState::Warning {
+                Some(z) if z.risk == RiskLevel::Yellow => RiskState::Warning {
                     since_ms,
                     zone_id: z.id,
                 },
@@ -82,7 +82,7 @@ impl TrackedEntity {
             },
 
             RiskState::Critical { since_ms, zone_id } => match zone {
-                Some(z) if z.id == zone_id && z.riesgo == NivelDeRiesgo::Rojo => {
+                Some(z) if z.id == zone_id && z.risk == RiskLevel::Red => {
                     if now_ms.saturating_sub(since_ms) >= rules.critical_timeout_ms {
                         RiskState::EmergencyStop {
                             zone_id,
@@ -96,14 +96,14 @@ impl TrackedEntity {
                 // HEREDA since_ms — resetear aca haria que critical_timeout_ms
                 // nunca se alcance mientras el operario oscile entre zonas
                 // rojas contiguas por jitter de deteccion.
-                Some(z) if z.riesgo == NivelDeRiesgo::Rojo => RiskState::Critical {
+                Some(z) if z.risk == RiskLevel::Red => RiskState::Critical {
                     since_ms,
                     zone_id: z.id,
                 },
                 // Bajo a zona amarilla: refleja la realidad fisica actual con
                 // timer propio, en vez de un Warning fantasma que en el proximo
                 // frame (con zone = None) caeria a Safe de todas formas.
-                Some(z) if z.riesgo == NivelDeRiesgo::Amarillo => RiskState::Approaching {
+                Some(z) if z.risk == RiskLevel::Yellow => RiskState::Approaching {
                     since_ms: now_ms,
                     zone_id: z.id,
                 },
@@ -124,33 +124,33 @@ mod tests {
     use super::*;
     use super::super::states::EntityClass;
 
-    fn yellow_zone(tiempo_limite_ms: u64) -> ZonaDeRiesgo {
-        ZonaDeRiesgo {
+    fn yellow_zone(dwell_time_ms: u64) -> RiskZone {
+        RiskZone {
             id: 1,
-            nombre: "zona_amarilla_test".to_string(),
-            poligono: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
-            riesgo: NivelDeRiesgo::Amarillo,
-            tiempo_limite_ms,
+            name: "zona_amarilla_test".to_string(),
+            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            risk: RiskLevel::Yellow,
+            dwell_time_ms,
         }
     }
 
-    fn red_zone(tiempo_limite_ms: u64) -> ZonaDeRiesgo {
-        ZonaDeRiesgo {
+    fn red_zone(dwell_time_ms: u64) -> RiskZone {
+        RiskZone {
             id: 2,
-            nombre: "zona_roja_test".to_string(),
-            poligono: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
-            riesgo: NivelDeRiesgo::Rojo,
-            tiempo_limite_ms,
+            name: "zona_roja_test".to_string(),
+            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            risk: RiskLevel::Red,
+            dwell_time_ms,
         }
     }
 
-    fn zone_with(id: u32, riesgo: NivelDeRiesgo, tiempo_limite_ms: u64) -> ZonaDeRiesgo {
-        ZonaDeRiesgo {
+    fn zone_with(id: u32, risk: RiskLevel, dwell_time_ms: u64) -> RiskZone {
+        RiskZone {
             id,
-            nombre: format!("zona_test_{id}"),
-            poligono: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
-            riesgo,
-            tiempo_limite_ms,
+            name: format!("zona_test_{id}"),
+            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            risk,
+            dwell_time_ms,
         }
     }
 
@@ -159,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn stays_approaching_under_tiempo_limite_ms() {
+    fn stays_approaching_under_dwell_time_ms() {
         let zone = yellow_zone(500);
         let engine = rules(2000);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
@@ -171,7 +171,7 @@ mod tests {
     }
 
     #[test]
-    fn escalates_to_warning_after_tiempo_limite_ms() {
+    fn escalates_to_warning_after_dwell_time_ms() {
         let zone = yellow_zone(500);
         let engine = rules(2000);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
@@ -188,7 +188,7 @@ mod tests {
         let engine = rules(2000);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
 
-        // 8 frames a ~33ms cada uno (267ms totales), por debajo de tiempo_limite_ms.
+        // 8 frames a ~33ms cada uno (267ms totales), por debajo de dwell_time_ms.
         let frame_ms = 33;
         for frame in 0..8u64 {
             entity.update_state(Some(&zone), &engine, frame * frame_ms);
@@ -262,7 +262,7 @@ mod tests {
             zone_id: 2,
         };
 
-        let yellow = zone_with(3, NivelDeRiesgo::Amarillo, 500);
+        let yellow = zone_with(3, RiskLevel::Yellow, 500);
         entity.update_state(Some(&yellow), &engine, 100);
         assert!(matches!(entity.state, RiskState::Approaching { .. }));
 
@@ -274,8 +274,8 @@ mod tests {
     #[test]
     fn approaching_crossing_into_contiguous_yellow_zone_inherits_timer_and_still_escalates() {
         let engine = rules(2000);
-        let zone_a = zone_with(1, NivelDeRiesgo::Amarillo, 500);
-        let zone_b = zone_with(2, NivelDeRiesgo::Amarillo, 500);
+        let zone_a = zone_with(1, RiskLevel::Yellow, 500);
+        let zone_b = zone_with(2, RiskLevel::Yellow, 500);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
 
         entity.update_state(Some(&zone_a), &engine, 0);
@@ -287,7 +287,7 @@ mod tests {
         entity.update_state(Some(&zone_b), &engine, 33);
         assert!(matches!(entity.state, RiskState::Approaching { .. }));
 
-        // Avanza el reloj mas alla de tiempo_limite_ms (500) desde el t=0
+        // Avanza el reloj mas alla de dwell_time_ms (500) desde el t=0
         // original. Si el timer se hubiera reseteado en el cruce, esto
         // seguiria en Approaching en vez de escalar.
         entity.update_state(Some(&zone_b), &engine, 600);
@@ -303,7 +303,7 @@ mod tests {
             zone_id: 1,
         };
 
-        let zone_b = zone_with(2, NivelDeRiesgo::Amarillo, 500);
+        let zone_b = zone_with(2, RiskLevel::Yellow, 500);
         entity.update_state(Some(&zone_b), &engine, 33);
 
         assert_eq!(
@@ -324,7 +324,7 @@ mod tests {
             zone_id: 2,
         };
 
-        let zone_c = zone_with(3, NivelDeRiesgo::Rojo, 500);
+        let zone_c = zone_with(3, RiskLevel::Red, 500);
         entity.update_state(Some(&zone_c), &engine, 33);
         assert!(matches!(entity.state, RiskState::Critical { .. }));
 

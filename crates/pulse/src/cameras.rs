@@ -22,9 +22,9 @@ pub fn load_homography(path: &Path, camera_id: &str) -> Result<Matrix3, String> 
         .ok_or_else(|| format!("camara '{camera_id}' no encontrada en {}", path.display()))?;
 
     let filas = camara
-        .get("homografia")
+        .get("homography")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| format!("camara '{camera_id}' no tiene 'homografia'"))?;
+        .ok_or_else(|| format!("camara '{camera_id}' no tiene 'homography'"))?;
 
     if filas.len() != 3 {
         return Err(format!(

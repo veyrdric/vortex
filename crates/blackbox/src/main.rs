@@ -137,13 +137,13 @@ mod tests {
         process_event(raw_json, &log_path, secret).expect("evento valido");
 
         let contenido = std::fs::read_to_string(&log_path).expect("leer log");
-        let entrada: Value = serde_json::from_str(contenido.lines().next().expect("una linea")).expect("JSON valido");
+        let entry: Value = serde_json::from_str(contenido.lines().next().expect("una linea")).expect("JSON valido");
 
-        assert_eq!(entrada["track_id"], 7);
-        assert_eq!(entrada["zone_id"], 1);
-        assert_eq!(entrada["action"], "emergency_stop");
-        assert_eq!(entrada["timestamp_ns"], 1_700_000_000_000u64 * 1_000_000);
-        assert_eq!(entrada["class"], "desconocido");
+        assert_eq!(entry["track_id"], 7);
+        assert_eq!(entry["zone_id"], 1);
+        assert_eq!(entry["action"], "emergency_stop");
+        assert_eq!(entry["timestamp_ns"], 1_700_000_000_000u64 * 1_000_000);
+        assert_eq!(entry["class"], "desconocido");
     }
 
     #[test]

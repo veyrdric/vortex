@@ -68,10 +68,10 @@ pub fn verify_entry(entry: &Value, secret: &[u8]) -> Result<bool> {
     let zone_id = entry.get("zone_id").and_then(Value::as_u64).context("falta 'zone_id'")?;
     let class = entry.get("class").and_then(Value::as_str).context("falta 'class'")?;
     let action = entry.get("action").and_then(Value::as_str).context("falta 'action'")?;
-    let hmac_guardado = entry.get("hmac").and_then(Value::as_str).context("falta 'hmac'")?;
+    let stored_hmac = entry.get("hmac").and_then(Value::as_str).context("falta 'hmac'")?;
 
-    let hmac_esperado = compute_hmac(timestamp_ns, track_id, zone_id, class, action, secret)?;
-    Ok(constant_time_eq(hmac_esperado.as_bytes(), hmac_guardado.as_bytes()))
+    let expected_hmac = compute_hmac(timestamp_ns, track_id, zone_id, class, action, secret)?;
+    Ok(constant_time_eq(expected_hmac.as_bytes(), stored_hmac.as_bytes()))
 }
 
 #[cfg(test)]

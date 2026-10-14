@@ -1,6 +1,6 @@
 /// Evalúa si dos polígonos convexos se intersectan utilizando el
 /// Teorema de Ejes Separables (Separating Axis Theorem - SAT).
-pub fn poligonos_se_intersectan(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
+pub fn polygons_intersect(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
     // Manejo de polígonos degenerados (vacíos, puntos o líneas)
     // Un polígono 2D válido debe tener al menos 3 vértices
     if a.len() < 3 || b.len() < 3 {
@@ -75,64 +75,64 @@ mod tests {
     fn test_dos_cuadrados_superpuestos() {
         let a = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         let b = vec![(5.0, 5.0), (15.0, 5.0), (15.0, 15.0), (5.0, 15.0)];
-        assert!(poligonos_se_intersectan(&a, &b));
+        assert!(polygons_intersect(&a, &b));
     }
 
     #[test]
     fn test_dos_cuadrados_separados() {
         let a = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         let b = vec![(20.0, 20.0), (30.0, 20.0), (30.0, 30.0), (20.0, 30.0)];
-        assert!(!poligonos_se_intersectan(&a, &b));
+        assert!(!polygons_intersect(&a, &b));
     }
 
     #[test]
     fn test_persona_en_borde_exacto_de_zona() {
         // La zona va de 10 a 20 en X. La persona termina en X=10. Comparten el borde exactamente.
-        let zona = vec![(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0)];
+        let zone = vec![(10.0, 0.0), (20.0, 0.0), (20.0, 10.0), (10.0, 10.0)];
         let persona = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         // En SAT, compartir el borde significa que no hay un hueco estricto, por lo tanto intersectan = true.
-        assert!(poligonos_se_intersectan(&zona, &persona));
+        assert!(polygons_intersect(&zone, &persona));
     }
 
     #[test]
     fn test_poligono_degenerado_no_paniquea() {
         // Polígonos con 0, 1 o 2 puntos, o puntos repetidos
         let vacio: Vec<(f64, f64)> = vec![];
-        let un_punto = vec![(5.0, 5.0)];
+        let single_point = vec![(5.0, 5.0)];
         let linea = vec![(0.0, 0.0), (10.0, 10.0)];
         let normal = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         
         // No debe paniquear en ninguno de estos casos
-        assert!(!poligonos_se_intersectan(&vacio, &normal));
-        assert!(!poligonos_se_intersectan(&un_punto, &normal));
+        assert!(!polygons_intersect(&vacio, &normal));
+        assert!(!polygons_intersect(&single_point, &normal));
         
         // Una línea (2 puntos) ahora se descarta por seguridad (polígono degenerado)
-        assert!(!poligonos_se_intersectan(&linea, &normal));
+        assert!(!polygons_intersect(&linea, &normal));
         
         // Una línea contra un cuadrado donde NO choca
         let linea_lejos = vec![(20.0, 20.0), (30.0, 30.0)];
-        assert!(!poligonos_se_intersectan(&linea_lejos, &normal));
+        assert!(!polygons_intersect(&linea_lejos, &normal));
     }
 
     #[test]
     fn test_poligono_totalmente_dentro_de_otro() {
         let exterior = vec![(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)];
         let interior = vec![(5.0, 5.0), (10.0, 5.0), (10.0, 10.0), (5.0, 10.0)];
-        assert!(poligonos_se_intersectan(&exterior, &interior));
+        assert!(polygons_intersect(&exterior, &interior));
     }
 
     #[test]
     fn test_triangulos_intersectados() {
         let a = vec![(0.0, 0.0), (10.0, 0.0), (5.0, 10.0)];
         let b = vec![(5.0, 5.0), (15.0, 5.0), (10.0, 15.0)];
-        assert!(poligonos_se_intersectan(&a, &b));
+        assert!(polygons_intersect(&a, &b));
     }
 
     #[test]
     fn test_triangulos_separados() {
         let a = vec![(0.0, 0.0), (10.0, 0.0), (5.0, 10.0)];
         let b = vec![(20.0, 20.0), (30.0, 20.0), (25.0, 30.0)];
-        assert!(!poligonos_se_intersectan(&a, &b));
+        assert!(!polygons_intersect(&a, &b));
     }
 
     #[test]
@@ -140,6 +140,6 @@ mod tests {
         // Se tocan exactamente en el punto (10, 10)
         let a = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
         let b = vec![(10.0, 10.0), (20.0, 10.0), (20.0, 20.0), (10.0, 20.0)];
-        assert!(poligonos_se_intersectan(&a, &b));
+        assert!(polygons_intersect(&a, &b));
     }
 }

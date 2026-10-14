@@ -5,7 +5,7 @@ use std::sync::RwLock;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::geometry::rtree::IndiceZonas;
+use crate::geometry::rtree::ZoneIndex;
 use crate::rules::engine::RuleEngine;
 
 use super::zones::load_zones_from_file;
@@ -16,7 +16,7 @@ use super::zones::load_zones_from_file;
 /// reload reciente o no.
 pub struct SharedConfig {
     pub rules: RwLock<RuleEngine>,
-    pub zones: RwLock<IndiceZonas>,
+    pub zones: RwLock<ZoneIndex>,
 }
 
 impl SharedConfig {
@@ -25,7 +25,7 @@ impl SharedConfig {
     /// el motor pueda hacer.
     pub fn load(rules_path: &Path, zones_path: &Path) -> Result<Self, String> {
         let rules = RuleEngine::from_file(rules_path)?;
-        let zones = IndiceZonas::nuevo(load_zones_from_file(zones_path)?);
+        let zones = ZoneIndex::nuevo(load_zones_from_file(zones_path)?);
         Ok(Self {
             rules: RwLock::new(rules),
             zones: RwLock::new(zones),
@@ -108,12 +108,12 @@ fn reload_rules(path: &Path, shared: &Arc<SharedConfig>) {
 
 fn reload_zones(path: &Path, shared: &Arc<SharedConfig>) {
     match load_zones_from_file(path) {
-        Ok(zonas) => {
+        Ok(zones) => {
             // Bulk-load del R-Tree es O(N log N) en CPU: se computa FUERA del
             // lock. El write() solo debe proteger el intercambio de puntero
             // (O(1)), para no bloquear al hilo principal leyendo zonas por
             // cada frame mientras se reconstruye el indice espacial.
-            let nuevo_indice = IndiceZonas::nuevo(zonas);
+            let nuevo_indice = ZoneIndex::nuevo(zones);
 
             match shared.zones.write() {
                 Ok(mut guard) => {
@@ -138,7 +138,7 @@ fn reload_zones(path: &Path, shared: &Arc<SharedConfig>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::config::NivelDeRiesgo;
+    use common::config::RiskLevel;
     use common::detection::BBox;
     use std::time::{Duration, Instant};
 
@@ -177,40 +177,40 @@ mod tests {
     const RULES_WARNING_ONLY: &str = r#"
         [[rules]]
         class = "person"
-        zona_riesgo = "amarillo"
-        comando = "warning"
+        zone_risk = "yellow"
+        command = "warning"
     "#;
 
     const RULES_EMERGENCY_STOP: &str = r#"
         [[rules]]
         class = "person"
-        zona_riesgo = "amarillo"
-        comando = "emergency_stop"
+        zone_risk = "yellow"
+        command = "emergency_stop"
     "#;
 
     const ZONES_ONE: &str = r#"
-        [[zonas]]
+        [[zones]]
         id = 1
-        nombre = "zona_test"
-        riesgo = "rojo"
-        tiempo_limite_ms = 500
-        poligono = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+        name = "zona_test"
+        risk = "red"
+        dwell_time_ms = 500
+        polygon = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
     "#;
 
     const ZONES_TWO: &str = r#"
-        [[zonas]]
+        [[zones]]
         id = 1
-        nombre = "zona_test"
-        riesgo = "rojo"
-        tiempo_limite_ms = 500
-        poligono = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+        name = "zona_test"
+        risk = "red"
+        dwell_time_ms = 500
+        polygon = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
 
-        [[zonas]]
+        [[zones]]
         id = 2
-        nombre = "zona_nueva"
-        riesgo = "amarillo"
-        tiempo_limite_ms = 500
-        poligono = [[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]]
+        name = "zona_nueva"
+        risk = "yellow"
+        dwell_time_ms = 500
+        polygon = [[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]]
     "#;
 
     #[test]
@@ -233,8 +233,8 @@ mod tests {
         let zone = crate::config::zones::load_zones_from_toml_str(ZONES_ONE)
             .expect("zona de test")
             .remove(0);
-        let amarillo_zone = common::config::ZonaDeRiesgo {
-            riesgo: NivelDeRiesgo::Amarillo,
+        let amarillo_zone = common::config::RiskZone {
+            risk: RiskLevel::Yellow,
             ..zone
         };
 
@@ -276,7 +276,7 @@ mod tests {
 
         let shared =
             Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
-        let bbox_zona_nueva = BBox {
+        let bbox_new_zone = BBox {
             x_min: 21.0,
             y_min: 1.0,
             x_max: 22.0,
@@ -287,7 +287,7 @@ mod tests {
             .zones
             .read()
             .expect("lock")
-            .zonas_cercanas(&bbox_zona_nueva)
+            .nearby_zones(&bbox_new_zone)
             .is_empty());
 
         let _watcher =
@@ -301,7 +301,7 @@ mod tests {
                 .zones
                 .read()
                 .expect("lock")
-                .zonas_cercanas(&bbox_zona_nueva)
+                .nearby_zones(&bbox_new_zone)
                 .is_empty()
         });
 
@@ -331,7 +331,7 @@ mod tests {
         // reload de zonas, sabemos con certeza que el evento del TOML corrupto
         // de rules.toml ya fue procesado (y descartado sin crashear) antes.
         std::fs::write(&zones_path, ZONES_TWO).expect("sobreescribir zones.toml");
-        let bbox_zona_nueva = BBox {
+        let bbox_new_zone = BBox {
             x_min: 21.0,
             y_min: 1.0,
             x_max: 22.0,
@@ -342,7 +342,7 @@ mod tests {
                 .zones
                 .read()
                 .expect("lock")
-                .zonas_cercanas(&bbox_zona_nueva)
+                .nearby_zones(&bbox_new_zone)
                 .is_empty()
         });
         assert!(zones_reloaded, "el evento posterior de zonas no se proceso a tiempo");
@@ -354,12 +354,12 @@ mod tests {
                 zone_id: 1,
             },
         );
-        let amarillo_zone = common::config::ZonaDeRiesgo {
+        let amarillo_zone = common::config::RiskZone {
             id: 1,
-            nombre: "zona_test".to_string(),
-            poligono: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
-            riesgo: NivelDeRiesgo::Amarillo,
-            tiempo_limite_ms: 500,
+            name: "zona_test".to_string(),
+            polygon: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            risk: RiskLevel::Yellow,
+            dwell_time_ms: 500,
         };
 
         // La config anterior (RULES_WARNING_ONLY) sigue vigente: no crasheo

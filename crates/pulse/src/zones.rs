@@ -1,4 +1,4 @@
-//! REST de zonas: `common::config::ZonaDeRiesgo` vive en METROS en disco
+//! REST de zonas: `common::config::RiskZone` vive en METROS en disco
 //! (`config/zones.toml`); esta API habla en PIXELES con el frontend,
 //! convirtiendo con la homografia calibrada en `config/cameras.toml`.
 //!
@@ -16,7 +16,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use common::config::{NivelDeRiesgo, ZonaDeRiesgo};
+use common::config::{RiskLevel, RiskZone};
 use serde_json::{json, Value};
 
 use crate::atomic_fs::atomic_write;
@@ -29,49 +29,49 @@ use crate::toml_util::escape_toml_string;
 /// en su hot path de decision: sin este limite, un poligono absurdamente
 /// grande (ingresado por error o con mala intencion) degrada la latencia
 /// del motor completo.
-const MAX_POLIGONO_VERTICES: usize = 20;
+const MAX_POLYGON_VERTICES: usize = 20;
 
-/// Rango valido de `tiempo_limite_ms`. Por debajo del minimo, una sola
+/// Rango valido de `dwell_time_ms`. Por debajo del minimo, una sola
 /// deteccion de un frame (ruido del modelo) dispararia la transicion de la
 /// FSM de forma instantanea. Por encima del maximo, una zona quedaria con
 /// histeresis "congelada" por mas de un minuto, indistinguible en la
 /// practica de que la alarma esta rota.
-const MIN_TIEMPO_LIMITE_MS: u64 = 100;
-const MAX_TIEMPO_LIMITE_MS: u64 = 60_000;
+const MIN_DWELL_TIME_MS: u64 = 100;
+const MAX_DWELL_TIME_MS: u64 = 60_000;
 
-fn validar_tiempo_limite_ms(ms: u64) -> Result<(), String> {
-    if ms < MIN_TIEMPO_LIMITE_MS || ms > MAX_TIEMPO_LIMITE_MS {
+fn validate_dwell_time_ms(ms: u64) -> Result<(), String> {
+    if !(MIN_DWELL_TIME_MS..=MAX_DWELL_TIME_MS).contains(&ms) {
         Err(format!(
-            "tiempo_limite_ms debe estar entre {MIN_TIEMPO_LIMITE_MS} y {MAX_TIEMPO_LIMITE_MS}, recibido {ms}"
+            "dwell_time_ms debe estar entre {MIN_DWELL_TIME_MS} y {MAX_DWELL_TIME_MS}, recibido {ms}"
         ))
     } else {
         Ok(())
     }
 }
 
-fn validar_cantidad_vertices(cantidad: usize) -> Result<(), String> {
-    if cantidad > MAX_POLIGONO_VERTICES {
+fn validate_vertex_count(count: usize) -> Result<(), String> {
+    if count > MAX_POLYGON_VERTICES {
         Err(format!(
-            "un poligono admite como maximo {MAX_POLIGONO_VERTICES} vertices, recibido {cantidad}"
+            "un poligono admite como maximo {MAX_POLYGON_VERTICES} vertices, recibido {count}"
         ))
     } else {
         Ok(())
     }
 }
 
-fn nivel_de_riesgo_str(riesgo: NivelDeRiesgo) -> &'static str {
-    match riesgo {
-        NivelDeRiesgo::Verde => "verde",
-        NivelDeRiesgo::Amarillo => "amarillo",
-        NivelDeRiesgo::Rojo => "rojo",
+fn risk_level_str(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Green => "green",
+        RiskLevel::Yellow => "yellow",
+        RiskLevel::Red => "red",
     }
 }
 
-fn parse_nivel_de_riesgo(raw: &str) -> Result<NivelDeRiesgo, String> {
+fn parse_risk_level(raw: &str) -> Result<RiskLevel, String> {
     match raw {
-        "verde" => Ok(NivelDeRiesgo::Verde),
-        "amarillo" => Ok(NivelDeRiesgo::Amarillo),
-        "rojo" => Ok(NivelDeRiesgo::Rojo),
+        "green" => Ok(RiskLevel::Green),
+        "yellow" => Ok(RiskLevel::Yellow),
+        "red" => Ok(RiskLevel::Red),
         other => Err(format!("nivel de riesgo desconocido: {other}")),
     }
 }
@@ -91,7 +91,7 @@ fn parse_point(value: &toml::Value) -> Result<(f64, f64), String> {
     Ok((x, y))
 }
 
-fn parse_zone(value: &toml::Value) -> Result<ZonaDeRiesgo, String> {
+fn parse_zone(value: &toml::Value) -> Result<RiskZone, String> {
     let id_raw = value
         .get("id")
         .and_then(|v| v.as_integer())
@@ -103,43 +103,43 @@ fn parse_zone(value: &toml::Value) -> Result<ZonaDeRiesgo, String> {
     // alguien hace un PUT sobre la zona.
     let id = u32::try_from(id_raw)
         .map_err(|_| format!("zona invalida: 'id' ({id_raw}) debe ser un entero no negativo que entre en u32"))?;
-    let nombre = value
-        .get("nombre")
+    let name = value
+        .get("name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "zona invalida: falta 'nombre'".to_string())?
+        .ok_or_else(|| "zona invalida: falta 'name'".to_string())?
         .to_string();
-    let riesgo = parse_nivel_de_riesgo(
+    let risk = parse_risk_level(
         value
-            .get("riesgo")
+            .get("risk")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| "zona invalida: falta 'riesgo'".to_string())?,
+            .ok_or_else(|| "zona invalida: falta 'risk'".to_string())?,
     )?;
     let tiempo_raw = value
-        .get("tiempo_limite_ms")
+        .get("dwell_time_ms")
         .and_then(|v| v.as_integer())
-        .ok_or_else(|| "zona invalida: falta 'tiempo_limite_ms'".to_string())?;
-    let tiempo_limite_ms = u64::try_from(tiempo_raw)
-        .map_err(|_| format!("zona invalida: 'tiempo_limite_ms' ({tiempo_raw}) debe ser un entero no negativo"))?;
-    validar_tiempo_limite_ms(tiempo_limite_ms)?;
-    let poligono = value
-        .get("poligono")
+        .ok_or_else(|| "zona invalida: falta 'dwell_time_ms'".to_string())?;
+    let dwell_time_ms = u64::try_from(tiempo_raw)
+        .map_err(|_| format!("zona invalida: 'dwell_time_ms' ({tiempo_raw}) debe ser un entero no negativo"))?;
+    validate_dwell_time_ms(dwell_time_ms)?;
+    let polygon = value
+        .get("polygon")
         .and_then(|v| v.as_array())
-        .ok_or_else(|| "zona invalida: falta 'poligono'".to_string())?
+        .ok_or_else(|| "zona invalida: falta 'polygon'".to_string())?
         .iter()
         .map(parse_point)
         .collect::<Result<Vec<_>, String>>()?;
-    validar_cantidad_vertices(poligono.len())?;
+    validate_vertex_count(polygon.len())?;
 
-    Ok(ZonaDeRiesgo {
+    Ok(RiskZone {
         id,
-        nombre,
-        poligono,
-        riesgo,
-        tiempo_limite_ms,
+        name,
+        polygon,
+        risk,
+        dwell_time_ms,
     })
 }
 
-pub fn load_zones(path: &Path) -> Result<Vec<ZonaDeRiesgo>, String> {
+pub fn load_zones(path: &Path) -> Result<Vec<RiskZone>, String> {
     let contents =
         fs::read_to_string(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
     let value = toml::Value::from_str(&contents).map_err(|e| format!("TOML invalido: {e}"))?;
@@ -147,54 +147,54 @@ pub fn load_zones(path: &Path) -> Result<Vec<ZonaDeRiesgo>, String> {
     // sin la clave [[zonas]]. Si eso fuese un error, borrar la ultima zona
     // dejaba TODA la API de zonas devolviendo 500 —incluido el POST que
     // crearia la siguiente—, y el dashboard sin forma de salir del pozo.
-    let Some(raw) = value.get("zonas") else {
+    let Some(raw) = value.get("zones") else {
         return Ok(Vec::new());
     };
-    let zonas = raw.as_array().ok_or_else(|| {
-        "config de zonas invalida: 'zonas' debe ser un array de tablas [[zonas]]".to_string()
+    let zones = raw.as_array().ok_or_else(|| {
+        "config de zonas invalida: 'zones' debe ser un array de tablas [[zones]]".to_string()
     })?;
-    zonas.iter().map(parse_zone).collect()
+    zones.iter().map(parse_zone).collect()
 }
 
-fn zone_to_toml_block(z: &ZonaDeRiesgo) -> String {
+fn zone_to_toml_block(z: &RiskZone) -> String {
     // {:?} en vez de {} a proposito: Debug de f64 siempre imprime el punto
     // decimal (0.0, no 0), asi que TOML lo relee como float. Con {} un valor
     // entero como 0.0 se imprimiria "0" y TOML lo interpretaria como entero,
     // rompiendo `as_float()` al releer.
     let poligono_str = z
-        .poligono
+        .polygon
         .iter()
         .map(|(x, y)| format!("  [{x:?}, {y:?}],"))
         .collect::<Vec<_>>()
         .join("\n");
 
     format!(
-        "[[zonas]]\nid = {}\nnombre = \"{}\"\nriesgo = \"{}\"\ntiempo_limite_ms = {}\npoligono = [\n{}\n]\n",
+        "[[zones]]\nid = {}\nname = \"{}\"\nrisk = \"{}\"\ndwell_time_ms = {}\npolygon = [\n{}\n]\n",
         z.id,
-        escape_toml_string(&z.nombre),
-        nivel_de_riesgo_str(z.riesgo),
-        z.tiempo_limite_ms,
+        escape_toml_string(&z.name),
+        risk_level_str(z.risk),
+        z.dwell_time_ms,
         poligono_str
     )
 }
 
-fn save_zones(path: &Path, zonas: &[ZonaDeRiesgo]) -> Result<(), String> {
+fn save_zones(path: &Path, zones: &[RiskZone]) -> Result<(), String> {
     let header = "# Zonas de riesgo del piso de planta.\n\
                   # Los poligonos se definen en METROS (coordenadas del mundo real).\n\
                   # Generado/editado por crates/pulse (API REST de zonas).\n\n";
-    let cuerpo = zonas.iter().map(zone_to_toml_block).collect::<Vec<_>>().join("\n");
+    let cuerpo = zones.iter().map(zone_to_toml_block).collect::<Vec<_>>().join("\n");
     atomic_write(path, &format!("{header}{cuerpo}"))
 }
 
 /// Busca el nombre de una zona por id, para el mensaje humano de WebSocket.
 /// Relee el archivo cada vez: la frecuencia de eventos de VORTEX (alertas,
 /// no frames) es baja, asi que no justifica cachear con invalidacion.
-pub fn zone_nombre_by_id(path: &Path, zone_id: u32) -> Option<String> {
+pub fn zone_name_by_id(path: &Path, zone_id: u32) -> Option<String> {
     load_zones(path)
         .ok()?
         .into_iter()
         .find(|z| z.id == zone_id)
-        .map(|z| z.nombre)
+        .map(|z| z.name)
 }
 
 /// Convierte una zona (metros) a JSON en pixeles para el frontend. Si
@@ -203,9 +203,9 @@ pub fn zone_nombre_by_id(path: &Path, zone_id: u32) -> Option<String> {
 /// (ej. un rectangulo que llega como triangulo) rompe la trazabilidad
 /// visual que el operador usa para validar si una alarma es real, sin
 /// ningun indicio de que algo se perdio en el camino.
-fn zona_a_json_pixeles(z: &ZonaDeRiesgo, homography_inv: &homography::Matrix3) -> Result<Value, String> {
-    let poligono_px: Vec<Value> = z
-        .poligono
+fn zona_a_json_pixeles(z: &RiskZone, homography_inv: &homography::Matrix3) -> Result<Value, String> {
+    let polygon_px: Vec<Value> = z
+        .polygon
         .iter()
         .map(|&(x, y)| {
             homography::apply(homography_inv, x, y)
@@ -216,10 +216,10 @@ fn zona_a_json_pixeles(z: &ZonaDeRiesgo, homography_inv: &homography::Matrix3) -
 
     Ok(json!({
         "id": z.id,
-        "nombre": z.nombre,
-        "riesgo": nivel_de_riesgo_str(z.riesgo),
-        "tiempo_limite_ms": z.tiempo_limite_ms,
-        "poligono": poligono_px,
+        "name": z.name,
+        "risk": risk_level_str(z.risk),
+        "dwell_time_ms": z.dwell_time_ms,
+        "polygon": polygon_px,
     }))
 }
 
@@ -228,12 +228,12 @@ fn error_response(status: StatusCode, mensaje: String) -> Response {
 }
 
 pub async fn get_zones(State(state): State<AppState>) -> Response {
-    let zonas = match load_zones(&state.zones_path) {
+    let zones = match load_zones(&state.zones_path) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
-    match zonas
+    match zones
         .iter()
         .map(|z| zona_a_json_pixeles(z, &state.homography_inv))
         .collect::<Result<Vec<_>, String>>()
@@ -244,29 +244,29 @@ pub async fn get_zones(State(state): State<AppState>) -> Response {
 }
 
 /// Convierte el cuerpo del request (poligono en pixeles + metadata) en una
-/// `ZonaDeRiesgo` en metros, o `Err` con el mensaje a devolver al cliente.
-fn zona_desde_body(body: &Value, homography: &homography::Matrix3, id: u32) -> Result<ZonaDeRiesgo, String> {
-    let nombre = body
-        .get("nombre")
+/// `RiskZone` en metros, o `Err` con el mensaje a devolver al cliente.
+fn zone_from_body(body: &Value, homography: &homography::Matrix3, id: u32) -> Result<RiskZone, String> {
+    let name = body
+        .get("name")
         .and_then(Value::as_str)
-        .ok_or_else(|| "falta 'nombre'".to_string())?
+        .ok_or_else(|| "falta 'name'".to_string())?
         .to_string();
-    let riesgo = parse_nivel_de_riesgo(
-        body.get("riesgo")
+    let risk = parse_risk_level(
+        body.get("risk")
             .and_then(Value::as_str)
-            .ok_or_else(|| "falta 'riesgo'".to_string())?,
+            .ok_or_else(|| "falta 'risk'".to_string())?,
     )?;
-    let tiempo_limite_ms = body
-        .get("tiempo_limite_ms")
+    let dwell_time_ms = body
+        .get("dwell_time_ms")
         .and_then(Value::as_u64)
-        .ok_or_else(|| "falta 'tiempo_limite_ms'".to_string())?;
-    let poligono_px = body
-        .get("poligono")
+        .ok_or_else(|| "falta 'dwell_time_ms'".to_string())?;
+    let polygon_px = body
+        .get("polygon")
         .and_then(Value::as_array)
-        .ok_or_else(|| "falta 'poligono'".to_string())?;
+        .ok_or_else(|| "falta 'polygon'".to_string())?;
 
-    let mut poligono_mundo = Vec::with_capacity(poligono_px.len());
-    for punto in poligono_px {
+    let mut poligono_mundo = Vec::with_capacity(polygon_px.len());
+    for punto in polygon_px {
         let coords = punto.as_array().ok_or_else(|| "punto de poligono invalido".to_string())?;
         let px = coords.first().and_then(Value::as_f64).ok_or_else(|| "falta x en poligono".to_string())?;
         let py = coords.get(1).and_then(Value::as_f64).ok_or_else(|| "falta y en poligono".to_string())?;
@@ -277,42 +277,42 @@ fn zona_desde_body(body: &Value, homography: &homography::Matrix3, id: u32) -> R
     if poligono_mundo.len() < 3 {
         return Err("un poligono necesita al menos 3 puntos".to_string());
     }
-    validar_cantidad_vertices(poligono_mundo.len())?;
-    validar_tiempo_limite_ms(tiempo_limite_ms)?;
+    validate_vertex_count(poligono_mundo.len())?;
+    validate_dwell_time_ms(dwell_time_ms)?;
 
-    Ok(ZonaDeRiesgo {
+    Ok(RiskZone {
         id,
-        nombre,
-        poligono: poligono_mundo,
-        riesgo,
-        tiempo_limite_ms,
+        name,
+        polygon: poligono_mundo,
+        risk,
+        dwell_time_ms,
     })
 }
 
 pub async fn post_zone(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
-    let mut zonas = match load_zones(&state.zones_path) {
+    let mut zones = match load_zones(&state.zones_path) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
-    let id_maximo = zonas.iter().map(|z| z.id).max().unwrap_or(0);
+    let id_maximo = zones.iter().map(|z| z.id).max().unwrap_or(0);
     let Some(nuevo_id) = id_maximo.checked_add(1) else {
         return error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
             "no se puede generar un nuevo id de zona: se alcanzo el maximo de u32".to_string(),
         );
     };
-    let nueva_zona = match zona_desde_body(&body, &state.homography, nuevo_id) {
+    let new_zone = match zone_from_body(&body, &state.homography, nuevo_id) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, err),
     };
 
-    zonas.push(nueva_zona.clone());
-    if let Err(err) = save_zones(&state.zones_path, &zonas) {
+    zones.push(new_zone.clone());
+    if let Err(err) = save_zones(&state.zones_path, &zones) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
-    match zona_a_json_pixeles(&nueva_zona, &state.homography_inv) {
+    match zona_a_json_pixeles(&new_zone, &state.homography_inv) {
         Ok(json) => (StatusCode::CREATED, Json(json)).into_response(),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
@@ -323,44 +323,44 @@ pub async fn put_zone(
     AxumPath(id): AxumPath<u32>,
     Json(body): Json<Value>,
 ) -> Response {
-    let mut zonas = match load_zones(&state.zones_path) {
+    let mut zones = match load_zones(&state.zones_path) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
-    let Some(indice) = zonas.iter().position(|z| z.id == id) else {
+    let Some(indice) = zones.iter().position(|z| z.id == id) else {
         return error_response(StatusCode::NOT_FOUND, format!("zona {id} no encontrada"));
     };
 
-    let zona_actualizada = match zona_desde_body(&body, &state.homography, id) {
+    let updated_zone = match zone_from_body(&body, &state.homography, id) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::BAD_REQUEST, err),
     };
 
-    zonas[indice] = zona_actualizada.clone();
-    if let Err(err) = save_zones(&state.zones_path, &zonas) {
+    zones[indice] = updated_zone.clone();
+    if let Err(err) = save_zones(&state.zones_path, &zones) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
-    match zona_a_json_pixeles(&zona_actualizada, &state.homography_inv) {
+    match zona_a_json_pixeles(&updated_zone, &state.homography_inv) {
         Ok(json) => Json(json).into_response(),
         Err(err) => error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     }
 }
 
 pub async fn delete_zone(State(state): State<AppState>, AxumPath(id): AxumPath<u32>) -> Response {
-    let mut zonas = match load_zones(&state.zones_path) {
+    let mut zones = match load_zones(&state.zones_path) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
-    let len_antes = zonas.len();
-    zonas.retain(|z| z.id != id);
-    if zonas.len() == len_antes {
+    let len_antes = zones.len();
+    zones.retain(|z| z.id != id);
+    if zones.len() == len_antes {
         return error_response(StatusCode::NOT_FOUND, format!("zona {id} no encontrada"));
     }
 
-    if let Err(err) = save_zones(&state.zones_path, &zonas) {
+    if let Err(err) = save_zones(&state.zones_path, &zones) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
@@ -373,13 +373,13 @@ mod tests {
 
     const IDENTITY: homography::Matrix3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
 
-    fn zone_fixture() -> ZonaDeRiesgo {
-        ZonaDeRiesgo {
+    fn zone_fixture() -> RiskZone {
+        RiskZone {
             id: 1,
-            nombre: "Zona Test".to_string(),
-            poligono: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
-            riesgo: NivelDeRiesgo::Rojo,
-            tiempo_limite_ms: 500,
+            name: "Zona Test".to_string(),
+            polygon: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+            risk: RiskLevel::Red,
+            dwell_time_ms: 500,
         }
     }
 
@@ -409,15 +409,15 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("zones.toml");
 
-        let zonas = vec![zone_fixture()];
-        save_zones(&path, &zonas).expect("guardar zonas");
+        let zones = vec![zone_fixture()];
+        save_zones(&path, &zones).expect("guardar zonas");
         let releidas = load_zones(&path).expect("leer zonas");
 
         assert_eq!(releidas.len(), 1);
         assert_eq!(releidas[0].id, 1);
-        assert_eq!(releidas[0].nombre, "Zona Test");
-        assert_eq!(releidas[0].riesgo, NivelDeRiesgo::Rojo);
-        assert_eq!(releidas[0].poligono, vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]);
+        assert_eq!(releidas[0].name, "Zona Test");
+        assert_eq!(releidas[0].risk, RiskLevel::Red);
+        assert_eq!(releidas[0].polygon, vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]);
     }
 
     #[test]
@@ -426,12 +426,12 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("zones.toml");
 
-        let mut zona = zone_fixture();
-        zona.nombre = "Zona \"Peligrosa\"".to_string();
-        save_zones(&path, &[zona]).expect("guardar zonas");
+        let mut zone = zone_fixture();
+        zone.name = "Zona \"Peligrosa\"".to_string();
+        save_zones(&path, &[zone]).expect("guardar zonas");
 
         let releidas = load_zones(&path).expect("leer zonas");
-        assert_eq!(releidas[0].nombre, "Zona \"Peligrosa\"");
+        assert_eq!(releidas[0].name, "Zona \"Peligrosa\"");
     }
 
     #[test]
@@ -443,22 +443,22 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("zones.toml");
 
-        let mut zona = zone_fixture();
-        zona.nombre = "Zona\tCon Tab".to_string();
-        save_zones(&path, &[zona]).expect("guardar zonas");
+        let mut zone = zone_fixture();
+        zone.name = "Zona\tCon Tab".to_string();
+        save_zones(&path, &[zone]).expect("guardar zonas");
 
         let releidas = load_zones(&path).expect("leer zonas (el TOML escrito debe ser valido)");
-        assert_eq!(releidas[0].nombre, "Zona\tCon Tab");
+        assert_eq!(releidas[0].name, "Zona\tCon Tab");
     }
 
     #[test]
     fn zona_a_json_pixeles_uses_identity_matrix_unchanged() {
-        let zona = zone_fixture();
-        let json = zona_a_json_pixeles(&zona, &IDENTITY).expect("homografia identidad nunca falla");
+        let zone = zone_fixture();
+        let json = zona_a_json_pixeles(&zone, &IDENTITY).expect("homografia identidad nunca falla");
 
-        assert_eq!(json["riesgo"], "rojo");
-        assert_eq!(json["poligono"][0], json!([0.0, 0.0]));
-        assert_eq!(json["poligono"][2], json!([2.0, 2.0]));
+        assert_eq!(json["risk"], "red");
+        assert_eq!(json["polygon"][0], json!([0.0, 0.0]));
+        assert_eq!(json["polygon"][2], json!([2.0, 2.0]));
     }
 
     #[test]
@@ -469,105 +469,105 @@ mod tests {
         // proyectan bien, asi que un filter_map silencioso devolveria un
         // poligono de 3 vertices en vez de 4, sin ningun error.
         let matriz_con_horizonte: homography::Matrix3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
-        let zona = zone_fixture();
+        let zone = zone_fixture();
 
-        let resultado = zona_a_json_pixeles(&zona, &matriz_con_horizonte);
+        let result = zona_a_json_pixeles(&zone, &matriz_con_horizonte);
 
         assert!(
-            resultado.is_err(),
+            result.is_err(),
             "un vertice invalido debe fallar explicitamente, no producir un poligono truncado"
         );
     }
 
     #[test]
-    fn zona_desde_body_converts_pixels_to_world_with_identity() {
+    fn zone_from_body_converts_pixels_to_world_with_identity() {
         let body = json!({
-            "nombre": "Nueva Zona",
-            "riesgo": "amarillo",
-            "tiempo_limite_ms": 800,
-            "poligono": [[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]],
+            "name": "Nueva Zona",
+            "risk": "yellow",
+            "dwell_time_ms": 800,
+            "polygon": [[0.0, 0.0], [5.0, 0.0], [5.0, 5.0], [0.0, 5.0]],
         });
 
-        let zona = zona_desde_body(&body, &IDENTITY, 9).expect("body valido");
+        let zone = zone_from_body(&body, &IDENTITY, 9).expect("body valido");
 
-        assert_eq!(zona.id, 9);
-        assert_eq!(zona.riesgo, NivelDeRiesgo::Amarillo);
-        assert_eq!(zona.poligono, vec![(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)]);
+        assert_eq!(zone.id, 9);
+        assert_eq!(zone.risk, RiskLevel::Yellow);
+        assert_eq!(zone.polygon, vec![(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)]);
     }
 
     #[test]
-    fn zona_desde_body_rejects_polygon_with_fewer_than_3_points() {
+    fn zone_from_body_rejects_polygon_with_fewer_than_3_points() {
         let body = json!({
-            "nombre": "Zona Invalida",
-            "riesgo": "rojo",
-            "tiempo_limite_ms": 500,
-            "poligono": [[0.0, 0.0], [1.0, 1.0]],
+            "name": "Zona Invalida",
+            "risk": "red",
+            "dwell_time_ms": 500,
+            "polygon": [[0.0, 0.0], [1.0, 1.0]],
         });
 
-        let result = zona_desde_body(&body, &IDENTITY, 1);
+        let result = zone_from_body(&body, &IDENTITY, 1);
 
         assert!(result.is_err());
     }
 
     #[test]
-    fn zona_desde_body_rejects_polygon_with_more_than_max_vertices() {
-        let poligono: Vec<Value> = (0..(MAX_POLIGONO_VERTICES + 1))
+    fn zone_from_body_rejects_polygon_with_more_than_max_vertices() {
+        let polygon: Vec<Value> = (0..(MAX_POLYGON_VERTICES + 1))
             .map(|i| json!([i as f64, i as f64]))
             .collect();
         let body = json!({
-            "nombre": "Zona Con Demasiados Vertices",
-            "riesgo": "rojo",
-            "tiempo_limite_ms": 500,
-            "poligono": poligono,
+            "name": "Zona Con Demasiados Vertices",
+            "risk": "red",
+            "dwell_time_ms": 500,
+            "polygon": polygon,
         });
 
-        let result = zona_desde_body(&body, &IDENTITY, 1);
+        let result = zone_from_body(&body, &IDENTITY, 1);
 
         assert!(result.is_err());
     }
 
     #[test]
-    fn zona_desde_body_rejects_tiempo_limite_ms_below_minimum() {
+    fn zone_from_body_rejects_dwell_time_ms_below_minimum() {
         let body = json!({
-            "nombre": "Zona Instantanea",
-            "riesgo": "rojo",
-            "tiempo_limite_ms": 0,
-            "poligono": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            "name": "Zona Instantanea",
+            "risk": "red",
+            "dwell_time_ms": 0,
+            "polygon": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         });
 
-        let result = zona_desde_body(&body, &IDENTITY, 1);
+        let result = zone_from_body(&body, &IDENTITY, 1);
 
-        assert!(result.is_err(), "tiempo_limite_ms=0 dispararia la FSM de forma instantanea");
+        assert!(result.is_err(), "dwell_time_ms=0 dispararia la FSM de forma instantanea");
     }
 
     #[test]
-    fn zona_desde_body_rejects_tiempo_limite_ms_above_maximum() {
+    fn zone_from_body_rejects_dwell_time_ms_above_maximum() {
         let body = json!({
-            "nombre": "Zona Congelada",
-            "riesgo": "rojo",
-            "tiempo_limite_ms": u64::MAX,
-            "poligono": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
+            "name": "Zona Congelada",
+            "risk": "red",
+            "dwell_time_ms": u64::MAX,
+            "polygon": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]],
         });
 
-        let result = zona_desde_body(&body, &IDENTITY, 1);
+        let result = zone_from_body(&body, &IDENTITY, 1);
 
-        assert!(result.is_err(), "tiempo_limite_ms=u64::MAX congelaria la histeresis para siempre");
+        assert!(result.is_err(), "dwell_time_ms=u64::MAX congelaria la histeresis para siempre");
     }
 
     #[test]
-    fn load_zones_rejects_toml_with_out_of_range_tiempo_limite_ms() {
+    fn load_zones_rejects_toml_with_out_of_range_dwell_time_ms() {
         let dir = std::env::temp_dir().join(format!("pulse_zones_test_rango_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("zones.toml");
         fs::write(
             &path,
             r#"
-                [[zonas]]
+                [[zones]]
                 id = 1
-                nombre = "Zona Invalida"
-                riesgo = "rojo"
-                tiempo_limite_ms = 0
-                poligono = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                name = "Zona Invalida"
+                risk = "red"
+                dwell_time_ms = 0
+                polygon = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
             "#,
         )
         .expect("escribir TOML de test");

@@ -46,11 +46,11 @@ mod tests {
 
     #[test]
     fn round_trips_through_a_real_toml_parse() {
-        let nombre_con_control = "Zona\tCon\u{0001}Control\"Y\\Comillas";
-        let escapado = escape_toml_string(nombre_con_control);
-        let toml_text = format!("nombre = \"{escapado}\"\n");
+        let name_with_control = "Zona\tCon\u{0001}Control\"Y\\Comillas";
+        let escaped = escape_toml_string(name_with_control);
+        let toml_text = format!("name = \"{escaped}\"\n");
 
         let valor: toml::Value = toml_text.parse().expect("debe ser TOML valido");
-        assert_eq!(valor.get("nombre").and_then(|v| v.as_str()), Some(nombre_con_control));
+        assert_eq!(valor.get("name").and_then(|v| v.as_str()), Some(name_with_control));
     }
 }

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use crate::state::AppState;
-use crate::zones::zone_nombre_by_id;
+use crate::zones::zone_name_by_id;
 
 /// Debe coincidir con `vortex::network::PULSE_PUSH_ADDR` (puerto 5558).
 /// VORTEX conecta como PUSH a `tcp://localhost:5558`; este lado bindea.
@@ -48,12 +48,12 @@ fn traducir_evento(raw: &Value, zones_path: &Path) -> Value {
     let zone_id = raw.get("zone_id").and_then(Value::as_u64).unwrap_or(0) as u32;
     let action = raw.get("command").and_then(Value::as_str).unwrap_or("desconocido").to_string();
     let timestamp_ms = raw.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0);
-    let zone_nombre = zone_nombre_by_id(zones_path, zone_id).unwrap_or_else(|| format!("zona_{zone_id}"));
+    let zone_display_name = zone_name_by_id(zones_path, zone_id).unwrap_or_else(|| format!("zona_{zone_id}"));
 
     json!({
         "type": "alert",
         "track_id": track_id,
-        "zone": zone_nombre,
+        "zone": zone_display_name,
         "action": action,
         "timestamp_ms": timestamp_ms,
     })
@@ -174,12 +174,12 @@ mod tests {
         fs::write(
             &zones_path,
             r#"
-                [[zonas]]
+                [[zones]]
                 id = 1
-                nombre = "Zona Paletizadora A"
-                riesgo = "rojo"
-                tiempo_limite_ms = 500
-                poligono = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
+                name = "Zona Paletizadora A"
+                risk = "red"
+                dwell_time_ms = 500
+                polygon = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]]
             "#,
         )
         .expect("escribir zones.toml de test");
@@ -205,7 +205,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pulse_zmq_receiver_test_unknown_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let zones_path = dir.join("zones.toml");
-        fs::write(&zones_path, "zonas = []\n").expect("escribir zones.toml vacio");
+        fs::write(&zones_path, "zones = []\n").expect("escribir zones.toml vacio");
 
         let raw = json!({"track_id": 1, "zone_id": 99, "command": "warning", "timestamp_ms": 1});
         let traducido = traducir_evento(&raw, &zones_path);
@@ -218,7 +218,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pulse_zmq_receiver_test_incompleto_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let zones_path = dir.join("zones.toml");
-        fs::write(&zones_path, "zonas = []\n").expect("escribir zones.toml vacio");
+        fs::write(&zones_path, "zones = []\n").expect("escribir zones.toml vacio");
 
         // JSON vacio: ningun campo esperado esta presente.
         let traducido = traducir_evento(&json!({}), &zones_path);

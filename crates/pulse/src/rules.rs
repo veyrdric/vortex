@@ -1,5 +1,5 @@
 //! REST de reglas: lee/escribe `config/rules.toml`. PULSE trata `class`,
-//! `zona_riesgo` y `comando` como strings opacos (no reutiliza los enums de
+//! `zone_risk` y `comando` como strings opacos (no reutiliza los enums de
 //! `vortex::fsm`/`vortex::rules`, para no depender del crate de VORTEX):
 //! solo necesita mostrarlas y togglear `activa`, no interpretarlas.
 
@@ -19,38 +19,38 @@ use crate::toml_util::escape_toml_string;
 
 #[derive(Clone)]
 struct RuleEntry {
-    nombre: String,
+    name: String,
     class: String,
-    zona_riesgo: String,
-    comando: Option<String>,
-    activa: bool,
+    zone_risk: String,
+    command: Option<String>,
+    enabled: bool,
 }
 
 fn parse_rule(value: &toml::Value) -> Result<RuleEntry, String> {
-    let nombre = value
-        .get("nombre")
+    let name = value
+        .get("name")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "regla invalida: falta 'nombre'".to_string())?
+        .ok_or_else(|| "regla invalida: falta 'name'".to_string())?
         .to_string();
     let class = value
         .get("class")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "regla invalida: falta 'class'".to_string())?
         .to_string();
-    let zona_riesgo = value
-        .get("zona_riesgo")
+    let zone_risk = value
+        .get("zone_risk")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| "regla invalida: falta 'zona_riesgo'".to_string())?
+        .ok_or_else(|| "regla invalida: falta 'zone_risk'".to_string())?
         .to_string();
-    let comando = value.get("comando").and_then(|v| v.as_str()).map(str::to_string);
-    let activa = value.get("activa").and_then(|v| v.as_bool()).unwrap_or(true);
+    let command = value.get("command").and_then(|v| v.as_str()).map(str::to_string);
+    let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
 
     Ok(RuleEntry {
-        nombre,
+        name,
         class,
-        zona_riesgo,
-        comando,
-        activa,
+        zone_risk,
+        command,
+        enabled,
     })
 }
 
@@ -70,23 +70,23 @@ fn load_rules(path: &Path) -> Result<Vec<RuleEntry>, String> {
 }
 
 fn rule_to_toml_block(r: &RuleEntry) -> String {
-    let comando_linea = match &r.comando {
-        Some(c) => format!("comando = \"{}\"\n", escape_toml_string(c)),
+    let command_line = match &r.command {
+        Some(c) => format!("command = \"{}\"\n", escape_toml_string(c)),
         None => String::new(),
     };
     format!(
-        "[[rules]]\nnombre = \"{}\"\nclass = \"{}\"\nzona_riesgo = \"{}\"\n{}activa = {}\n",
-        escape_toml_string(&r.nombre),
+        "[[rules]]\nname = \"{}\"\nclass = \"{}\"\nzone_risk = \"{}\"\n{}enabled = {}\n",
+        escape_toml_string(&r.name),
         escape_toml_string(&r.class),
-        escape_toml_string(&r.zona_riesgo),
-        comando_linea,
-        r.activa
+        escape_toml_string(&r.zone_risk),
+        command_line,
+        r.enabled
     )
 }
 
 fn save_rules(path: &Path, reglas: &[RuleEntry]) -> Result<(), String> {
     let header = "# Motor de reglas: mapea clase de deteccion + nivel de riesgo de zona -> comando.\n\
-                  # \"activa\" permite desactivar una regla en caliente sin borrarla del archivo.\n\
+                  # \"enabled\" permite desactivar una regla en caliente sin borrarla del archivo.\n\
                   # Generado/editado por crates/pulse (API REST de reglas).\n\n";
     let cuerpo = reglas.iter().map(rule_to_toml_block).collect::<Vec<_>>().join("\n");
     atomic_write(path, &format!("{header}{cuerpo}"))
@@ -94,11 +94,11 @@ fn save_rules(path: &Path, reglas: &[RuleEntry]) -> Result<(), String> {
 
 fn rule_to_json(r: &RuleEntry) -> Value {
     json!({
-        "nombre": r.nombre,
+        "name": r.name,
         "class": r.class,
-        "zona_riesgo": r.zona_riesgo,
-        "comando": r.comando,
-        "activa": r.activa,
+        "zone_risk": r.zone_risk,
+        "command": r.command,
+        "enabled": r.enabled,
     })
 }
 
@@ -118,11 +118,11 @@ pub async fn get_rules(State(state): State<AppState>) -> Response {
 
 pub async fn put_rule(
     State(state): State<AppState>,
-    AxumPath(nombre): AxumPath<String>,
+    AxumPath(name): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
-    let Some(activa) = body.get("activa").and_then(Value::as_bool) else {
-        return error_response(StatusCode::BAD_REQUEST, "falta 'activa' (bool) en el body".to_string());
+    let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
+        return error_response(StatusCode::BAD_REQUEST, "falta 'enabled' (bool) en el body".to_string());
     };
 
     let mut reglas = match load_rules(&state.rules_path) {
@@ -130,17 +130,17 @@ pub async fn put_rule(
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
     };
 
-    let Some(regla) = reglas.iter_mut().find(|r| r.nombre == nombre) else {
-        return error_response(StatusCode::NOT_FOUND, format!("regla '{nombre}' no encontrada"));
+    let Some(regla) = reglas.iter_mut().find(|r| r.name == name) else {
+        return error_response(StatusCode::NOT_FOUND, format!("regla '{name}' no encontrada"));
     };
-    regla.activa = activa;
-    let actualizada = regla.clone();
+    regla.enabled = enabled;
+    let updated = regla.clone();
 
     if let Err(err) = save_rules(&state.rules_path, &reglas) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
     }
 
-    Json(rule_to_json(&actualizada)).into_response()
+    Json(rule_to_json(&updated)).into_response()
 }
 
 #[cfg(test)]
@@ -150,18 +150,18 @@ mod tests {
     fn rules_fixture() -> Vec<RuleEntry> {
         vec![
             RuleEntry {
-                nombre: "no_helmet_rojo".to_string(),
+                name: "no_helmet_rojo".to_string(),
                 class: "no_helmet".to_string(),
-                zona_riesgo: "rojo".to_string(),
-                comando: Some("emergency_stop".to_string()),
-                activa: true,
+                zone_risk: "red".to_string(),
+                command: Some("emergency_stop".to_string()),
+                enabled: true,
             },
             RuleEntry {
-                nombre: "person_amarillo".to_string(),
+                name: "person_amarillo".to_string(),
                 class: "person".to_string(),
-                zona_riesgo: "amarillo".to_string(),
-                comando: Some("warning".to_string()),
-                activa: true,
+                zone_risk: "yellow".to_string(),
+                command: Some("warning".to_string()),
+                enabled: true,
             },
         ]
     }
@@ -176,13 +176,13 @@ mod tests {
         let releidas = load_rules(&path).expect("leer reglas");
 
         assert_eq!(releidas.len(), 2);
-        assert_eq!(releidas[0].nombre, "no_helmet_rojo");
-        assert_eq!(releidas[0].comando, Some("emergency_stop".to_string()));
-        assert!(releidas[0].activa);
+        assert_eq!(releidas[0].name, "no_helmet_rojo");
+        assert_eq!(releidas[0].command, Some("emergency_stop".to_string()));
+        assert!(releidas[0].enabled);
     }
 
     #[tokio::test]
-    async fn put_rule_flips_activa_to_false_and_persists_it_to_disk() {
+    async fn put_rule_flips_enabled_to_false_and_persists_it_to_disk() {
         let dir = std::env::temp_dir().join(format!("pulse_rules_test_put_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let rules_path = dir.join("rules.toml");
@@ -199,7 +199,7 @@ mod tests {
         let response = put_rule(
             State(state),
             AxumPath("no_helmet_rojo".to_string()),
-            Json(json!({"activa": false})),
+            Json(json!({"enabled": false})),
         )
         .await;
 
@@ -208,12 +208,12 @@ mod tests {
         // Verifica que el archivo en disco realmente se actualizo, no solo
         // la respuesta HTTP.
         let releidas = load_rules(&rules_path).expect("leer reglas tras el PUT");
-        let regla = releidas.iter().find(|r| r.nombre == "no_helmet_rojo").expect("regla presente");
-        assert!(!regla.activa, "activa deberia haber quedado en false en el archivo");
+        let regla = releidas.iter().find(|r| r.name == "no_helmet_rojo").expect("regla presente");
+        assert!(!regla.enabled, "enabled deberia haber quedado en false en el archivo");
 
         // La otra regla no debe haberse tocado.
-        let otra = releidas.iter().find(|r| r.nombre == "person_amarillo").expect("otra regla presente");
-        assert!(otra.activa);
+        let otra = releidas.iter().find(|r| r.name == "person_amarillo").expect("otra regla presente");
+        assert!(otra.enabled);
     }
 
     #[tokio::test]
@@ -234,7 +234,7 @@ mod tests {
         let response = put_rule(
             State(state),
             AxumPath("no_existe".to_string()),
-            Json(json!({"activa": false})),
+            Json(json!({"enabled": false})),
         )
         .await;
 
