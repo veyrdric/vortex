@@ -62,16 +62,21 @@ impl Detection {
         ((b.x_min + b.x_max) / 2.0, b.y_max)
     }
 
-    /// Convierte el bounding box a un polígono de 4 vértices (en sentido horario).
-    /// Necesario para el algoritmo SAT que opera sobre polígonos convexos.
-    pub fn as_polygon(&self) -> Vec<(f64, f64)> {
+    /// Las dos esquinas INFERIORES del bounding box, de izquierda a derecha.
+    ///
+    /// Es el único borde del bbox que está sobre el piso, y por lo tanto el
+    /// único que una homografía del piso puede proyectar correctamente. Las
+    /// esquinas superiores están a la altura de la cabeza: proyectarlas con
+    /// esa misma matriz devuelve la posición que tendrían si estuvieran
+    /// acostadas en el suelo, varios metros más lejos y hacia el horizonte.
+    ///
+    /// Reemplaza a un `as_polygon()` que entregaba las cuatro esquinas. Esa
+    /// API invitaba justamente al error que documenta ADR-07: la entidad se
+    /// evaluaba como un cuadrilátero estirado e intersectaba zonas donde la
+    /// persona no estaba parada.
+    pub fn bottom_edge(&self) -> ((f64, f64), (f64, f64)) {
         let b = self.bounding_box();
-        vec![
-            (b.x_min, b.y_min),
-            (b.x_max, b.y_min),
-            (b.x_max, b.y_max),
-            (b.x_min, b.y_max),
-        ]
+        ((b.x_min, b.y_max), (b.x_max, b.y_max))
     }
 }
 
