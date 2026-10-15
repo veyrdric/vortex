@@ -188,7 +188,7 @@ fn stale_entity_is_removed_after_2_seconds_of_silence() {
 }
 
 #[test]
-fn undetected_entity_still_advances_its_fsm_clock_instead_of_freezing() {
+fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
     let shared = test_shared_config();
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
@@ -211,11 +211,9 @@ fn undetected_entity_still_advances_its_fsm_clock_instead_of_freezing() {
         Some(RiskState::Critical { .. })
     ));
 
-    // Frame 1: oclusion momentanea (la deteccion desaparece un solo frame).
-    // La entidad sigue viva en el HashMap (no pasaron los 2s del barrido de
-    // limpieza). Sin el fix del reloj FSM, entity.state se quedaria
-    // congelado en Critical indefinidamente; con el fix, update_state se
-    // llama igual con zone=None y la FSM re-evalua su estado.
+    // Frame 1, a 33 ms: la deteccion falta UN frame. Dentro de la gracia de
+    // ausencia no se des-escala, porque ese hueco es indistinguible del
+    // frame de otra camara que no ve a esta entidad.
     pipeline::process_frame(
         &frame_without_detections(1, 33),
         &homography,
@@ -230,10 +228,111 @@ fn undetected_entity_still_advances_its_fsm_clock_instead_of_freezing() {
         "la entidad no deberia haberse eliminado todavia (no pasaron los 2s de limpieza)"
     );
     assert!(
-        !matches!(entities.get(&1).map(|e| e.state), Some(RiskState::Critical { .. })),
-        "el reloj FSM no debe congelarse: al no detectarse este frame, el estado debe \
-         re-evaluarse en vez de quedar frozen en Critical"
+        matches!(entities.get(&1).map(|e| e.state), Some(RiskState::Critical { .. })),
+        "una ausencia de 33 ms esta dentro de la gracia: no corresponde des-escalar"
     );
+
+    // Frame 2, a 400 ms sin verse: ahora si dejo de verse de verdad. El
+    // reloj de la FSM no se congela — re-evalua con zone=None y baja.
+    pipeline::process_frame(
+        &frame_without_detections(2, 400),
+        &homography,
+        &mut entities,
+        &mut last_seen_ms,
+        &shared,
+        &hysteresis_rules,
+    );
+
+    assert!(
+        !matches!(entities.get(&1).map(|e| e.state), Some(RiskState::Critical { .. })),
+        "pasada la gracia el estado debe re-evaluarse, no quedar congelado en Critical"
+    );
+}
+
+/// Cada mensaje de frame declara su camara. Es lo que permite que el
+/// dashboard separe las detecciones por cuadro en vez de amontonarlas.
+#[test]
+fn frame_messages_from_two_cameras_carry_their_own_camera_id() {
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    let mut origenes = Vec::new();
+    for (track_id, camera_id) in [(1, "cam_industrial_01"), (2, "cam_industrial_02")] {
+        let mut frame = frame_with_detection(0, 0, "no_helmet", track_id);
+        frame.camera_id = camera_id.to_string();
+        let resultado = pipeline::process_frame(
+            &frame,
+            &homography,
+            &mut entities,
+            &mut last_seen_ms,
+            &shared,
+            &hysteresis_rules,
+        );
+        let mensaje: serde_json::Value =
+            serde_json::from_str(&resultado.frame_message).expect("JSON valido");
+        origenes.push(mensaje["camera_id"].as_str().unwrap_or("").to_string());
+    }
+
+    assert_eq!(origenes, vec!["cam_industrial_01", "cam_industrial_02"]);
+}
+
+/// La regresion de multicamara: medido en vivo, con dos camaras el motor
+/// daba CERO alertas en cinco minutos, y apagando una aparecian 461 en
+/// veinticinco segundos. La causa era tratar "no vino en este frame" como
+/// "salio de la zona": el frame de cada camara des-escalaba a las entidades
+/// de la otra, y ningun reloj de histeresis llegaba a madurar.
+#[test]
+fn interleaved_frames_from_two_cameras_do_not_reset_each_others_entities() {
+    let shared = test_shared_config();
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    let desde_camara = |frame_id: u64, timestamp_ms: u64, track_id: u64, camera_id: &str| {
+        let mut frame = frame_with_detection(frame_id, timestamp_ms, "no_helmet", track_id);
+        frame.camera_id = camera_id.to_string();
+        frame
+    };
+
+    // Dos camaras alternandose cada 50 ms durante 1,2 s. Cada una ve a SU
+    // persona y nunca a la de la otra, que es exactamente lo que pasa antes
+    // de que SENTINEL fusione.
+    let mut alertas = 0;
+    for paso in 0..24u64 {
+        let (track_id, camera_id) = if paso % 2 == 0 {
+            (1, "cam_industrial_01")
+        } else {
+            (2, "cam_industrial_02")
+        };
+        let resultado = pipeline::process_frame(
+            &desde_camara(paso, paso * 50, track_id, camera_id),
+            &homography,
+            &mut entities,
+            &mut last_seen_ms,
+            &shared,
+            &hysteresis_rules,
+        );
+        alertas += resultado.alert_events.len();
+    }
+
+    assert!(
+        matches!(
+            entities.get(&1).map(|e| e.state),
+            Some(RiskState::EmergencyStop { .. })
+        ),
+        "la entidad de la camara 1 debe madurar hasta EmergencyStop pese a los frames \
+         intercalados de la camara 2; quedo en {:?}",
+        entities.get(&1).map(|e| e.state)
+    );
+    assert!(alertas > 0, "con dos camaras tiene que seguir habiendo alertas");
 }
 
 #[test]
@@ -265,6 +364,9 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
 
     assert_eq!(mensaje["type"], "frame");
     assert_eq!(mensaje["ts"], 0);
+    // Sin esto el dashboard no sabe sobre que imagen dibujar las cajas, y con
+    // varias camaras pinta las detecciones de todas sobre una sola.
+    assert_eq!(mensaje["camera_id"], "cam_test");
 
     let tracks = mensaje["tracks"].as_array().expect("tracks debe ser un array");
     assert_eq!(tracks.len(), 1);

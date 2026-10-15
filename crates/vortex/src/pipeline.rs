@@ -21,6 +21,21 @@ use crate::rules::engine::Command;
 /// descarta su estado de la FSM.
 const STALE_ENTITY_TIMEOUT_MS: u64 = 2000;
 
+/// Cuanto puede faltar una entidad antes de que su FSM avance con `zone=None`
+/// (es decir, antes de empezar a des-escalar).
+///
+/// NO puede ser cero. Con varias camaras los frames llegan intercalados, y
+/// una entidad que solo ve la camara 1 esta ausente de TODOS los frames de la
+/// camara 2. Tratar esa ausencia como "salio de la zona" des-escala la
+/// entidad a Safe cada ~50 ms y su reloj de histeresis nunca madura: medido
+/// con dos camaras, cero alertas en cinco minutos; apagando una, 461 alertas
+/// en veinticinco segundos.
+///
+/// El valor supera el periodo de una camara (66 ms a 15 FPS) con margen para
+/// jitter de red y para que el modelo pierda una deteccion suelta. Por encima
+/// de esto si corresponde des-escalar: la entidad dejo de verse de verdad.
+const ABSENT_GRACE_MS: u64 = 250;
+
 /// Profundidad de la huella de una entidad sobre el piso, en metros.
 ///
 /// El borde inferior del bounding box entrega el ANCHO real de la persona,
@@ -170,10 +185,15 @@ fn normalized_bbox(detection: &Detection, frame: &Frame) -> [f64; 4] {
     ]
 }
 
-/// Arma el mensaje `{"type":"frame", "ts", "tracks":[...]}` que se publica a
-/// PULSE en CADA frame procesado, tenga o no alertas: representa el estado
-/// completo de todas las entidades detectadas en ese frame, no solo las que
-/// dispararon un comando.
+/// Arma el mensaje `{"type":"frame", "ts", "camera_id", "tracks":[...]}` que
+/// se publica a PULSE en CADA frame procesado, tenga o no alertas: representa
+/// el estado completo de todas las entidades detectadas en ese frame, no solo
+/// las que dispararon un comando.
+///
+/// `camera_id` va en el mensaje y no en cada track porque un frame viene de
+/// UNA sola camara: todos sus tracks comparten origen. Sin ese campo el
+/// dashboard no puede saber sobre que imagen dibujar cada caja, y con varias
+/// camaras termina pintando las detecciones de todas sobre una sola.
 fn build_frame_message(frame: &Frame, tracks: &[TrackSnapshot]) -> String {
     let tracks_json: Vec<Value> = tracks
         .iter()
@@ -192,6 +212,7 @@ fn build_frame_message(frame: &Frame, tracks: &[TrackSnapshot]) -> String {
     json!({
         "type": "frame",
         "ts": frame.timestamp_ms,
+        "camera_id": frame.camera_id,
         "tracks": tracks_json,
     })
     .to_string()
@@ -404,10 +425,20 @@ pub fn process_frame(
     // (o des-escalar) respecto al timestamp_ms real, en vez de quedar
     // pausada indefinidamente hasta el barrido de limpieza de 2s.
     for (track_id, entity) in entities.iter_mut() {
-        if !detected_ids.contains(track_id) {
-            release_orphaned_latch(entity, &zones);
-            entity.update_state(None, hysteresis_rules, frame.timestamp_ms);
+        if detected_ids.contains(track_id) {
+            continue;
         }
+        // "No vino en ESTE frame" no es "no se la ve": con varias camaras el
+        // frame de una no dice nada sobre lo que ve la otra. Lo que decide es
+        // hace cuanto se la vio por ultima vez, venga de donde venga.
+        let absent_ms = last_seen_ms
+            .get(track_id)
+            .map_or(u64::MAX, |seen| frame.timestamp_ms.saturating_sub(*seen));
+        if absent_ms <= ABSENT_GRACE_MS {
+            continue;
+        }
+        release_orphaned_latch(entity, &zones);
+        entity.update_state(None, hysteresis_rules, frame.timestamp_ms);
     }
 
     let stale: Vec<u64> = last_seen_ms
