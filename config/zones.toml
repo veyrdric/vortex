@@ -1,28 +1,27 @@
 # Zonas de riesgo del piso de planta.
-# Los poligonos se definen en METROS (coordenadas del mundo real),
-# ya transformadas por vortex/src/geometry/homography.rs a partir
-# de la matriz de homografia de la camara. No usar coordenadas de pixel aqui.
-
-[[zones]]
-id = 1
-name = "Zona Paletizadora A"
-risk = "red"
-dwell_time_ms = 500
-polygon = [
-  [0.0, 0.0],
-  [2.5, 0.0],
-  [2.5, 3.0],
-  [0.0, 3.0],
-]
+# Los poligonos se definen en METROS (coordenadas del mundo real).
+# Generado/editado por crates/pulse (API REST de zonas).
 
 [[zones]]
 id = 2
-name = "Perimetro Advertencia"
+name = "Zona 2"
 risk = "yellow"
 dwell_time_ms = 1000
 polygon = [
-  [-1.0, -1.0],
-  [3.5, -1.0],
-  [3.5, 4.0],
-  [-1.0, 4.0],
+  [6.989853438556933, 1.7078308626899867],
+  [6.933483652762119, 3.162183434166931],
+  [8.658399098083427, 3.692063828425973],
+  [9.819616685456594, 1.7416530155150318],
+]
+
+[[zones]]
+id = 3
+name = "Zona 2"
+risk = "red"
+dwell_time_ms = 1000
+polygon = [
+  [2.3675310033821875, 4.26083983605651],
+  [4.340473506200677, 5.625],
+  [6.223224351747464, 4.012810715339512],
+  [3.776775648252537, 2.3555252269122953],
 ]
