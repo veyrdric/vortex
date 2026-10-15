@@ -62,6 +62,7 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Result<Route
         .route("/rules", get(rules::get_rules))
         .route("/rules/:name", put(rules::put_rule))
         .route("/incidents", get(incidents::get_incidents))
+        .route("/cameras", get(cameras::get_cameras))
         .route("/stream", get(stream_not_implemented))
         .route(
             "/mock/scenario",

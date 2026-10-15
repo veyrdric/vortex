@@ -18,6 +18,9 @@ pub const INCIDENTS_MAX: usize = 500;
 pub struct AppState {
     pub zones_path: PathBuf,
     pub rules_path: PathBuf,
+    /// `config/cameras.toml`: se relee en cada GET /cameras, igual que zonas
+    /// y reglas, para que agregar una camara no obligue a reiniciar PULSE.
+    pub cameras_path: PathBuf,
 
     /// Homografia pixel -> mundo (metros), calibrada en `config/cameras.toml`.
     pub homography: Matrix3,
@@ -42,6 +45,7 @@ impl AppState {
     pub fn new(
         zones_path: PathBuf,
         rules_path: PathBuf,
+        cameras_path: PathBuf,
         homography: Matrix3,
         mock_base_url: String,
     ) -> Result<Self, String> {
@@ -53,6 +57,7 @@ impl AppState {
         Ok(Self {
             zones_path,
             rules_path,
+            cameras_path,
             homography,
             homography_inv,
             ws_tx,

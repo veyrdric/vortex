@@ -42,7 +42,7 @@ async fn main() {
         }
     };
 
-    let state = match AppState::new(zones_path.clone(), rules_path, homography, MOCK_BASE_URL.to_string()) {
+    let state = match AppState::new(zones_path.clone(), rules_path, cameras_path.clone(), homography, MOCK_BASE_URL.to_string()) {
         Ok(state) => state,
         Err(err) => {
             tracing::error!(error = %err, "no se pudo inicializar el estado de PULSE");

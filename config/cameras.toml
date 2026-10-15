@@ -1,10 +1,65 @@
 # Configuracion de camaras. La homografia es la matriz 3x3 (fila por fila)
 # que transforma coordenadas de pixel a coordenadas del mundo en metros
-# (ver vortex/src/geometry/homography.rs). La identidad es un placeholder
+# (ver crates/common/src/homography.rs). La identidad es un placeholder
 # hasta que se calibre la camara real contra el piso de planta.
+
+# `name`, `site`, `site_name` y `stream_url` son para el dashboard: con esto
+# la lista de camaras del front sale de aca (GET /cameras) en vez de estar
+# escrita en el codigo. `stream_url` es el MJPEG que publica el pipeline de
+# vision de ESA camara (su --mjpeg-port); si falta, el dashboard cae al
+# canvas simulado en vez de pedir un video que no existe.
 
 [[cameras]]
 camera_id = "cam_industrial_01"
+name = "Camara 1 — Planta"
+site = "planta"
+site_name = "Planta Industrial"
+width = 1920
+height = 1080
+stream_url = "http://localhost:8088/stream"
+homography = [
+  [1.0, 0.0, 0.0],
+  [0.0, 1.0, 0.0],
+  [0.0, 0.0, 1.0],
+]
+
+[[cameras]]
+camera_id = "cam_industrial_02"
+name = "Camara 2 — Planta"
+site = "planta"
+site_name = "Planta Industrial"
+width = 1920
+height = 1080
+stream_url = "http://localhost:8089/stream"
+homography = [
+  [1.0, 0.0, 0.0],
+  [0.0, 1.0, 0.0],
+  [0.0, 0.0, 1.0],
+]
+
+# Las dos siguientes todavia no tienen pipeline de vision corriendo: estan
+# declaradas para que el tablero muestre la planta completa. Sin `stream_url`
+# el dashboard cae al cuadro simulado en vez de pedir un video que no existe,
+# y el dia que se enchufe la camara alcanza con agregarle esa linea.
+
+[[cameras]]
+camera_id = "cam_industrial_03"
+name = "Camara 3 — Deposito"
+site = "planta"
+site_name = "Planta Industrial"
+width = 1920
+height = 1080
+homography = [
+  [1.0, 0.0, 0.0],
+  [0.0, 1.0, 0.0],
+  [0.0, 0.0, 1.0],
+]
+
+[[cameras]]
+camera_id = "cam_industrial_04"
+name = "Camara 4 — Acceso"
+site = "planta"
+site_name = "Planta Industrial"
 width = 1920
 height = 1080
 homography = [
