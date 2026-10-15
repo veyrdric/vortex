@@ -26,7 +26,7 @@ fn identity() -> common::homography::Matrix3 {
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
 }
 
-fn write_fixture_configs(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+fn write_fixture_configs(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
     let zones_path = dir.join("zones.toml");
     let rules_path = dir.join("rules.toml");
 
@@ -56,14 +56,31 @@ fn write_fixture_configs(dir: &std::path::Path) -> (PathBuf, PathBuf) {
     )
     .expect("escribir rules.toml de fixture");
 
-    (zones_path, rules_path)
+    let cameras_path = dir.join("cameras.toml");
+    std::fs::write(
+        &cameras_path,
+        r#"
+            [[cameras]]
+            camera_id = "cam_fixture_01"
+            name = "Camara de fixture"
+            site = "planta"
+            site_name = "Planta de prueba"
+            width = 1920
+            height = 1080
+            stream_url = "http://localhost:9088/stream"
+            homography = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        "#,
+    )
+    .expect("escribir cameras.toml de fixture");
+
+    (zones_path, rules_path, cameras_path)
 }
 
 async fn spawn_test_server() -> std::net::SocketAddr {
     let dir = unique_test_dir("pulse_api_test");
-    let (zones_path, rules_path) = write_fixture_configs(&dir);
+    let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
-    let state = AppState::new(zones_path, rules_path, identity(), "http://localhost:3001".to_string())
+    let state = AppState::new(zones_path, rules_path, cameras_path, identity(), "http://localhost:3001".to_string())
         .expect("estado valido");
     let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()]).expect("router valido en test");
 
@@ -95,6 +112,25 @@ async fn get_zones_returns_valid_json_with_pixel_coordinates() {
     assert_eq!(zones[0]["risk"], "red");
     // Con homografia identidad, el poligono en pixeles es igual al de metros.
     assert_eq!(zones[0]["polygon"][2], serde_json::json!([2.0, 2.0]));
+}
+
+/// El dashboard arma su lista de camaras con esto. Si el endpoint no
+/// devuelve `stream_url`, el front no tiene de donde sacar el video salvo
+/// escribiendolo en el codigo, que es justo lo que se quiere evitar.
+#[tokio::test]
+async fn get_cameras_lists_the_configured_cameras_with_their_stream() {
+    let addr = spawn_test_server().await;
+
+    let respuesta = reqwest::get(format!("http://{addr}/cameras")).await.expect("request exitoso");
+    assert_eq!(respuesta.status(), 200);
+
+    let body: serde_json::Value = respuesta.json().await.expect("JSON valido");
+    let camaras = body.as_array().expect("la respuesta es un array");
+    assert_eq!(camaras.len(), 1);
+    assert_eq!(camaras[0]["camera_id"], "cam_fixture_01");
+    assert_eq!(camaras[0]["name"], "Camara de fixture");
+    assert_eq!(camaras[0]["site"], "planta");
+    assert_eq!(camaras[0]["stream_url"], "http://localhost:9088/stream");
 }
 
 #[tokio::test]
@@ -177,9 +213,9 @@ async fn websocket_endpoint_accepts_the_upgrade_handshake() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn websocket_client_receives_broadcast_messages_end_to_end() {
     let dir = unique_test_dir("pulse_ws_e2e_test");
-    let (zones_path, rules_path) = write_fixture_configs(&dir);
+    let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
-    let state = AppState::new(zones_path, rules_path, identity(), "http://localhost:3001".to_string())
+    let state = AppState::new(zones_path, rules_path, cameras_path, identity(), "http://localhost:3001".to_string())
         .expect("estado valido");
     let ws_tx = state.ws_tx.clone();
     let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()]).expect("router valido en test");
@@ -232,9 +268,9 @@ async fn websocket_client_receives_broadcast_messages_end_to_end() {
 #[tokio::test]
 async fn cors_only_echoes_back_an_explicitly_allowed_origin() {
     let dir = unique_test_dir("pulse_cors_test");
-    let (zones_path, rules_path) = write_fixture_configs(&dir);
+    let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
-    let state = AppState::new(zones_path, rules_path, identity(), "http://localhost:3001".to_string())
+    let state = AppState::new(zones_path, rules_path, cameras_path, identity(), "http://localhost:3001".to_string())
         .expect("estado valido");
     let app = pulse::build_router(state, &["http://localhost:3000".to_string()]).expect("router valido en test");
 
