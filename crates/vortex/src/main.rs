@@ -53,13 +53,20 @@ async fn main() {
     let blackbox_socket = network::create_push_socket(&ctx, network::BLACKBOX_PUSH_ADDR, "BLACKBOX");
     let telemetry_socket = network::create_push_socket(&ctx, network::TELEMETRY_PUSH_ADDR, "PULSE_TELEMETRY");
 
+    // De donde entran los frames. Por defecto, directo del pipeline Python
+    // (una camara). Con SENTINEL en el medio se apunta a su salida:
+    //   VORTEX_INGEST_ADDR=tcp://localhost:5561
+    // En los dos casos VORTEX se conecta; el que bindea es el productor.
+    let ingest_addr = std::env::var("VORTEX_INGEST_ADDR")
+        .unwrap_or_else(|_| network::ZMQ_PULL_ADDR.to_string());
+
     let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<String>(network::FRAME_CHANNEL_CAPACITY);
-    network::spawn_pull_receiver(ctx.clone(), network::ZMQ_PULL_ADDR.to_string(), frame_tx);
+    network::spawn_pull_receiver(ctx.clone(), ingest_addr.clone(), frame_tx);
 
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
 
-    tracing::info!(addr = network::ZMQ_PULL_ADDR, "motor VORTEX iniciado, esperando frames");
+    tracing::info!(addr = %ingest_addr, "motor VORTEX iniciado, esperando frames");
 
     while let Some(json) = frame_rx.recv().await {
         let frame: Frame = match serde_json::from_str(&json) {

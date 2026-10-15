@@ -1,0 +1,15 @@
+[package]
+name = "sentinel"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+common = { path = "../common" }
+zmq = "0.10"
+serde_json = "1.0"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+# Sin tokio, igual que blackbox: el loop es ZeroMQ bloqueante y nada mas.
+# VORTEX usa un runtime async porque ademas corre el watcher de config y los
+# despachos a tres destinos; aca no hay nada que multiplexar.

@@ -1605,6 +1605,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sentinel"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+ "zmq",
+]
+
+[[package]]
 name = "serde"
 version = "1.0.228"
 source = "registry+https://github.com/rust-lang/crates.io-index"
