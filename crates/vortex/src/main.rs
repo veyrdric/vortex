@@ -8,6 +8,7 @@ use common::detection::Frame;
 use vortex::config::watcher::{ConfigWatcher, SharedConfig};
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
+use vortex::incidents::IncidentTracker;
 use common::homography::compute;
 use vortex::{network, pipeline};
 
@@ -65,6 +66,7 @@ async fn main() {
 
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
+    let mut incidents = IncidentTracker::new();
 
     tracing::info!(addr = %ingest_addr, "motor VORTEX iniciado, esperando frames");
 
@@ -85,29 +87,30 @@ async fn main() {
             &mut last_seen_ms,
             &shared,
             &hysteresis_rules,
+            &mut incidents,
         );
         let latencia = inicio.elapsed();
 
         tracing::info!(
-            "Frame {} procesado en {:?} | Detecciones: {} | Alertas despachadas: {}",
+            "Frame {} procesado en {:?} | Detecciones: {} | Eventos de evidencia: {} | Incidentes abiertos: {}",
             frame.frame_id,
             latencia,
             frame.detections.len(),
-            result.alert_events.len()
+            result.evidence_events.len(),
+            incidents.open_count()
         );
 
-        for event in &result.alert_events {
+        for event in &result.evidence_events {
             network::dispatch_event(pulse_socket.as_ref(), event, "PULSE");
             network::dispatch_event(blackbox_socket.as_ref(), event, "BLACKBOX");
         }
 
-        // El mensaje de frame completo se publica SIEMPRE (haya o no
-        // alertas), por un socket SEPARADO del de alertas: el receptor ZMQ
-        // de PULSE en PULSE_PUSH_ADDR interpreta todo mensaje entrante como
-        // una alerta (track_id/zone_id/command). Mezclarlos ahi saturaria
-        // /incidents y el WebSocket con 30 "alertas desconocidas" por
-        // segundo. BLACKBOX tampoco lo recibe: es el log forense de
-        // comandos accionables, no de telemetria de cada frame.
+        // El mensaje de frame completo se publica en cada cuadro, haya o no
+        // incidentes, por un socket separado del de evidencia: el receptor de
+        // PULSE en PULSE_PUSH_ADDR solo acepta mensajes de evidencia
+        // (`common::messages::EvidenceEvent`) y descartaria la telemetria con
+        // un aviso por cuadro. BLACKBOX tampoco la recibe: firma hechos con
+        // valor de auditoria, no el estado de cada cuadro.
         network::dispatch_event(telemetry_socket.as_ref(), &result.frame_message, "PULSE_TELEMETRY");
     }
 

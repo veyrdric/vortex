@@ -1,0 +1,372 @@
+//! Ciclo de vida de los incidentes: cuando abre y cuando cierra cada uno
+//! (ADR-14, seccion 4 bis).
+//!
+//! Un incidente es una persona, en una zona, incumpliendo una regla. Se
+//! identifica por `(track_id, zone_id, regla)` y existe mientras la regla
+//! siga autorizando un comando para esa combinacion:
+//!
+//! - abre la primera vez que `RuleEngine::evaluate_with_rule` autoriza un
+//!   comando para la combinacion;
+//! - cada autorizacion siguiente lo mantiene abierto y actualiza la hora de
+//!   la ultima autorizacion, sin emitir nada;
+//! - cierra cuando pasan mas de `STALE_ENTITY_TIMEOUT_MS` desde la ultima
+//!   autorizacion, medidos con el `timestamp_ms` de los cuadros. Es el mismo
+//!   tiempo con el que el motor borra una entidad que no ve: una sola regla
+//!   de tiempo en todo el motor.
+//!
+//! El cierre lleva la hora de la ultima autorizacion, no la del cuadro en que
+//! se decide cerrar, para que la duracion registrada sea la real. El motivo
+//! es `entity_lost` si el barrido de rancias ya borro la entidad, y
+//! `left_zone` si sigue rastreada.
+//!
+//! Que la persona falte en un cuadro no cierra nada: con varias camaras, el
+//! cuadro de una no dice nada de lo que ve la otra (VORTEX-26). Pasar de una
+//! zona amarilla a una roja son dos incidentes, porque cambia la clave.
+//!
+//! Los motivos `config_changed` (VORTEX-50) y `engine_stopped` /
+//! `engine_restarted` (VORTEX-49) todavia no existen. Mientras tanto, borrar
+//! una zona o cambiar la regla ganadora cierra el incidente con `left_zone` a
+//! los 2 s, y un incidente abierto cuando VORTEX se cae queda sin cierre.
+
+use std::collections::HashMap;
+
+use common::messages::{CloseReason, IncidentClosed, IncidentOpened};
+use uuid::Uuid;
+
+use crate::fsm::states::TrackedEntity;
+use crate::pipeline::STALE_ENTITY_TIMEOUT_MS;
+
+/// Lo que identifica a un incidente.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct IncidentKey {
+    track_id: u64,
+    zone_id: u32,
+    rule: String,
+}
+
+#[derive(Debug, Clone)]
+struct OpenIncident {
+    incident_id: String,
+    last_authorized_ms: u64,
+}
+
+/// Una autorizacion de comando, tal como la resolvio el motor en un cuadro.
+#[derive(Debug, Clone, Copy)]
+pub struct Authorization<'a> {
+    pub track_id: u64,
+    pub zone_id: u32,
+    pub camera_id: &'a str,
+    pub class: &'a str,
+    pub rule: &'a str,
+    pub command: &'a str,
+    pub timestamp_ms: u64,
+}
+
+/// Incidentes abiertos del motor. Vive mientras vive el proceso de VORTEX.
+#[derive(Debug, Default)]
+pub struct IncidentTracker {
+    open: HashMap<IncidentKey, OpenIncident>,
+
+    /// Cierres decididos fuera del barrido, pendientes de entregar en el
+    /// proximo `sweep`. Ver `on_authorized`.
+    pending_closed: Vec<IncidentClosed>,
+}
+
+/// `true` si ya pasaron mas de `STALE_ENTITY_TIMEOUT_MS` desde la ultima
+/// autorizacion. Exactamente 2000 ms todavia no vence.
+fn expired(last_authorized_ms: u64, now_ms: u64) -> bool {
+    now_ms.saturating_sub(last_authorized_ms) > STALE_ENTITY_TIMEOUT_MS
+}
+
+impl IncidentTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Cantidad de incidentes abiertos. El latido de VORTEX-49 la va a
+    /// informar como `incidents_open`.
+    pub fn open_count(&self) -> usize {
+        self.open.len()
+    }
+
+    /// Registra una autorizacion. Devuelve el `IncidentOpened` solo cuando la
+    /// autorizacion abre un incidente nuevo; si ya habia uno abierto para la
+    /// misma clave, lo mantiene abierto y devuelve `None`.
+    ///
+    /// Caso borde: si el incidente existente ya vencio pero no hubo ningun
+    /// cuadro que corriera el barrido (por ejemplo, el pipeline de vision
+    /// estuvo trabado mas de 2 s), se cierra aca con `left_zone`, porque la
+    /// entidad sigue en el motor, y se abre uno nuevo. El cierre se entrega
+    /// en el proximo `sweep`, que `process_frame` corre al final del mismo
+    /// cuadro.
+    pub fn on_authorized(&mut self, auth: Authorization<'_>) -> Option<IncidentOpened> {
+        let key = IncidentKey {
+            track_id: auth.track_id,
+            zone_id: auth.zone_id,
+            rule: auth.rule.to_string(),
+        };
+
+        if let Some(incident) = self.open.get_mut(&key) {
+            if !expired(incident.last_authorized_ms, auth.timestamp_ms) {
+                // `max` y no asignacion directa: con varias camaras los
+                // cuadros pueden llegar con relojes levemente desfasados, y la
+                // ultima autorizacion no puede retroceder.
+                incident.last_authorized_ms = incident.last_authorized_ms.max(auth.timestamp_ms);
+                return None;
+            }
+            self.pending_closed.push(IncidentClosed {
+                incident_id: incident.incident_id.clone(),
+                timestamp_ms: incident.last_authorized_ms,
+                reason: CloseReason::LeftZone,
+            });
+        }
+
+        // UUID v7: unico aunque VORTEX se reinicie (los track_id vuelven a
+        // empezar de 1 en cada arranque) y ordenable por tiempo.
+        let incident_id = Uuid::now_v7().to_string();
+        self.open.insert(
+            key,
+            OpenIncident {
+                incident_id: incident_id.clone(),
+                last_authorized_ms: auth.timestamp_ms,
+            },
+        );
+
+        Some(IncidentOpened {
+            incident_id,
+            track_id: auth.track_id,
+            zone_id: auth.zone_id,
+            camera_id: auth.camera_id.to_string(),
+            class: auth.class.to_string(),
+            rule: auth.rule.to_string(),
+            command: auth.command.to_string(),
+            timestamp_ms: auth.timestamp_ms,
+        })
+    }
+
+    /// Cierra los incidentes vencidos a la hora `now_ms` del cuadro actual.
+    ///
+    /// `entities` tiene que ser el mapa ya barrido de entidades rancias: si la
+    /// entidad de un incidente ya no esta, el motivo es `entity_lost`. Por eso
+    /// `process_frame` llama a esta funcion despues de ese barrido.
+    ///
+    /// Los cierres salen ordenados por hora y despues por `incident_id`, para
+    /// que el orden del log no dependa del orden interno del `HashMap`.
+    pub fn sweep(&mut self, now_ms: u64, entities: &HashMap<u64, TrackedEntity>) -> Vec<IncidentClosed> {
+        let mut closed = std::mem::take(&mut self.pending_closed);
+
+        self.open.retain(|key, incident| {
+            if !expired(incident.last_authorized_ms, now_ms) {
+                return true;
+            }
+            let reason = if entities.contains_key(&key.track_id) {
+                CloseReason::LeftZone
+            } else {
+                CloseReason::EntityLost
+            };
+            closed.push(IncidentClosed {
+                incident_id: incident.incident_id.clone(),
+                timestamp_ms: incident.last_authorized_ms,
+                reason,
+            });
+            false
+        });
+
+        closed.sort_by(|a, b| {
+            a.timestamp_ms
+                .cmp(&b.timestamp_ms)
+                .then_with(|| a.incident_id.cmp(&b.incident_id))
+        });
+        closed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fsm::states::EntityClass;
+
+    fn auth(track_id: u64, zone_id: u32, rule: &str, timestamp_ms: u64) -> Authorization<'_> {
+        Authorization {
+            track_id,
+            zone_id,
+            camera_id: "cam_industrial_01",
+            class: "no_helmet",
+            rule,
+            command: "emergency_stop",
+            timestamp_ms,
+        }
+    }
+
+    fn alive(track_ids: &[u64]) -> HashMap<u64, TrackedEntity> {
+        track_ids
+            .iter()
+            .map(|&id| (id, TrackedEntity::new(id, EntityClass::NoHelmet)))
+            .collect()
+    }
+
+    #[test]
+    fn opens_on_the_first_authorization_with_all_fields() {
+        let mut tracker = IncidentTracker::new();
+        let opened = tracker
+            .on_authorized(auth(7, 3, "no_helmet_red_emergency", 1000))
+            .expect("la primera autorizacion abre");
+
+        assert_eq!(opened.track_id, 7);
+        assert_eq!(opened.zone_id, 3);
+        assert_eq!(opened.camera_id, "cam_industrial_01");
+        assert_eq!(opened.class, "no_helmet");
+        assert_eq!(opened.rule, "no_helmet_red_emergency");
+        assert_eq!(opened.command, "emergency_stop");
+        assert_eq!(opened.timestamp_ms, 1000);
+        assert_eq!(tracker.open_count(), 1);
+    }
+
+    #[test]
+    fn incident_id_is_a_uuid_v7() {
+        let mut tracker = IncidentTracker::new();
+        let opened = tracker.on_authorized(auth(1, 1, "r", 0)).expect("abre");
+
+        let uuid = Uuid::parse_str(&opened.incident_id).expect("UUID valido");
+        assert_eq!(uuid.get_version_num(), 7);
+    }
+
+    #[test]
+    fn repeated_authorizations_keep_one_incident_and_emit_nothing() {
+        let mut tracker = IncidentTracker::new();
+        assert!(tracker.on_authorized(auth(1, 1, "r", 0)).is_some());
+
+        for frame in 1..150u64 {
+            assert!(tracker.on_authorized(auth(1, 1, "r", frame * 33)).is_none());
+        }
+        assert_eq!(tracker.open_count(), 1);
+        assert!(tracker.sweep(149 * 33, &alive(&[1])).is_empty());
+    }
+
+    #[test]
+    fn closes_after_more_than_2000_ms_with_the_last_authorization_time() {
+        let mut tracker = IncidentTracker::new();
+        let opened = tracker.on_authorized(auth(1, 1, "r", 0)).expect("abre");
+        tracker.on_authorized(auth(1, 1, "r", 500));
+
+        assert!(
+            tracker.sweep(500 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1])).is_empty(),
+            "a los 2000 ms exactos todavia no cierra"
+        );
+
+        let closed = tracker.sweep(500 + STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[1]));
+        assert_eq!(
+            closed,
+            vec![IncidentClosed {
+                incident_id: opened.incident_id,
+                timestamp_ms: 500,
+                reason: CloseReason::LeftZone,
+            }]
+        );
+        assert_eq!(tracker.open_count(), 0);
+    }
+
+    #[test]
+    fn the_reason_is_entity_lost_when_the_entity_was_removed() {
+        let mut tracker = IncidentTracker::new();
+        tracker.on_authorized(auth(1, 1, "r", 0));
+
+        let closed = tracker.sweep(STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[]));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].reason, CloseReason::EntityLost);
+    }
+
+    #[test]
+    fn returning_before_2_s_is_the_same_incident() {
+        let mut tracker = IncidentTracker::new();
+        tracker.on_authorized(auth(1, 1, "r", 0));
+
+        // Sale de la zona: los cuadros siguen llegando pero sin autorizar.
+        assert!(tracker.sweep(1500, &alive(&[1])).is_empty());
+        // Vuelve a los 1,9 s de la ultima autorizacion.
+        assert!(tracker.on_authorized(auth(1, 1, "r", 1900)).is_none());
+        assert!(tracker.sweep(1900 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1])).is_empty());
+        assert_eq!(tracker.open_count(), 1);
+    }
+
+    #[test]
+    fn returning_after_the_close_opens_a_new_incident_with_another_id() {
+        let mut tracker = IncidentTracker::new();
+        let first = tracker.on_authorized(auth(1, 1, "r", 0)).expect("abre");
+        let closed = tracker.sweep(STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[1]));
+        assert_eq!(closed.len(), 1);
+
+        let second = tracker
+            .on_authorized(auth(1, 1, "r", STALE_ENTITY_TIMEOUT_MS + 100))
+            .expect("vuelve despues del cierre: abre uno nuevo");
+        assert_ne!(first.incident_id, second.incident_id);
+    }
+
+    #[test]
+    fn an_expired_incident_without_any_sweep_is_closed_and_replaced() {
+        // Sin cuadros intermedios no corrio ningun barrido: la autorizacion
+        // siguiente encuentra el incidente viejo ya vencido.
+        let mut tracker = IncidentTracker::new();
+        let first = tracker.on_authorized(auth(1, 1, "r", 0)).expect("abre");
+
+        let second = tracker
+            .on_authorized(auth(1, 1, "r", 2500))
+            .expect("pasaron mas de 2 s: es otro incidente");
+        assert_ne!(first.incident_id, second.incident_id);
+
+        let closed = tracker.sweep(2500, &alive(&[1]));
+        assert_eq!(
+            closed,
+            vec![IncidentClosed {
+                incident_id: first.incident_id,
+                timestamp_ms: 0,
+                reason: CloseReason::LeftZone,
+            }]
+        );
+        assert_eq!(tracker.open_count(), 1, "el incidente nuevo sigue abierto");
+    }
+
+    #[test]
+    fn another_zone_or_another_rule_is_another_incident() {
+        let mut tracker = IncidentTracker::new();
+        let yellow = tracker.on_authorized(auth(1, 1, "person_yellow_warning", 0)).expect("abre");
+        let red = tracker.on_authorized(auth(1, 2, "no_helmet_red_emergency", 100)).expect("otra zona");
+        let other_rule = tracker.on_authorized(auth(1, 2, "no_helmet_zone_2", 200)).expect("otra regla");
+
+        assert_ne!(yellow.incident_id, red.incident_id);
+        assert_ne!(red.incident_id, other_rule.incident_id);
+        assert_eq!(tracker.open_count(), 3);
+    }
+
+    #[test]
+    fn another_track_in_the_same_zone_is_another_incident() {
+        let mut tracker = IncidentTracker::new();
+        assert!(tracker.on_authorized(auth(1, 1, "r", 0)).is_some());
+        assert!(tracker.on_authorized(auth(2, 1, "r", 0)).is_some());
+        assert_eq!(tracker.open_count(), 2);
+    }
+
+    #[test]
+    fn an_out_of_order_frame_does_not_move_the_last_authorization_back() {
+        let mut tracker = IncidentTracker::new();
+        tracker.on_authorized(auth(1, 1, "r", 0));
+        tracker.on_authorized(auth(1, 1, "r", 1000));
+        // Cuadro de otra camara con el reloj levemente atrasado.
+        tracker.on_authorized(auth(1, 1, "r", 950));
+
+        let closed = tracker.sweep(1000 + STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[1]));
+        assert_eq!(closed[0].timestamp_ms, 1000);
+    }
+
+    #[test]
+    fn closes_come_out_sorted_by_time() {
+        let mut tracker = IncidentTracker::new();
+        tracker.on_authorized(auth(1, 1, "r", 300));
+        tracker.on_authorized(auth(2, 1, "r", 100));
+        tracker.on_authorized(auth(3, 1, "r", 200));
+
+        let closed = tracker.sweep(10_000, &alive(&[1, 2, 3]));
+        let times: Vec<u64> = closed.iter().map(|c| c.timestamp_ms).collect();
+        assert_eq!(times, vec![100, 200, 300]);
+    }
+}
