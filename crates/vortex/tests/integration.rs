@@ -28,19 +28,25 @@ const TEST_ZONES_TOML: &str = r#"
 
 const TEST_RULES_TOML: &str = r#"
     [[rules]]
+    name = "no_helmet_red_test"
     class = "no_helmet"
     zone_risk = "red"
     command = "emergency_stop"
 
     [[rules]]
+    name = "helmet_red_test"
     class = "helmet"
     zone_risk = "red"
     command = "ninguno"
 "#;
 
 fn test_shared_config() -> SharedConfig {
+    shared_config_with_rules(TEST_RULES_TOML)
+}
+
+fn shared_config_with_rules(rules_toml: &str) -> SharedConfig {
     let zones = load_zones_from_toml_str(TEST_ZONES_TOML).expect("zonas de test validas");
-    let rules = RuleEngine::from_toml_str(TEST_RULES_TOML).expect("reglas de test validas");
+    let rules = RuleEngine::from_toml_str(rules_toml).expect("reglas de test validas");
     SharedConfig {
         rules: RwLock::new(rules),
         zones: RwLock::new(ZoneIndex::nuevo(zones)),
@@ -114,6 +120,94 @@ fn intruder_without_helmet_triggers_emergency_stop_end_to_end() {
         emergency_stop_emitted,
         "se esperaba un EmergencyStop cuando la persona sin casco permanece en la zona roja"
     );
+}
+
+/// Corre el escenario del intruso sin casco (20 frames quieto en la zona
+/// roja) y devuelve el primer evento de `emergency_stop`, ya parseado.
+fn first_emergency_stop_event(shared: &SharedConfig, camera_id: &str) -> serde_json::Value {
+    let homography = test_homography();
+    let hysteresis_rules = HysteresisRules {
+        critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+    };
+    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms = HashMap::new();
+
+    for frame_id in 0..20u64 {
+        let mut frame = frame_with_detection(frame_id, frame_id * 33, "no_helmet", 1);
+        frame.camera_id = camera_id.to_string();
+        let result = pipeline::process_frame(
+            &frame,
+            &homography,
+            &mut entities,
+            &mut last_seen_ms,
+            shared,
+            &hysteresis_rules,
+        );
+        for raw in &result.alert_events {
+            let event: serde_json::Value =
+                serde_json::from_str(raw).expect("el evento de alerta debe ser JSON valido");
+            if event["command"] == "emergency_stop" {
+                return event;
+            }
+        }
+    }
+    panic!("el escenario del intruso no produjo ningun emergency_stop");
+}
+
+/// El contrato del evento de ADR-12: exactamente siete campos, con la clase,
+/// la regla ganadora y la camara del cuadro que produjo la alerta.
+#[test]
+fn emergency_stop_event_carries_exactly_the_seven_adr12_fields() {
+    let shared = test_shared_config();
+    let event = first_emergency_stop_event(&shared, "cam_industrial_01");
+
+    let object = event.as_object().expect("el evento debe ser un objeto JSON");
+    let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        vec!["camera_id", "class", "command", "rule", "timestamp_ms", "track_id", "zone_id"]
+    );
+
+    assert_eq!(event["track_id"], 1);
+    assert_eq!(event["zone_id"], 1);
+    assert_eq!(event["camera_id"], "cam_industrial_01");
+    assert_eq!(event["class"], "no_helmet");
+    assert_eq!(event["rule"], "no_helmet_red_test");
+    assert_eq!(event["command"], "emergency_stop");
+    assert!(event["timestamp_ms"].is_u64());
+}
+
+#[test]
+fn an_alert_from_a_rule_without_name_is_tagged_as_unnamed() {
+    const UNNAMED: &str = r#"
+        [[rules]]
+        class = "no_helmet"
+        zone_risk = "red"
+        command = "emergency_stop"
+    "#;
+    let shared = shared_config_with_rules(UNNAMED);
+    let event = first_emergency_stop_event(&shared, "cam_test");
+
+    assert_eq!(event["rule"], "sin_nombre");
+}
+
+/// El nombre de la regla es texto libre del operador: con comillas y barra
+/// invertida el evento tiene que seguir siendo JSON valido y el nombre tiene
+/// que llegar intacto.
+#[test]
+fn a_rule_name_with_quotes_and_backslash_produces_a_valid_event() {
+    const TRICKY_NAME: &str = r#"
+        [[rules]]
+        name = "a\"b\\c"
+        class = "no_helmet"
+        zone_risk = "red"
+        command = "emergency_stop"
+    "#;
+    let shared = shared_config_with_rules(TRICKY_NAME);
+    let event = first_emergency_stop_event(&shared, "cam_test");
+
+    assert_eq!(event["rule"], r#"a"b\c"#);
 }
 
 #[test]

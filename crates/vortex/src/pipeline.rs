@@ -14,7 +14,7 @@ use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 use crate::fsm::transitions::RulesEngine as HysteresisRules;
 use crate::geometry::rtree::ZoneIndex;
 use crate::geometry::sat::polygons_intersect;
-use crate::rules::engine::Command;
+use crate::rules::engine::{Command, Decision};
 
 /// Umbral de limpieza de entidades: si no se ve un track_id por mas de esto
 /// (medido en timestamp_ms del propio frame sensado, no reloj de CPU), se
@@ -72,7 +72,7 @@ pub const CALIBRATION_PIXEL_POINTS: QuadPoints =
 pub const CALIBRATION_WORLD_POINTS: QuadPoints =
     [(0.0, 0.0), (10.0, 0.0), (10.0, 5.625), (0.0, 5.625)];
 
-fn parse_entity_class(class_name: &str) -> Option<EntityClass> {
+pub(crate) fn parse_entity_class(class_name: &str) -> Option<EntityClass> {
     match class_name {
         "person" => Some(EntityClass::Person),
         "helmet" => Some(EntityClass::Helmet),
@@ -90,17 +90,28 @@ fn command_to_str(command: Command) -> &'static str {
     }
 }
 
-/// Serializa el evento a despachar. Formato manual (no serde) porque todos
-/// los campos son valores controlados internamente (no texto arbitrario de
-/// entrada), asi que no hace falta un serializador JSON completo para esto.
-fn build_event_json(track_id: u64, zone: &RiskZone, command: Command, timestamp_ms: u64) -> String {
-    format!(
-        r#"{{"track_id":{},"zone_id":{},"command":"{}","timestamp_ms":{}}}"#,
-        track_id,
-        zone.id,
-        command_to_str(command),
-        timestamp_ms
-    )
+/// Serializa el evento de alerta con los siete campos de ADR-12.
+///
+/// Se serializa con `serde_json` porque dos campos son texto que VORTEX no
+/// controla: el nombre de la regla lo escribe el operador y `camera_id` llega
+/// del pipeline de vision. Concatenado a mano, una comilla o una barra
+/// invertida en cualquiera de los dos produciria un JSON invalido.
+fn build_event_json(
+    entity: &TrackedEntity,
+    zone: &RiskZone,
+    decision: Decision<'_>,
+    frame: &Frame,
+) -> String {
+    json!({
+        "track_id": entity.track_id,
+        "zone_id": zone.id,
+        "camera_id": frame.camera_id,
+        "class": entity.class.as_str(),
+        "rule": decision.rule,
+        "command": command_to_str(decision.command),
+        "timestamp_ms": frame.timestamp_ms,
+    })
+    .to_string()
 }
 
 fn risk_state_str(state: RiskState) -> &'static str {
@@ -401,20 +412,16 @@ pub fn process_frame(
         });
 
         if let Some(zone) = active_zone
-            && let Some(command) = rule_engine.evaluate(entity, zone)
+            && let Some(decision) = rule_engine.evaluate_with_rule(entity, zone)
         {
+            let command = decision.command;
             tracing::info!(
                 "[ALERTA] track_id={} en zone={} -> accion={}",
                 entity.track_id,
                 zone.id,
                 command_to_str(command)
             );
-            events.push(build_event_json(
-                entity.track_id,
-                zone,
-                command,
-                frame.timestamp_ms,
-            ));
+            events.push(build_event_json(entity, zone, decision, frame));
         }
     }
 
