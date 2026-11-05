@@ -2,10 +2,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
 use common::homography::{self, Matrix3};
+use common::messages::IncidentClosed;
 
 /// Cantidad maxima de incidentes retenidos en memoria. PULSE no tiene un
 /// store persistente (eso le corresponderia a BLACKBOX, que todavia no
@@ -81,6 +82,34 @@ impl AppState {
         guard.push_back(incidente);
     }
 
+    /// Marca como cerrada la apertura de `closed.incident_id` que esta en el
+    /// buffer: le agrega `closed_timestamp_ms` y `close_reason`. Sin esto, un
+    /// dashboard que arma el historial con `/incidents` al recargar veria
+    /// todos los incidentes abiertos (VORTEX-55, prerequisito de GV-01).
+    ///
+    /// Si la apertura no esta, porque `INCIDENTS_MAX` ya la descarto o porque
+    /// PULSE arranco despues de que se abrio, no hace nada: el buffer solo
+    /// lista aperturas, y un cierre suelto no es un incidente nuevo.
+    pub fn close_incident(&self, closed: &IncidentClosed) {
+        let mut guard = match self.incidents.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        // Se busca desde el final: un cierre suele llegar segundos despues de
+        // su apertura, asi que casi siempre esta entre las ultimas.
+        let opened = guard
+            .iter_mut()
+            .rev()
+            .find_map(|incident| match incident.get("incident_id") {
+                Some(id) if id == closed.incident_id.as_str() => incident.as_object_mut(),
+                _ => None,
+            });
+        if let Some(opened) = opened {
+            opened.insert("closed_timestamp_ms".to_string(), json!(closed.timestamp_ms));
+            opened.insert("close_reason".to_string(), json!(closed.reason));
+        }
+    }
+
     /// Ultimos `limit` incidentes, mas reciente primero.
     pub fn recent_incidents(&self, limit: usize) -> Vec<Value> {
         let guard = match self.incidents.lock() {
@@ -88,5 +117,96 @@ impl AppState {
             Err(poisoned) => poisoned.into_inner(),
         };
         guard.iter().rev().take(limit).cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use common::messages::CloseReason;
+
+    const INCIDENT_ID: &str = "0192f0c4-7a3b-7c2d-9e1f-0123456789ab";
+
+    fn test_state() -> AppState {
+        AppState::new(
+            PathBuf::from("/tmp/pulse_state_test_zones.toml"),
+            PathBuf::from("/tmp/pulse_state_test_rules.toml"),
+            PathBuf::from("config/cameras.toml"),
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "http://localhost:3001".to_string(),
+        )
+        .expect("estado valido")
+    }
+
+    fn opened(incident_id: &str) -> Value {
+        json!({
+            "type": "alert",
+            "track_id": 7,
+            "zone": "Zona Paletizadora A",
+            "action": "emergency_stop",
+            "timestamp_ms": 1_234_567_890u64,
+            "incident_id": incident_id,
+        })
+    }
+
+    fn closed(incident_id: &str) -> IncidentClosed {
+        IncidentClosed {
+            incident_id: incident_id.to_string(),
+            timestamp_ms: 1_234_569_890,
+            reason: CloseReason::LeftZone,
+        }
+    }
+
+    #[test]
+    fn a_closed_incident_carries_its_close_time_and_reason() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+        state.push_incident(opened("otro-incidente"));
+
+        state.close_incident(&closed(INCIDENT_ID));
+
+        let incidents = state.recent_incidents(10);
+        let still_open = &incidents[0];
+        let closed_one = &incidents[1];
+        assert_eq!(closed_one["incident_id"], INCIDENT_ID);
+        assert_eq!(closed_one["closed_timestamp_ms"], 1_234_569_890u64);
+        assert_eq!(closed_one["close_reason"], "left_zone");
+        // Los campos de la apertura quedan como estaban.
+        assert_eq!(closed_one["timestamp_ms"], 1_234_567_890u64);
+        assert_eq!(closed_one["action"], "emergency_stop");
+
+        assert_eq!(still_open["incident_id"], "otro-incidente");
+        assert!(still_open.get("closed_timestamp_ms").is_none());
+        assert!(still_open.get("close_reason").is_none());
+    }
+
+    #[test]
+    fn closing_an_incident_that_is_not_buffered_changes_nothing() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+        let before = state.recent_incidents(INCIDENTS_MAX);
+
+        state.close_incident(&closed("descartado-por-incidents-max"));
+
+        assert_eq!(state.recent_incidents(INCIDENTS_MAX), before);
+    }
+
+    #[test]
+    fn closing_an_incident_on_an_empty_buffer_does_not_fail() {
+        let state = test_state();
+
+        state.close_incident(&closed(INCIDENT_ID));
+
+        assert!(state.recent_incidents(INCIDENTS_MAX).is_empty());
+    }
+
+    #[test]
+    fn closing_an_incident_does_not_add_to_the_buffer() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+
+        state.close_incident(&closed(INCIDENT_ID));
+
+        assert_eq!(state.recent_incidents(INCIDENTS_MAX).len(), 1);
     }
 }

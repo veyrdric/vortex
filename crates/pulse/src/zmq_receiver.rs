@@ -51,8 +51,17 @@ pub const VORTEX_TELEMETRY_BIND_ADDR: &str = "tcp://127.0.0.1:5560";
 struct Routed {
     /// Mensaje para todos los clientes del WebSocket.
     ws_message: Value,
-    /// `true` si ademas va al ring buffer de `/incidents`.
-    store_as_incident: bool,
+    /// Que le pasa al ring buffer de `/incidents`.
+    buffer: BufferAction,
+}
+
+/// Efecto de un mensaje de evidencia sobre el ring buffer de `/incidents`.
+#[derive(Debug, PartialEq)]
+enum BufferAction {
+    /// Se agrega `ws_message` como incidente nuevo.
+    Store,
+    /// Se marca cerrada la apertura que ya esta en el buffer; no agrega nada.
+    Close(IncidentClosed),
 }
 
 /// Traduce un `incident_opened` al mensaje `alert` que el front ya entiende:
@@ -96,17 +105,18 @@ fn translate_closed(closed: &IncidentClosed) -> Value {
 /// Lee un mensaje crudo del socket de evidencia y decide que hacer con el.
 /// Devuelve `None`, con un aviso, si no es un `EvidenceEvent`.
 ///
-/// Solo las aperturas van a `/incidents`: el ring buffer lista incidentes, y
-/// un cierre no es un incidente nuevo.
+/// Solo las aperturas se agregan a `/incidents`: el ring buffer lista
+/// incidentes, y un cierre no es un incidente nuevo. El cierre marca su
+/// apertura, para que el historial sepa cuales terminaron.
 fn route_message(raw_json: &str, zones_path: &Path) -> Option<Routed> {
     match serde_json::from_str::<EvidenceEvent>(raw_json) {
         Ok(EvidenceEvent::IncidentOpened(opened)) => Some(Routed {
             ws_message: translate_opened(&opened, zones_path),
-            store_as_incident: true,
+            buffer: BufferAction::Store,
         }),
         Ok(EvidenceEvent::IncidentClosed(closed)) => Some(Routed {
             ws_message: translate_closed(&closed),
-            store_as_incident: false,
+            buffer: BufferAction::Close(closed),
         }),
         Err(err) => {
             tracing::warn!(%err, "mensaje de VORTEX que no es un EvidenceEvent, se descarta");
@@ -116,23 +126,32 @@ fn route_message(raw_json: &str, zones_path: &Path) -> Option<Routed> {
 }
 
 /// Bindea el PULL en un hilo OS dedicado (el socket de `zmq` es sincronico)
-/// y por cada mensaje recibido: lo traduce, lo publica al broadcast de
-/// WebSocket y, si es una apertura, lo guarda en el ring buffer de
-/// incidentes.
+/// y entrega cada mensaje recibido a `handle_message`.
 pub fn spawn(bind_addr: String, zones_path: PathBuf, ws_tx: broadcast::Sender<String>, state: AppState) {
     run_pull_loop(bind_addr, "eventos", move |raw_json| {
-        let Some(routed) = route_message(&raw_json, &zones_path) else {
-            return;
-        };
-
-        // Nadie conectado al WebSocket ahora: no es un error, solo "sin
-        // suscriptores" (broadcast::Sender::send falla si el canal no
-        // tiene receptores vivos).
-        let _ = ws_tx.send(routed.ws_message.to_string());
-        if routed.store_as_incident {
-            state.push_incident(routed.ws_message);
-        }
+        handle_message(&raw_json, &zones_path, &ws_tx, &state);
     });
+}
+
+/// Traduce un mensaje de evidencia, lo publica al broadcast de WebSocket y
+/// aplica su efecto sobre el ring buffer de incidentes.
+///
+/// El WebSocket se manda antes de tocar el buffer, y los metodos de
+/// `AppState` toman y sueltan el lock adentro: el lock nunca queda tomado
+/// mientras se publica.
+fn handle_message(raw_json: &str, zones_path: &Path, ws_tx: &broadcast::Sender<String>, state: &AppState) {
+    let Some(routed) = route_message(raw_json, zones_path) else {
+        return;
+    };
+
+    // Nadie conectado al WebSocket ahora: no es un error, solo "sin
+    // suscriptores" (broadcast::Sender::send falla si el canal no
+    // tiene receptores vivos).
+    let _ = ws_tx.send(routed.ws_message.to_string());
+    match routed.buffer {
+        BufferAction::Store => state.push_incident(routed.ws_message),
+        BufferAction::Close(closed) => state.close_incident(&closed),
+    }
 }
 
 /// Bindea el PULL de telemetria (`{"type":"frame",...}`) y retransmite cada
@@ -249,6 +268,25 @@ mod tests {
         }
     }
 
+    fn closed() -> IncidentClosed {
+        IncidentClosed {
+            incident_id: "0192f0c4-7a3b-7c2d-9e1f-0123456789ab".to_string(),
+            timestamp_ms: 1_234_569_890,
+            reason: CloseReason::EntityLost,
+        }
+    }
+
+    fn test_state() -> AppState {
+        AppState::new(
+            PathBuf::from("/tmp/pulse_zmq_receiver_test_zones.toml"),
+            PathBuf::from("/tmp/pulse_zmq_receiver_test_rules.toml"),
+            PathBuf::from("config/cameras.toml"),
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            "http://localhost:3001".to_string(),
+        )
+        .expect("estado valido")
+    }
+
     fn serialized(event: EvidenceEvent) -> String {
         serde_json::to_string(&event).expect("serializa")
     }
@@ -282,7 +320,7 @@ mod tests {
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
         let routed = route_message(&raw, &one_zone()).expect("es un EvidenceEvent");
 
-        assert!(routed.store_as_incident, "la apertura va a /incidents");
+        assert_eq!(routed.buffer, BufferAction::Store, "la apertura va a /incidents");
         let message = &routed.ws_message;
         assert_eq!(message["type"], "alert");
         assert_eq!(message["track_id"], 7);
@@ -307,15 +345,11 @@ mod tests {
     }
 
     #[test]
-    fn an_incident_closed_goes_to_the_websocket_but_not_to_incidents() {
-        let raw = serialized(EvidenceEvent::IncidentClosed(IncidentClosed {
-            incident_id: "0192f0c4-7a3b-7c2d-9e1f-0123456789ab".to_string(),
-            timestamp_ms: 1_234_569_890,
-            reason: CloseReason::EntityLost,
-        }));
+    fn an_incident_closed_goes_to_the_websocket_and_closes_its_opening() {
+        let raw = serialized(EvidenceEvent::IncidentClosed(closed()));
         let routed = route_message(&raw, &one_zone()).expect("es un EvidenceEvent");
 
-        assert!(!routed.store_as_incident, "un cierre no es un incidente nuevo");
+        assert_eq!(routed.buffer, BufferAction::Close(closed()), "un cierre no es un incidente nuevo");
         assert_eq!(
             routed.ws_message,
             json!({
@@ -347,5 +381,29 @@ mod tests {
         ] {
             assert_eq!(route_message(raw, &one_zone()), None, "{raw}");
         }
+    }
+
+    #[test]
+    fn an_opening_and_its_close_leave_one_closed_incident_and_two_websocket_messages() {
+        let zones_path = one_zone();
+        let state = test_state();
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        handle_message(&serialized(EvidenceEvent::IncidentOpened(opened(1))), &zones_path, &state.ws_tx, &state);
+        handle_message(&serialized(EvidenceEvent::IncidentClosed(closed())), &zones_path, &state.ws_tx, &state);
+
+        let incidents = state.recent_incidents(10);
+        assert_eq!(incidents.len(), 1, "el cierre no agrega un incidente");
+        assert_eq!(incidents[0]["incident_id"], "0192f0c4-7a3b-7c2d-9e1f-0123456789ab");
+        assert_eq!(incidents[0]["closed_timestamp_ms"], 1_234_569_890u64);
+        assert_eq!(incidents[0]["close_reason"], "entity_lost");
+
+        // El WebSocket recibe los dos mensajes con el formato de VORTEX-44:
+        // la apertura sin los campos de cierre, que son solo de `/incidents`.
+        let alert: Value = serde_json::from_str(&ws_rx.try_recv().expect("alert")).expect("JSON");
+        assert_eq!(alert["type"], "alert");
+        assert!(alert.get("closed_timestamp_ms").is_none());
+        let close: Value = serde_json::from_str(&ws_rx.try_recv().expect("incident_closed")).expect("JSON");
+        assert_eq!(sorted_keys(&close), vec!["incident_id", "reason", "timestamp_ms", "type"]);
     }
 }
