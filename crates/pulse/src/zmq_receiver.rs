@@ -20,16 +20,27 @@ use crate::zones::zone_name_by_id;
 /// Debe coincidir con `vortex::network::PULSE_PUSH_ADDR` (puerto 5558).
 /// VORTEX conecta como PUSH a `tcp://localhost:5558`; este lado bindea.
 /// Solo recibe alertas (el evento de siete campos de ADR-12).
-pub const VORTEX_EVENTS_BIND_ADDR: &str = "tcp://*:5558";
+///
+/// Escucha solo en `127.0.0.1`: VORTEX corre en la misma MiniPC, y
+/// escuchando en todas las interfaces cualquier equipo de la red podria
+/// mandar alertas falsas al dashboard (ADR-13, hallazgo 1). Con IPv6
+/// desactivado, que es el valor por defecto de ZeroMQ, el `connect` a
+/// `localhost` de VORTEX se resuelve a `127.0.0.1` y llega igual. La API HTTP
+/// es distinta: tiene que verse desde los puestos del dashboard y sigue
+/// escuchando en todas las interfaces (ver `HTTP_ADDR` en `main.rs`).
+pub const VORTEX_EVENTS_BIND_ADDR: &str = "tcp://127.0.0.1:5558";
 
 /// Debe coincidir con `vortex::network::TELEMETRY_PUSH_ADDR` (puerto 5560).
-/// Canal SEPARADO del de alertas a proposito: el mensaje de telemetria
-/// `{"type":"frame",...}` se publica a 30fps y no tiene track_id/zone_id/
-/// command. Si compartiera el socket de alertas, `traducir_evento` lo
-/// interpretaria como una alerta rota (fallback a track_id=0,
-/// action="desconocido") 30 veces por segundo, saturando /incidents y el
-/// WebSocket del dashboard con basura.
-pub const VORTEX_TELEMETRY_BIND_ADDR: &str = "tcp://*:5560";
+/// Es un canal separado del de alertas: el mensaje de telemetria
+/// `{"type":"frame",...}` se publica en cada cuadro y no tiene track_id,
+/// zone_id ni command. Si compartiera el socket de alertas, `traducir_evento`
+/// lo interpretaria como una alerta incompleta (track_id=0,
+/// action="desconocido") en cada cuadro, y llenaria /incidents y el WebSocket
+/// del dashboard con alertas que no existen.
+///
+/// Escucha solo en `127.0.0.1`, por el mismo motivo que
+/// `VORTEX_EVENTS_BIND_ADDR`.
+pub const VORTEX_TELEMETRY_BIND_ADDR: &str = "tcp://127.0.0.1:5560";
 
 /// Valor que se muestra cuando un campo de texto de la alerta falta o no es
 /// un string.
@@ -224,6 +235,16 @@ mod tests {
     use super::*;
     use std::fs;
     use std::time::Duration;
+
+    #[test]
+    fn the_zeromq_sockets_bind_only_on_loopback() {
+        for addr in [VORTEX_EVENTS_BIND_ADDR, VORTEX_TELEMETRY_BIND_ADDR] {
+            assert!(
+                addr.starts_with("tcp://127.0.0.1:"),
+                "PULSE no debe escuchar ZeroMQ fuera de la MiniPC: {addr}"
+            );
+        }
+    }
 
     #[test]
     fn backoff_grows_exponentially_and_caps_at_5_seconds() {

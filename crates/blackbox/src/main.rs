@@ -12,6 +12,11 @@
 //! bindea un PULL en ese mismo puerto. Misma topologia que usa PULSE para
 //! recibir sus propios eventos de VORTEX.
 //!
+//! El PULL escucha solo en `127.0.0.1`. Todos los procesos corren en la
+//! misma MiniPC, asi que ningun equipo de afuera necesita este puerto, y
+//! escuchando en todas las interfaces cualquiera en la red podria mandar
+//! alertas que BLACKBOX firmaria como autenticas (ADR-13, hallazgo 1).
+//!
 //! ## Campos `camera_id`, `class` y `rule`
 //!
 //! El evento de alerta de VORTEX trae la camara, la clase EPP y la regla que
@@ -34,7 +39,11 @@ use blackbox::logger::{self, LogEntry};
 
 /// Debe coincidir con `vortex::network::BLACKBOX_PUSH_ADDR` (puerto 5559).
 /// VORTEX conecta como PUSH a `tcp://localhost:5559`; este lado bindea.
-const VORTEX_BLACKBOX_BIND_ADDR: &str = "tcp://*:5559";
+///
+/// Solo loopback (ver el encabezado del modulo). El `connect` de VORTEX a
+/// `localhost` llega igual: con IPv6 desactivado, que es el valor por defecto
+/// de ZeroMQ, `localhost` se resuelve a `127.0.0.1`.
+const VORTEX_BLACKBOX_BIND_ADDR: &str = "tcp://127.0.0.1:5559";
 
 const LOG_PATH: &str = "logs/incidents.jsonl";
 
@@ -182,6 +191,14 @@ fn backoff(consecutive_failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_vortex_socket_binds_only_on_loopback() {
+        assert!(
+            VORTEX_BLACKBOX_BIND_ADDR.starts_with("tcp://127.0.0.1:"),
+            "BLACKBOX no debe escuchar fuera de la MiniPC: {VORTEX_BLACKBOX_BIND_ADDR}"
+        );
+    }
 
     #[test]
     fn backoff_grows_exponentially_and_caps_at_5_seconds() {
