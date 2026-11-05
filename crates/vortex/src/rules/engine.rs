@@ -14,7 +14,25 @@ pub enum Command {
     Warning,
 }
 
+/// Nombre que lleva el evento cuando la regla ganadora no declara `name`
+/// (ADR-12, Decision 2). Es un valor explicito en lugar de un string vacio
+/// para que en el log se distinga de un dato perdido.
+pub const UNNAMED_RULE: &str = "sin_nombre";
+
+/// Resultado de una evaluacion que autorizo un comando: que accion
+/// corresponde y que regla la autorizo. El nombre de la regla viaja en el
+/// evento de alerta, asi el log registra la causa de cada alerta y no solo
+/// que ocurrio.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision<'a> {
+    pub command: Command,
+    pub rule: &'a str,
+}
+
 struct Rule {
+    /// `name` del TOML, o `UNNAMED_RULE` si no lo declara.
+    name: String,
+
     class: EntityClass,
 
     /// Alcance por color de zona. `None` = la regla no discrimina por color
@@ -96,21 +114,32 @@ impl RuleEngine {
         Ok(Self { rules })
     }
 
+    /// Envoltorio de `evaluate_with_rule` que descarta el nombre de la regla
+    /// y devuelve solo el comando.
+    pub fn evaluate(&self, entity: &TrackedEntity, zone: &RiskZone) -> Option<Command> {
+        self.evaluate_with_rule(entity, zone).map(|decision| decision.command)
+    }
+
     /// Evalua que comando corresponde a una entidad dentro de una zona de
-    /// riesgo. La tabla de reglas autoriza QUE comando corresponde segun
-    /// clase + alcance de la regla; el estado de la FSM (`entity.state`)
-    /// autoriza CUANDO: actua como interlock para que la regla espacial nunca
-    /// puentee la histeresis temporal ya resuelta por `fsm::transitions`.
-    /// Devuelve `None` si no hay regla, si la regla no dispara ninguna accion,
-    /// o si la FSM todavia no maduro lo suficiente para autorizar el comando.
+    /// riesgo, y que regla lo autorizo. La tabla de reglas autoriza QUE
+    /// comando corresponde segun clase + alcance de la regla; el estado de la
+    /// FSM (`entity.state`) autoriza CUANDO: actua como interlock para que la
+    /// regla espacial nunca puentee la histeresis temporal ya resuelta por
+    /// `fsm::transitions`. Devuelve `None` si no hay regla, si la regla no
+    /// dispara ninguna accion, o si la FSM todavia no maduro lo suficiente
+    /// para autorizar el comando.
     ///
     /// Cuando varias reglas matchean gana UNA sola: la mas especifica (ver
     /// `Rule::specificity`), y su comando es final. No hay fallthrough hacia
     /// las mas generales, y eso es justamente lo que permite excluir una zona:
     /// una regla apuntada a esa zona con `command = "none"` apaga ahi la regla
-    /// generica de su color, sin desactivarla en el resto de la planta.
-    pub fn evaluate(&self, entity: &TrackedEntity, zone: &RiskZone) -> Option<Command> {
-        let command = self
+    /// generica de su color, sin desactivarla en el resto de la planta. Ante
+    /// un empate de especificidad gana la primera del archivo (ADR-08).
+    ///
+    /// La regla devuelta es esa ganadora, no la primera que matchea: es la
+    /// que queda firmada en el log como causa de la alerta (ADR-12).
+    pub fn evaluate_with_rule(&self, entity: &TrackedEntity, zone: &RiskZone) -> Option<Decision<'_>> {
+        let winner = self
             .rules
             .iter()
             .filter(|rule| rule.matches(entity.class, zone))
@@ -118,10 +147,10 @@ impl RuleEngine {
             // elemento de los maximos; `max_by_key` devolveria el ultimo. Ante
             // un empate de especificidad manda el orden del archivo, que es lo
             // que el operador ve al abrirlo.
-            .min_by_key(|rule| std::cmp::Reverse(rule.specificity()))
-            .and_then(|rule| rule.command)?;
+            .min_by_key(|rule| std::cmp::Reverse(rule.specificity()))?;
+        let command = winner.command?;
 
-        match (command, entity.state) {
+        let authorized = match (command, entity.state) {
             // Warning es valido una vez que la histeresis amarilla ya escalo
             // (Warning), o en cualquier fase de zona roja (Critical/EmergencyStop),
             // donde el riesgo es al menos tan alto como el de un Warning.
@@ -136,14 +165,21 @@ impl RuleEngine {
             // Safe y Approaching son histeresis silenciosa: la regla espacial
             // matchea pero el tiempo requerido todavia no se cumplio.
             _ => None,
-        }
+        };
+
+        authorized.map(|command| Decision {
+            command,
+            rule: &winner.name,
+        })
     }
 }
 
 fn parse_rule(value: &toml::Value) -> Result<Rule, String> {
-    // "nombre" (identificador para PUT /rules/:nombre en PULSE) es ignorado
-    // aca a proposito: vortex solo necesita evaluar reglas por class+zona,
-    // no identificarlas por nombre. Se tolera que este presente en el TOML.
+    // El `name` viaja en cada evento de alerta para identificar que regla la
+    // autorizo (ADR-12). Es opcional en VORTEX: PULSE lo exige en todo
+    // archivo que escribe, asi que en una configuracion real siempre esta, y
+    // los fixtures de tests y benchmarks declaran reglas sin nombre.
+    let name = parse_optional_name(value)?;
     let class_str = value
         .get("class")
         .and_then(|v| v.as_str())
@@ -153,12 +189,27 @@ fn parse_rule(value: &toml::Value) -> Result<Rule, String> {
     let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
 
     Ok(Rule {
+        name,
         class: parse_entity_class(class_str)?,
         zone_risk: parse_optional_risk_level(value)?,
         zone_id: parse_optional_zone_id(value)?,
         command: parse_command(command_str)?,
         enabled,
     })
+}
+
+/// `name` ausente se reemplaza por `UNNAMED_RULE`. Presente pero de otro tipo
+/// (por ejemplo `name = 5`) es un error de carga, con el mismo criterio que
+/// `zone_risk`: un valor mal escrito no se convierte en otro que el operador
+/// no puso.
+fn parse_optional_name(value: &toml::Value) -> Result<String, String> {
+    match value.get("name") {
+        None => Ok(UNNAMED_RULE.to_string()),
+        Some(raw) => raw
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "regla invalida: 'name' debe ser un string".to_string()),
+    }
 }
 
 /// `zone_risk` ausente significa "cualquier color". Pero presente y mal
@@ -193,7 +244,7 @@ fn parse_optional_zone_id(value: &toml::Value) -> Result<Option<u32>, String> {
     }
 }
 
-fn parse_entity_class(raw: &str) -> Result<EntityClass, String> {
+pub(crate) fn parse_entity_class(raw: &str) -> Result<EntityClass, String> {
     match raw {
         "person" => Ok(EntityClass::Person),
         "helmet" => Ok(EntityClass::Helmet),
@@ -607,6 +658,115 @@ mod tests {
             engine.evaluate(&entity, &zone_with_id(7, RiskLevel::Red)),
             Some(Command::EmergencyStop)
         );
+    }
+
+    // --- Nombre de la regla en la decision (VORTEX-30) ---
+
+    #[test]
+    fn evaluate_with_rule_reports_the_winning_rule_not_the_first_in_the_file() {
+        // Las dos matchean y las dos tienen comando. El nombre es el de la
+        // ganadora por especificidad (zone_id) aunque este despues en el
+        // archivo; reportar la primera que matchea atribuiria la alerta a una
+        // regla que perdio.
+        const COLOR_THEN_ZONE: &str = r#"
+            [[rules]]
+            name = "no_helmet_red_emergency"
+            class = "no_helmet"
+            zone_risk = "red"
+            command = "emergency_stop"
+
+            [[rules]]
+            name = "no_helmet_press_warning"
+            class = "no_helmet"
+            zone_id = 7
+            command = "warning"
+        "#;
+        let engine = RuleEngine::from_toml_str(COLOR_THEN_ZONE).expect("valid rules");
+        let entity = matured_entity(EntityClass::NoHelmet);
+
+        assert_eq!(
+            engine.evaluate_with_rule(&entity, &zone_with_id(7, RiskLevel::Red)),
+            Some(Decision {
+                command: Command::Warning,
+                rule: "no_helmet_press_warning",
+            })
+        );
+        assert_eq!(
+            engine.evaluate_with_rule(&entity, &zone_with_id(1, RiskLevel::Red)),
+            Some(Decision {
+                command: Command::EmergencyStop,
+                rule: "no_helmet_red_emergency",
+            }),
+            "en otra zona roja solo matchea la regla por color"
+        );
+    }
+
+    #[test]
+    fn on_a_specificity_tie_the_first_rule_in_the_file_wins() {
+        // Dos reglas por color, misma especificidad, comandos distintos. Gana
+        // la primera del archivo (ADR-08) y su nombre es el que se firma; con
+        // el desempate invertido, el log atribuiria la alerta a la segunda.
+        const TIE: &str = r#"
+            [[rules]]
+            name = "no_helmet_red_first"
+            class = "no_helmet"
+            zone_risk = "red"
+            command = "warning"
+
+            [[rules]]
+            name = "no_helmet_red_second"
+            class = "no_helmet"
+            zone_risk = "red"
+            command = "emergency_stop"
+        "#;
+        let engine = RuleEngine::from_toml_str(TIE).expect("valid rules");
+        let entity = matured_entity(EntityClass::NoHelmet);
+
+        assert_eq!(
+            engine.evaluate_with_rule(&entity, &zone(RiskLevel::Red)),
+            Some(Decision {
+                command: Command::Warning,
+                rule: "no_helmet_red_first",
+            })
+        );
+    }
+
+    #[test]
+    fn a_rule_without_name_loads_and_is_reported_as_unnamed() {
+        const NO_NAME: &str = r#"
+            [[rules]]
+            class = "no_helmet"
+            zone_risk = "red"
+            command = "emergency_stop"
+        "#;
+        let engine = RuleEngine::from_toml_str(NO_NAME).expect("una regla sin name debe cargar");
+        let entity = matured_entity(EntityClass::NoHelmet);
+
+        let decision = engine
+            .evaluate_with_rule(&entity, &zone(RiskLevel::Red))
+            .expect("la regla dispara");
+        assert_eq!(decision.rule, "sin_nombre");
+        assert_eq!(decision.rule, UNNAMED_RULE);
+    }
+
+    #[test]
+    fn rejects_a_name_that_is_not_a_string() {
+        const NAME_AS_NUMBER: &str = r#"
+            [[rules]]
+            name = 5
+            class = "no_helmet"
+            zone_risk = "red"
+            command = "emergency_stop"
+        "#;
+        assert!(RuleEngine::from_toml_str(NAME_AS_NUMBER).is_err());
+    }
+
+    #[test]
+    fn evaluate_with_rule_respects_the_fsm_interlock_like_evaluate() {
+        let engine = RuleEngine::from_toml_str(TEST_RULES_TOML).expect("valid rules");
+        let entity_safe = TrackedEntity::new(1, EntityClass::NoHelmet);
+
+        assert_eq!(engine.evaluate_with_rule(&entity_safe, &zone(RiskLevel::Red)), None);
     }
 
     #[test]

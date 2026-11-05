@@ -12,16 +12,19 @@
 //! bindea un PULL en ese mismo puerto. Misma topologia que usa PULSE para
 //! recibir sus propios eventos de VORTEX.
 //!
-//! ## Campo `class`
+//! ## Campos `camera_id`, `class` y `rule`
 //!
-//! El mensaje de alerta de VORTEX tiene el shape
-//! `{"track_id","zone_id","command","timestamp_ms"}` y todavia no incluye la
-//! clase EPP detectada (`no_helmet`, `no_vest`, etc.). Se usa `"desconocido"`
-//! como valor por defecto hasta que ese campo se incorpore al payload; se
-//! lee de `raw.get("class")` primero para no requerir ningun cambio aca
-//! cuando eso ocurra.
+//! El evento de alerta de VORTEX trae la camara, la clase EPP y la regla que
+//! autorizo el comando (ADR-12), y los tres entran en la firma. Si alguno
+//! falta, la entrada se firma con `"desconocido"` en ese campo en lugar de
+//! descartarse: un campo faltante indica un emisor desactualizado o con un
+//! bug, y la alerta igual tiene que quedar en el log forense. La primera vez
+//! que falta cada campo se emite un `tracing::warn!` (ver
+//! `MissingFieldWarnings`).
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -34,6 +37,59 @@ use blackbox::logger::{self, LogEntry};
 const VORTEX_BLACKBOX_BIND_ADDR: &str = "tcp://*:5559";
 
 const LOG_PATH: &str = "logs/incidents.jsonl";
+
+/// Valor que se firma cuando un campo de texto del evento falta o no es un
+/// string.
+const UNKNOWN: &str = "desconocido";
+
+/// Registro de los campos del evento que ya llegaron faltantes. Permite emitir
+/// un unico aviso por campo durante toda la vida del proceso.
+///
+/// El aviso es unico porque hoy VORTEX emite una alerta por cuadro mientras
+/// dura la condicion, unas 15 por segundo y por camara: un aviso por mensaje
+/// ocultaria el resto del log de BLACKBOX. VORTEX-44 reemplaza esa rafaga por
+/// incidentes con apertura y cierre (ADR-14), lo que baja el volumen de
+/// mensajes; el aviso por campo sigue alcanzando, porque lo que informa es
+/// que el emisor esta desactualizado, no cuantas veces ocurrio.
+struct MissingFieldWarnings {
+    warned: Mutex<BTreeSet<&'static str>>,
+}
+
+impl MissingFieldWarnings {
+    const fn new() -> Self {
+        Self {
+            warned: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Devuelve `true` solo la primera vez que se registra `field`.
+    fn first_time(&self, field: &'static str) -> bool {
+        // El lock solo queda envenenado si un hilo hizo panic mientras lo
+        // tenia tomado. El conjunto sigue siendo valido en ese caso, asi que
+        // se recupera y se sigue usando en lugar de detener el logger.
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        warned.insert(field)
+    }
+}
+
+static MISSING_FIELDS: MissingFieldWarnings = MissingFieldWarnings::new();
+
+/// Lee un campo de texto del evento, o `UNKNOWN` si falta o no es string.
+fn text_field(raw: &Value, field: &'static str, warnings: &MissingFieldWarnings) -> String {
+    match raw.get(field).and_then(Value::as_str) {
+        Some(value) => value.to_string(),
+        None => {
+            if warnings.first_time(field) {
+                tracing::warn!(
+                    campo = field,
+                    "el evento de VORTEX llego sin este campo: se firma \"desconocido\". \
+                     No se vuelve a avisar por este campo hasta reiniciar BLACKBOX"
+                );
+            }
+            UNKNOWN.to_string()
+        }
+    }
+}
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
@@ -58,7 +114,7 @@ fn main() -> anyhow::Result<()> {
         match socket.recv_string(0) {
             Ok(Ok(raw_json)) => {
                 consecutive_failures = 0;
-                if let Err(err) = process_event(&raw_json, &log_path, &secret) {
+                if let Err(err) = process_event(&raw_json, &log_path, &secret, &MISSING_FIELDS) {
                     tracing::warn!(error = %format!("{err:#}"), "evento invalido, se descarta");
                 }
             }
@@ -82,14 +138,21 @@ fn main() -> anyhow::Result<()> {
 /// no confiable), asi que un JSON incompleto indicaria un bug en el emisor,
 /// no un ataque — preferimos igual dejar constancia en el log forense (con
 /// un valor evidentemente "sospechoso") a perder el evento en silencio.
-fn process_event(raw_json: &str, log_path: &Path, secret: &[u8]) -> anyhow::Result<()> {
+fn process_event(
+    raw_json: &str,
+    log_path: &Path,
+    secret: &[u8],
+    warnings: &MissingFieldWarnings,
+) -> anyhow::Result<()> {
     let raw: Value = serde_json::from_str(raw_json)?;
 
     let timestamp_ms = raw.get("timestamp_ms").and_then(Value::as_u64).unwrap_or(0);
     let track_id = raw.get("track_id").and_then(Value::as_u64).unwrap_or(0);
     let zone_id = raw.get("zone_id").and_then(Value::as_u64).unwrap_or(0);
-    let action = raw.get("command").and_then(Value::as_str).unwrap_or("desconocido").to_string();
-    let class = raw.get("class").and_then(Value::as_str).unwrap_or("desconocido").to_string();
+    let action = text_field(&raw, "command", warnings);
+    let camera_id = text_field(&raw, "camera_id", warnings);
+    let class = text_field(&raw, "class", warnings);
+    let rule = text_field(&raw, "rule", warnings);
 
     let entry = LogEntry {
         // VORTEX mide en milisegundos; el formato de log pide nanosegundos.
@@ -97,7 +160,9 @@ fn process_event(raw_json: &str, log_path: &Path, secret: &[u8]) -> anyhow::Resu
         timestamp_ns: timestamp_ms.saturating_mul(1_000_000),
         track_id,
         zone_id,
+        camera_id,
         class,
+        rule,
         action,
     };
 
@@ -133,8 +198,8 @@ mod tests {
         let log_path = dir.join("incidents.jsonl");
         let secret = b"clave-de-test";
 
-        let raw_json = r#"{"track_id":7,"zone_id":1,"command":"emergency_stop","timestamp_ms":1700000000000}"#;
-        process_event(raw_json, &log_path, secret).expect("evento valido");
+        let raw_json = r#"{"track_id":7,"zone_id":1,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000}"#;
+        process_event(raw_json, &log_path, secret, &MissingFieldWarnings::new()).expect("evento valido");
 
         let contenido = std::fs::read_to_string(&log_path).expect("leer log");
         let entry: Value = serde_json::from_str(contenido.lines().next().expect("una linea")).expect("JSON valido");
@@ -143,7 +208,48 @@ mod tests {
         assert_eq!(entry["zone_id"], 1);
         assert_eq!(entry["action"], "emergency_stop");
         assert_eq!(entry["timestamp_ns"], 1_700_000_000_000u64 * 1_000_000);
+        assert_eq!(entry["camera_id"], "cam_industrial_01");
+        assert_eq!(entry["class"], "no_helmet");
+        assert_eq!(entry["rule"], "no_helmet_red_emergency");
+        assert!(blackbox::integrity::verify_entry(&entry, secret).expect("entrada bien formada"));
+    }
+
+    #[test]
+    fn process_event_falls_back_to_unknown_when_new_fields_are_missing() {
+        let dir = std::env::temp_dir().join(format!("blackbox_main_test_fallback_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let log_path = dir.join("incidents.jsonl");
+
+        // Evento con el formato anterior a ADR-12: se registra igual, con
+        // "desconocido" en los campos que faltan.
+        let raw_json = r#"{"track_id":7,"zone_id":1,"command":"emergency_stop","timestamp_ms":1700000000000}"#;
+        process_event(raw_json, &log_path, b"clave-de-test", &MissingFieldWarnings::new()).expect("evento valido");
+
+        let contenido = std::fs::read_to_string(&log_path).expect("leer log");
+        let entry: Value = serde_json::from_str(contenido.lines().next().expect("una linea")).expect("JSON valido");
+
+        assert_eq!(entry["camera_id"], "desconocido");
         assert_eq!(entry["class"], "desconocido");
+        assert_eq!(entry["rule"], "desconocido");
+    }
+
+    #[test]
+    fn a_missing_field_is_warned_once_per_field_not_once_per_message() {
+        let warnings = MissingFieldWarnings::new();
+        let incompleto = serde_json::json!({"command": "emergency_stop"});
+
+        // Muchas alertas seguidas sin `rule`: solo la primera dispara el aviso.
+        for _ in 0..15 {
+            assert_eq!(text_field(&incompleto, "rule", &warnings), UNKNOWN);
+        }
+        assert!(!warnings.first_time("rule"), "'rule' ya se aviso: no debe volver a avisarse");
+
+        // Otro campo faltante tiene su propio aviso.
+        assert!(warnings.first_time("camera_id"));
+
+        // Un campo presente no consume el aviso.
+        assert_eq!(text_field(&incompleto, "command", &warnings), "emergency_stop");
+        assert!(warnings.first_time("command"));
     }
 
     #[test]
@@ -152,7 +258,7 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let log_path = dir.join("incidents.jsonl");
 
-        let result = process_event("esto no es JSON", &log_path, b"clave");
+        let result = process_event("esto no es JSON", &log_path, b"clave", &MissingFieldWarnings::new());
         assert!(result.is_err());
     }
 }

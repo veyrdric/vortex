@@ -19,6 +19,21 @@ pub enum EntityClass {
     NoVest,
 }
 
+impl EntityClass {
+    /// Nombre canonico de la clase: el mismo que envia el detector y que se
+    /// escribe en `rules.toml`. El evento de alerta lo lleva tal cual, asi
+    /// una linea del log se cruza directamente con la regla que la disparo.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            EntityClass::Person => "person",
+            EntityClass::Helmet => "helmet",
+            EntityClass::NoHelmet => "no_helmet",
+            EntityClass::Vest => "vest",
+            EntityClass::NoVest => "no_vest",
+        }
+    }
+}
+
 /// Estado de riesgo de una entidad rastreada respecto a las zonas de riesgo.
 /// Los timestamps son `since_ms`/`triggered_at_ms`: milisegundos tomados del
 /// `timestamp_ms` del frame sensado (ver common::detection), NO del reloj de
@@ -90,6 +105,52 @@ mod tests {
         assert_eq!(entity.class, EntityClass::NoHelmet);
         assert_eq!(entity.state, RiskState::Safe);
         assert!(entity.position_history().is_empty());
+    }
+
+    /// Todas las variantes de `EntityClass`, en el orden de `class_index`.
+    const ALL_CLASSES: [EntityClass; 5] = [
+        EntityClass::Person,
+        EntityClass::Helmet,
+        EntityClass::NoHelmet,
+        EntityClass::Vest,
+        EntityClass::NoVest,
+    ];
+
+    /// Indice de cada variante en `ALL_CLASSES`. El match es exhaustivo y sin
+    /// comodin: al agregar una variante a `EntityClass`, este modulo deja de
+    /// compilar hasta asignarle un indice, y el test exige que ese indice
+    /// coincida con su posicion en `ALL_CLASSES`.
+    fn class_index(class: EntityClass) -> usize {
+        match class {
+            EntityClass::Person => 0,
+            EntityClass::Helmet => 1,
+            EntityClass::NoHelmet => 2,
+            EntityClass::Vest => 3,
+            EntityClass::NoVest => 4,
+        }
+    }
+
+    /// El nombre de cada clase tiene que ser reconocido por los dos parsers:
+    /// el de vision (lo que envia el detector) y el de `rules.toml` (lo que
+    /// escribe el operador). Si divergen, el log firma una clase que no
+    /// coincide con ninguna regla.
+    #[test]
+    fn as_str_round_trips_through_the_vision_and_rules_parsers() {
+        for (position, class) in ALL_CLASSES.into_iter().enumerate() {
+            assert_eq!(class_index(class), position, "ALL_CLASSES desalineado con class_index");
+
+            let name = class.as_str();
+            assert_eq!(
+                crate::pipeline::parse_entity_class(name),
+                Some(class),
+                "el parser de vision no reconoce '{name}'"
+            );
+            assert_eq!(
+                crate::rules::engine::parse_entity_class(name),
+                Ok(class),
+                "el parser de rules.toml no reconoce '{name}'"
+            );
+        }
     }
 
     #[test]

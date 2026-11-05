@@ -8,7 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
-use crate::integrity::{self, hmac_secret};
+use crate::integrity::{self, SignedFields, hmac_secret};
 
 /// Un evento critico ya normalizado, listo para firmarse y persistirse.
 #[derive(Debug, Clone)]
@@ -16,8 +16,25 @@ pub struct LogEntry {
     pub timestamp_ns: u64,
     pub track_id: u64,
     pub zone_id: u64,
+    pub camera_id: String,
     pub class: String,
+    pub rule: String,
     pub action: String,
+}
+
+impl LogEntry {
+    /// Vista de los campos que cubre la firma, en el orden del contrato.
+    fn signed_fields(&self) -> SignedFields<'_> {
+        SignedFields {
+            timestamp_ns: self.timestamp_ns,
+            track_id: self.track_id,
+            zone_id: self.zone_id,
+            camera_id: &self.camera_id,
+            class: &self.class,
+            rule: &self.rule,
+            action: &self.action,
+        }
+    }
 }
 
 /// Agrega una entrada al log, firmada con HMAC-SHA256. `OpenOptions::append`
@@ -31,13 +48,15 @@ pub fn append_entry(path: &Path, entry: &LogEntry, secret: &[u8]) -> Result<()> 
             .with_context(|| format!("no se pudo crear el directorio {}", dir.display()))?;
     }
 
-    let hmac = integrity::compute_hmac(entry.timestamp_ns, entry.track_id, entry.zone_id, &entry.class, &entry.action, secret)?;
+    let hmac = integrity::compute_hmac(&entry.signed_fields(), secret)?;
 
     let linea = json!({
         "timestamp_ns": entry.timestamp_ns,
         "track_id": entry.track_id,
         "zone_id": entry.zone_id,
+        "camera_id": entry.camera_id,
         "class": entry.class,
+        "rule": entry.rule,
         "action": entry.action,
         "hmac": hmac,
     })
@@ -105,7 +124,9 @@ mod tests {
             timestamp_ns: 1_700_000_000_000_000_000 + track_id,
             track_id,
             zone_id: 1,
+            camera_id: "cam_industrial_01".to_string(),
             class: "no_helmet".to_string(),
+            rule: "no_helmet_red_emergency".to_string(),
             action: "emergency_stop".to_string(),
         }
     }
@@ -187,6 +208,20 @@ mod tests {
         let segunda: serde_json::Value = serde_json::from_str(lineas[1]).expect("JSON valido");
         assert_eq!(primera["track_id"], 1);
         assert_eq!(segunda["track_id"], 2);
+    }
+
+    #[test]
+    fn written_line_includes_camera_and_rule() {
+        let path = test_log_path("camara_y_regla.jsonl");
+        append_entry(&path, &test_entry(1), b"clave-de-test").expect("escribir entrada");
+
+        let contenido = std::fs::read_to_string(&path).expect("leer log");
+        let linea: serde_json::Value =
+            serde_json::from_str(contenido.lines().next().expect("una linea")).expect("JSON valido");
+
+        assert_eq!(linea["camera_id"], "cam_industrial_01");
+        assert_eq!(linea["class"], "no_helmet");
+        assert_eq!(linea["rule"], "no_helmet_red_emergency");
     }
 
     #[test]
