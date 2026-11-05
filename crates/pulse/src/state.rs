@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use common::homography::{self, Matrix3};
@@ -50,8 +50,9 @@ impl AppState {
         homography: Matrix3,
         mock_base_url: String,
     ) -> Result<Self, String> {
-        let homography_inv = homography::invert(&homography)
-            .ok_or_else(|| "la homografia calibrada en config/cameras.toml es singular (no invertible)".to_string())?;
+        let homography_inv = homography::invert(&homography).ok_or_else(|| {
+            "la homografia calibrada en config/cameras.toml es singular (no invertible)".to_string()
+        })?;
 
         let (ws_tx, _rx) = broadcast::channel(256);
 
@@ -97,15 +98,19 @@ impl AppState {
         };
         // Se busca desde el final: un cierre suele llegar segundos despues de
         // su apertura, asi que casi siempre esta entre las ultimas.
-        let opened = guard
-            .iter_mut()
-            .rev()
-            .find_map(|incident| match incident.get("incident_id") {
-                Some(id) if id == closed.incident_id.as_str() => incident.as_object_mut(),
-                _ => None,
-            });
+        let opened =
+            guard
+                .iter_mut()
+                .rev()
+                .find_map(|incident| match incident.get("incident_id") {
+                    Some(id) if id == closed.incident_id.as_str() => incident.as_object_mut(),
+                    _ => None,
+                });
         if let Some(opened) = opened {
-            opened.insert("closed_timestamp_ms".to_string(), json!(closed.timestamp_ms));
+            opened.insert(
+                "closed_timestamp_ms".to_string(),
+                json!(closed.timestamp_ms),
+            );
             opened.insert("close_reason".to_string(), json!(closed.reason));
         }
     }

@@ -36,7 +36,10 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
         ));
     }
 
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("atomic");
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("atomic");
     let tmp_path = dir.join(format!(".{name}.tmp-{}-{n}", std::process::id()));
 
     fs::write(&tmp_path, contents)
@@ -45,7 +48,11 @@ pub fn atomic_write(path: &Path, contents: &str) -> Result<(), String> {
     fs::rename(&tmp_path, path).map_err(|e| {
         // Si el rename falla, no dejar el temporal huerfano tirado en disco.
         let _ = fs::remove_file(&tmp_path);
-        format!("no se pudo mover {} a {}: {e}", tmp_path.display(), path.display())
+        format!(
+            "no se pudo mover {} a {}: {e}",
+            tmp_path.display(),
+            path.display()
+        )
     })
 }
 
@@ -62,12 +69,18 @@ mod tests {
         fs::write(&path, "contenido viejo").expect("escribir contenido inicial");
         atomic_write(&path, "contenido nuevo").expect("escritura atomica");
 
-        assert_eq!(fs::read_to_string(&path).expect("leer archivo"), "contenido nuevo");
+        assert_eq!(
+            fs::read_to_string(&path).expect("leer archivo"),
+            "contenido nuevo"
+        );
     }
 
     #[test]
     fn does_not_leave_a_temp_file_behind_on_success() {
-        let dir = std::env::temp_dir().join(format!("pulse_atomic_fs_test_notemp_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "pulse_atomic_fs_test_notemp_{}",
+            std::process::id()
+        ));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("archivo.toml");
 

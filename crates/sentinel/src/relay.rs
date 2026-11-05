@@ -78,6 +78,8 @@ mod tests {
         assert!(rewrite_track_ids(r#"{"frame_id":1}"#, &mut registry).is_none());
 
         // Y el frame siguiente, valido, se sigue procesando.
-        assert!(rewrite_track_ids(&frame_json("cam_industrial_01", 1, 1000), &mut registry).is_some());
+        assert!(
+            rewrite_track_ids(&frame_json("cam_industrial_01", 1, 1000), &mut registry).is_some()
+        );
     }
 }

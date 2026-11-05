@@ -45,9 +45,8 @@ fn read_cameras_array(path: &Path) -> Result<Vec<toml::Value>, String> {
 }
 
 pub fn load_cameras(path: &Path) -> Result<Vec<CameraInfo>, String> {
-    let texto = |c: &toml::Value, clave: &str| {
-        c.get(clave).and_then(|v| v.as_str()).map(str::to_string)
-    };
+    let texto =
+        |c: &toml::Value, clave: &str| c.get(clave).and_then(|v| v.as_str()).map(str::to_string);
 
     read_cameras_array(path)?
         .iter()
@@ -59,8 +58,14 @@ pub fn load_cameras(path: &Path) -> Result<Vec<CameraInfo>, String> {
                 name: texto(c, "name"),
                 site: texto(c, "site"),
                 site_name: texto(c, "site_name"),
-                width: c.get("width").and_then(|v| v.as_integer()).map(|n| n as u64),
-                height: c.get("height").and_then(|v| v.as_integer()).map(|n| n as u64),
+                width: c
+                    .get("width")
+                    .and_then(|v| v.as_integer())
+                    .map(|n| n as u64),
+                height: c
+                    .get("height")
+                    .and_then(|v| v.as_integer())
+                    .map(|n| n as u64),
                 stream_url: texto(c, "stream_url"),
             })
         })
@@ -140,7 +145,8 @@ mod tests {
     fn loads_identity_homography_from_real_config_cameras_toml() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/cameras.toml");
 
-        let matriz = load_homography(&path, "cam_industrial_01").expect("config/cameras.toml valido");
+        let matriz =
+            load_homography(&path, "cam_industrial_01").expect("config/cameras.toml valido");
 
         assert_eq!(matriz, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
     }
@@ -159,7 +165,10 @@ mod tests {
         // en el codigo.
         let primera = &camaras[0];
         assert!(primera.stream_url.is_some(), "deberia traer su MJPEG");
-        assert!(primera.name.is_some(), "deberia traer un nombre para mostrar");
+        assert!(
+            primera.name.is_some(),
+            "deberia traer un nombre para mostrar"
+        );
     }
 
     #[test]

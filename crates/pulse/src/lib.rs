@@ -9,9 +9,9 @@ pub mod websocket;
 pub mod zmq_receiver;
 pub mod zones;
 
+use axum::Router;
 use axum::http::{HeaderValue, Method};
 use axum::routing::{get, put};
-use axum::Router;
 use tower_http::cors::CorsLayer;
 
 use state::AppState;
@@ -58,7 +58,10 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Result<Route
 
     Ok(Router::new()
         .route("/zones", get(zones::get_zones).post(zones::post_zone))
-        .route("/zones/:id", put(zones::put_zone).delete(zones::delete_zone))
+        .route(
+            "/zones/:id",
+            put(zones::put_zone).delete(zones::delete_zone),
+        )
         .route("/rules", get(rules::get_rules))
         .route("/rules/:name", put(rules::put_rule))
         .route("/incidents", get(incidents::get_incidents))

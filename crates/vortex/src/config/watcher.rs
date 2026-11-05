@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::sync::RwLock;
+use std::sync::mpsc::channel;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
@@ -146,10 +146,8 @@ mod tests {
     use crate::rules::engine::Command;
 
     fn unique_test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "vortex_watcher_test_{name}_{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("vortex_watcher_test_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("crear directorio de test");
         dir
@@ -221,8 +219,7 @@ mod tests {
         std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
         std::fs::write(&zones_path, ZONES_ONE).expect("escribir zones.toml");
 
-        let shared =
-            Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
+        let shared = Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
         let entity = matured_entity(
             EntityClass::Person,
             RiskState::EmergencyStop {
@@ -239,7 +236,11 @@ mod tests {
         };
 
         assert_eq!(
-            shared.rules.read().expect("lock").evaluate(&entity, &amarillo_zone),
+            shared
+                .rules
+                .read()
+                .expect("lock")
+                .evaluate(&entity, &amarillo_zone),
             Some(Command::Warning)
         );
 
@@ -251,11 +252,18 @@ mod tests {
         std::fs::write(&rules_path, RULES_EMERGENCY_STOP).expect("sobreescribir rules.toml");
 
         let reloaded = wait_until(Duration::from_millis(500), || {
-            shared.rules.read().expect("lock").evaluate(&entity, &amarillo_zone)
+            shared
+                .rules
+                .read()
+                .expect("lock")
+                .evaluate(&entity, &amarillo_zone)
                 == Some(Command::EmergencyStop)
         });
 
-        assert!(reloaded, "la regla no se recargo dentro del timeout de la prueba");
+        assert!(
+            reloaded,
+            "la regla no se recargo dentro del timeout de la prueba"
+        );
         // El objetivo de latencia es <100ms; se deja un margen generoso para
         // el jitter propio del filesystem/CI, ya que un hard-assert exacto
         // a 100ms es fragil en entornos de test compartidos.
@@ -274,8 +282,7 @@ mod tests {
         std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
         std::fs::write(&zones_path, ZONES_ONE).expect("escribir zones.toml");
 
-        let shared =
-            Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
+        let shared = Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
         let bbox_new_zone = BBox {
             x_min: 21.0,
             y_min: 1.0,
@@ -283,12 +290,14 @@ mod tests {
             y_max: 2.0,
         };
 
-        assert!(shared
-            .zones
-            .read()
-            .expect("lock")
-            .nearby_zones(&bbox_new_zone)
-            .is_empty());
+        assert!(
+            shared
+                .zones
+                .read()
+                .expect("lock")
+                .nearby_zones(&bbox_new_zone)
+                .is_empty()
+        );
 
         let _watcher =
             ConfigWatcher::start(rules_path.clone(), zones_path.clone(), Arc::clone(&shared))
@@ -305,7 +314,10 @@ mod tests {
                 .is_empty()
         });
 
-        assert!(reloaded, "la nueva zona no se recargo dentro del timeout de la prueba");
+        assert!(
+            reloaded,
+            "la nueva zona no se recargo dentro del timeout de la prueba"
+        );
     }
 
     #[test]
@@ -316,8 +328,7 @@ mod tests {
         std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
         std::fs::write(&zones_path, ZONES_ONE).expect("escribir zones.toml");
 
-        let shared =
-            Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
+        let shared = Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
         let _watcher =
             ConfigWatcher::start(rules_path.clone(), zones_path.clone(), Arc::clone(&shared))
                 .expect("iniciar watcher");
@@ -345,7 +356,10 @@ mod tests {
                 .nearby_zones(&bbox_new_zone)
                 .is_empty()
         });
-        assert!(zones_reloaded, "el evento posterior de zonas no se proceso a tiempo");
+        assert!(
+            zones_reloaded,
+            "el evento posterior de zonas no se proceso a tiempo"
+        );
 
         let entity = matured_entity(
             EntityClass::Person,
@@ -365,7 +379,11 @@ mod tests {
         // La config anterior (RULES_WARNING_ONLY) sigue vigente: no crasheo
         // y la regla de warning sigue respondiendo como antes.
         assert_eq!(
-            shared.rules.read().expect("lock").evaluate(&entity, &amarillo_zone),
+            shared
+                .rules
+                .read()
+                .expect("lock")
+                .evaluate(&entity, &amarillo_zone),
             Some(Command::Warning)
         );
     }

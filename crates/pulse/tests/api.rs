@@ -80,11 +80,20 @@ async fn spawn_test_server() -> std::net::SocketAddr {
     let dir = unique_test_dir("pulse_api_test");
     let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
-    let state = AppState::new(zones_path, rules_path, cameras_path, identity(), "http://localhost:3001".to_string())
-        .expect("estado valido");
-    let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()]).expect("router valido en test");
+    let state = AppState::new(
+        zones_path,
+        rules_path,
+        cameras_path,
+        identity(),
+        "http://localhost:3001".to_string(),
+    )
+    .expect("estado valido");
+    let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()])
+        .expect("router valido en test");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bindear puerto efimero");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bindear puerto efimero");
     let addr = listener.local_addr().expect("direccion local");
 
     tokio::spawn(async move {
@@ -102,7 +111,9 @@ async fn spawn_test_server() -> std::net::SocketAddr {
 async fn get_zones_returns_valid_json_with_pixel_coordinates() {
     let addr = spawn_test_server().await;
 
-    let respuesta = reqwest::get(format!("http://{addr}/zones")).await.expect("request exitoso");
+    let respuesta = reqwest::get(format!("http://{addr}/zones"))
+        .await
+        .expect("request exitoso");
     assert_eq!(respuesta.status(), 200);
 
     let body: serde_json::Value = respuesta.json().await.expect("JSON valido");
@@ -121,7 +132,9 @@ async fn get_zones_returns_valid_json_with_pixel_coordinates() {
 async fn get_cameras_lists_the_configured_cameras_with_their_stream() {
     let addr = spawn_test_server().await;
 
-    let respuesta = reqwest::get(format!("http://{addr}/cameras")).await.expect("request exitoso");
+    let respuesta = reqwest::get(format!("http://{addr}/cameras"))
+        .await
+        .expect("request exitoso");
     assert_eq!(respuesta.status(), 200);
 
     let body: serde_json::Value = respuesta.json().await.expect("JSON valido");
@@ -151,7 +164,9 @@ async fn put_rules_with_enabled_false_updates_the_file_on_disk() {
 
     // GET /rules debe reflejar el cambio persistido, no solo la respuesta
     // del PUT (verifica que realmente se escribio el archivo).
-    let respuesta_get = reqwest::get(format!("http://{addr}/rules")).await.expect("request exitoso");
+    let respuesta_get = reqwest::get(format!("http://{addr}/rules"))
+        .await
+        .expect("request exitoso");
     let reglas: serde_json::Value = respuesta_get.json().await.expect("JSON valido");
     assert_eq!(reglas[0]["name"], "no_helmet_rojo");
     assert_eq!(reglas[0]["enabled"], false);
@@ -185,7 +200,9 @@ async fn websocket_endpoint_accepts_the_upgrade_handshake() {
     let addr = spawn_test_server().await;
 
     let mut stream = TcpStream::connect(addr).expect("conectar al servidor de test");
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
     let request = format!(
         "GET /ws HTTP/1.1\r\n\
          Host: {addr}\r\n\
@@ -195,10 +212,14 @@ async fn websocket_endpoint_accepts_the_upgrade_handshake() {
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
          \r\n"
     );
-    stream.write_all(request.as_bytes()).expect("enviar handshake");
+    stream
+        .write_all(request.as_bytes())
+        .expect("enviar handshake");
 
     let mut buf = [0u8; 512];
-    let n = stream.read(&mut buf).expect("leer respuesta del servidor (timeout de 5s)");
+    let n = stream
+        .read(&mut buf)
+        .expect("leer respuesta del servidor (timeout de 5s)");
     let respuesta = String::from_utf8_lossy(&buf[..n]);
 
     assert!(
@@ -215,12 +236,21 @@ async fn websocket_client_receives_broadcast_messages_end_to_end() {
     let dir = unique_test_dir("pulse_ws_e2e_test");
     let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
-    let state = AppState::new(zones_path, rules_path, cameras_path, identity(), "http://localhost:3001".to_string())
-        .expect("estado valido");
+    let state = AppState::new(
+        zones_path,
+        rules_path,
+        cameras_path,
+        identity(),
+        "http://localhost:3001".to_string(),
+    )
+    .expect("estado valido");
     let ws_tx = state.ws_tx.clone();
-    let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()]).expect("router valido en test");
+    let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()])
+        .expect("router valido en test");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bindear puerto efimero");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bindear puerto efimero");
     let addr = listener.local_addr().expect("direccion local");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -228,7 +258,9 @@ async fn websocket_client_receives_broadcast_messages_end_to_end() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let mut stream = TcpStream::connect(addr).expect("conectar al servidor de test");
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
     let request = format!(
         "GET /ws HTTP/1.1\r\n\
          Host: {addr}\r\n\
@@ -238,7 +270,9 @@ async fn websocket_client_receives_broadcast_messages_end_to_end() {
          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
          \r\n"
     );
-    stream.write_all(request.as_bytes()).expect("enviar handshake");
+    stream
+        .write_all(request.as_bytes())
+        .expect("enviar handshake");
 
     let mut buf = [0u8; 512];
     let n = stream.read(&mut buf).expect("leer respuesta de upgrade");
@@ -249,11 +283,18 @@ async fn websocket_client_receives_broadcast_messages_end_to_end() {
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
 
     let published = ws_tx.send("{\"type\":\"alert\",\"track_id\":7}".to_string());
-    assert!(published.is_ok(), "deberia haber al menos un suscriptor (este cliente WS)");
+    assert!(
+        published.is_ok(),
+        "deberia haber al menos un suscriptor (este cliente WS)"
+    );
 
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(2))).ok();
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .ok();
     let mut frame_buf = [0u8; 512];
-    let n = stream.read(&mut frame_buf).expect("leer el frame de WebSocket con el evento");
+    let n = stream
+        .read(&mut frame_buf)
+        .expect("leer el frame de WebSocket con el evento");
 
     // No decodificamos el frame WS completo (evita implementar el parser
     // binario de RFC 6455 solo para un test): alcanza con confirmar que el
@@ -270,11 +311,20 @@ async fn cors_only_echoes_back_an_explicitly_allowed_origin() {
     let dir = unique_test_dir("pulse_cors_test");
     let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
-    let state = AppState::new(zones_path, rules_path, cameras_path, identity(), "http://localhost:3001".to_string())
-        .expect("estado valido");
-    let app = pulse::build_router(state, &["http://localhost:3000".to_string()]).expect("router valido en test");
+    let state = AppState::new(
+        zones_path,
+        rules_path,
+        cameras_path,
+        identity(),
+        "http://localhost:3001".to_string(),
+    )
+    .expect("estado valido");
+    let app = pulse::build_router(state, &["http://localhost:3000".to_string()])
+        .expect("router valido en test");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bindear puerto efimero");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bindear puerto efimero");
     let addr = listener.local_addr().expect("direccion local");
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
@@ -290,7 +340,10 @@ async fn cors_only_echoes_back_an_explicitly_allowed_origin() {
         .await
         .expect("request exitoso");
     assert_eq!(
-        respuesta_permitida.headers().get("access-control-allow-origin").map(|v| v.to_str().unwrap_or("")),
+        respuesta_permitida
+            .headers()
+            .get("access-control-allow-origin")
+            .map(|v| v.to_str().unwrap_or("")),
         Some("http://localhost:3000"),
         "el origen configurado debe ser reflejado en la respuesta"
     );
@@ -302,7 +355,10 @@ async fn cors_only_echoes_back_an_explicitly_allowed_origin() {
         .await
         .expect("request exitoso");
     assert!(
-        respuesta_no_permitida.headers().get("access-control-allow-origin").is_none(),
+        respuesta_no_permitida
+            .headers()
+            .get("access-control-allow-origin")
+            .is_none(),
         "un origen no configurado no debe recibir el header de CORS"
     );
 }

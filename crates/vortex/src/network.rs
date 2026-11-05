@@ -54,7 +54,10 @@ pub fn dispatch_event(socket: Option<&zmq::Socket>, event_json: &str, servicio: 
         // un error real, solo "nadie del otro lado leyendo ahora". Loguearlo
         // como error a 30fps inundaria la consola sin aportar nada.
         Err(zmq::Error::EAGAIN) => {
-            tracing::debug!(servicio, "sin receptor conectado (EAGAIN), se descarta el envio");
+            tracing::debug!(
+                servicio,
+                "sin receptor conectado (EAGAIN), se descarta el envio"
+            );
         }
         Err(err) => tracing::error!(%err, servicio, "fallo al despachar comando"),
     }
@@ -64,7 +67,11 @@ pub fn dispatch_event(socket: Option<&zmq::Socket>, event_json: &str, servicio: 
 /// hacia `sender`, en un hilo OS dedicado via `spawn_blocking`: el socket es
 /// sincronico (bindings en C sobre libzmq), asi que no puede vivir en el
 /// executor de Tokio sin bloquearlo.
-pub fn spawn_pull_receiver(ctx: zmq::Context, addr: String, sender: tokio::sync::mpsc::Sender<String>) {
+pub fn spawn_pull_receiver(
+    ctx: zmq::Context,
+    addr: String,
+    sender: tokio::sync::mpsc::Sender<String>,
+) {
     tokio::task::spawn_blocking(move || {
         let socket = match ctx.socket(zmq::PULL) {
             Ok(socket) => socket,
@@ -87,7 +94,9 @@ pub fn spawn_pull_receiver(ctx: zmq::Context, addr: String, sender: tokio::sync:
                     match sender.try_send(json) {
                         Ok(()) => {}
                         Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
-                            tracing::warn!("canal de frames lleno, se descarta este frame (backpressure)");
+                            tracing::warn!(
+                                "canal de frames lleno, se descarta este frame (backpressure)"
+                            );
                         }
                         Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                     }

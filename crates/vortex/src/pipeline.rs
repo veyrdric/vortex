@@ -5,8 +5,8 @@
 use std::collections::{HashMap, HashSet};
 
 use common::config::{RiskLevel, RiskZone};
-use common::homography::{self, Matrix3, QuadPoints};
 use common::detection::{BBox, Detection, Frame};
+use common::homography::{self, Matrix3, QuadPoints};
 use common::messages::EvidenceEvent;
 use serde_json::{Map, Value, json};
 
@@ -489,7 +489,12 @@ mod tests {
     /// TRAPECIO (borde cercano ancho abajo, borde lejano angosto arriba). Es la
     /// unica forma de exponer el defecto: la calibracion de referencia del
     /// modulo mapea rectangulo a rectangulo y no tiene perspectiva.
-    const PISO_PIXEL: QuadPoints = [(200.0, 1000.0), (1720.0, 1000.0), (1200.0, 400.0), (720.0, 400.0)];
+    const PISO_PIXEL: QuadPoints = [
+        (200.0, 1000.0),
+        (1720.0, 1000.0),
+        (1200.0, 400.0),
+        (720.0, 400.0),
+    ];
     const PISO_MUNDO: QuadPoints = [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)];
 
     fn persona_en(x: f64, y: f64) -> (Detection, Matrix3) {

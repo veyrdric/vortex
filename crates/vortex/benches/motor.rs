@@ -25,16 +25,16 @@ use criterion::{BatchSize, Criterion, Throughput, black_box, criterion_group, cr
 use common::config::{RiskLevel, RiskZone};
 use common::detection::{BBox, Detection, Frame};
 
+use common::homography::compute;
 use vortex::config::watcher::SharedConfig;
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use common::homography::compute;
 use vortex::geometry::rtree::ZoneIndex;
 use vortex::geometry::sat::polygons_intersect;
+use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS,
 };
-use vortex::incidents::IncidentTracker;
 use vortex::rules::engine::RuleEngine;
 
 /// Cada cuantas iteraciones se "renuevan" los track_id de las entidades

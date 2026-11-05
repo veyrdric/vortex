@@ -92,8 +92,7 @@ impl RuleEngine {
 
     /// Carga el motor de reglas desde un string TOML ya leido (util para tests).
     pub fn from_toml_str(toml_str: &str) -> Result<Self, String> {
-        let value =
-            toml::Value::from_str(toml_str).map_err(|e| format!("TOML invalido: {e}"))?;
+        let value = toml::Value::from_str(toml_str).map_err(|e| format!("TOML invalido: {e}"))?;
 
         // Sin la clave [[rules]] el motor no tiene reglas: es una tabla vacia,
         // no un archivo corrupto. Mismo criterio que `config::zones`: si esto
@@ -117,7 +116,8 @@ impl RuleEngine {
     /// Envoltorio de `evaluate_with_rule` que descarta el nombre de la regla
     /// y devuelve solo el comando.
     pub fn evaluate(&self, entity: &TrackedEntity, zone: &RiskZone) -> Option<Command> {
-        self.evaluate_with_rule(entity, zone).map(|decision| decision.command)
+        self.evaluate_with_rule(entity, zone)
+            .map(|decision| decision.command)
     }
 
     /// Evalua que comando corresponde a una entidad dentro de una zona de
@@ -138,7 +138,11 @@ impl RuleEngine {
     ///
     /// La regla devuelta es esa ganadora, no la primera que matchea: es la
     /// que queda firmada en el log como causa de la alerta (ADR-12).
-    pub fn evaluate_with_rule(&self, entity: &TrackedEntity, zone: &RiskZone) -> Option<Decision<'_>> {
+    pub fn evaluate_with_rule(
+        &self,
+        entity: &TrackedEntity,
+        zone: &RiskZone,
+    ) -> Option<Decision<'_>> {
         let winner = self
             .rules
             .iter()
@@ -186,7 +190,10 @@ fn parse_rule(value: &toml::Value) -> Result<Rule, String> {
         .ok_or_else(|| "regla invalida: falta 'class'".to_string())?;
     let command_str = value.get("command").and_then(|v| v.as_str());
     // Default true si falta: no romper configs viejas sin este campo.
-    let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let enabled = value
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     Ok(Rule {
         name,
@@ -378,10 +385,7 @@ mod tests {
         // recien instanciada esta en Safe: el interlock debe bloquear el
         // EmergencyStop hasta que la histeresis realmente escale.
         let entity_safe = TrackedEntity::new(1, EntityClass::NoHelmet);
-        assert_eq!(
-            engine.evaluate(&entity_safe, &zone(RiskLevel::Red)),
-            None
-        );
+        assert_eq!(engine.evaluate(&entity_safe, &zone(RiskLevel::Red)), None);
 
         // Tampoco alcanza con estar en Critical (rojo, pero critical_timeout_ms
         // todavia no se agoto): el freno solo se autoriza en EmergencyStop.
@@ -595,7 +599,10 @@ mod tests {
         };
 
         for risk in [RiskLevel::Green, RiskLevel::Yellow, RiskLevel::Red] {
-            assert_eq!(engine.evaluate(&entity, &zone(risk)), Some(Command::Warning));
+            assert_eq!(
+                engine.evaluate(&entity, &zone(risk)),
+                Some(Command::Warning)
+            );
         }
     }
 
@@ -766,7 +773,10 @@ mod tests {
         let engine = RuleEngine::from_toml_str(TEST_RULES_TOML).expect("valid rules");
         let entity_safe = TrackedEntity::new(1, EntityClass::NoHelmet);
 
-        assert_eq!(engine.evaluate_with_rule(&entity_safe, &zone(RiskLevel::Red)), None);
+        assert_eq!(
+            engine.evaluate_with_rule(&entity_safe, &zone(RiskLevel::Red)),
+            None
+        );
     }
 
     #[test]

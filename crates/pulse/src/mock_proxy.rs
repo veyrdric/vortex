@@ -1,11 +1,11 @@
 //! Proxy hacia el servidor de control HTTP de `tools/vision-mock`, para
 //! que el frontend no necesite conocer esa direccion directamente.
 
+use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::state::AppState;
 
@@ -33,7 +33,10 @@ pub async fn get_mock_scenario(State(state): State<AppState>) -> Response {
     }
 }
 
-pub async fn post_mock_scenario(State(state): State<AppState>, Json(body): Json<Value>) -> Response {
+pub async fn post_mock_scenario(
+    State(state): State<AppState>,
+    Json(body): Json<Value>,
+) -> Response {
     let url = format!("{}/scenario", state.mock_base_url);
     match state.http_client.post(&url).json(&body).send().await {
         Ok(resp) => forward(resp).await,

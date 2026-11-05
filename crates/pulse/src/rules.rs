@@ -7,11 +7,11 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
+use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::atomic_fs::atomic_write;
 use crate::state::AppState;
@@ -43,18 +43,30 @@ fn parse_rule(value: &toml::Value) -> Result<RuleEntry, String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| "regla invalida: falta 'class'".to_string())?
         .to_string();
-    let zone_risk = value.get("zone_risk").and_then(|v| v.as_str()).map(str::to_string);
+    let zone_risk = value
+        .get("zone_risk")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
     let zone_id = match value.get("zone_id") {
         None => None,
         Some(raw) => {
             let n = raw
                 .as_integer()
                 .ok_or_else(|| "regla invalida: 'zone_id' debe ser un entero".to_string())?;
-            Some(u32::try_from(n).map_err(|_| format!("regla invalida: zone_id fuera de rango: {n}"))?)
+            Some(
+                u32::try_from(n)
+                    .map_err(|_| format!("regla invalida: zone_id fuera de rango: {n}"))?,
+            )
         }
     };
-    let command = value.get("command").and_then(|v| v.as_str()).map(str::to_string);
-    let enabled = value.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+    let command = value
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let enabled = value
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
 
     Ok(RuleEntry {
         name,
@@ -112,7 +124,11 @@ fn save_rules(path: &Path, reglas: &[RuleEntry]) -> Result<(), String> {
     let header = "# Motor de reglas: mapea clase de deteccion + nivel de riesgo de zona -> comando.\n\
                   # \"enabled\" permite desactivar una regla en caliente sin borrarla del archivo.\n\
                   # Generado/editado por crates/pulse (API REST de reglas).\n\n";
-    let cuerpo = reglas.iter().map(rule_to_toml_block).collect::<Vec<_>>().join("\n");
+    let cuerpo = reglas
+        .iter()
+        .map(rule_to_toml_block)
+        .collect::<Vec<_>>()
+        .join("\n");
     atomic_write(path, &format!("{header}{cuerpo}"))
 }
 
@@ -147,7 +163,10 @@ pub async fn put_rule(
     Json(body): Json<Value>,
 ) -> Response {
     let Some(enabled) = body.get("enabled").and_then(Value::as_bool) else {
-        return error_response(StatusCode::BAD_REQUEST, "falta 'enabled' (bool) en el body".to_string());
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "falta 'enabled' (bool) en el body".to_string(),
+        );
     };
 
     let mut reglas = match load_rules(&state.rules_path) {
@@ -156,7 +175,10 @@ pub async fn put_rule(
     };
 
     let Some(regla) = reglas.iter_mut().find(|r| r.name == name) else {
-        return error_response(StatusCode::NOT_FOUND, format!("regla '{name}' no encontrada"));
+        return error_response(
+            StatusCode::NOT_FOUND,
+            format!("regla '{name}' no encontrada"),
+        );
     };
     regla.enabled = enabled;
     let updated = regla.clone();
@@ -225,7 +247,8 @@ mod tests {
 
     #[test]
     fn toggling_a_rule_preserves_the_scope_of_every_other_rule() {
-        let dir = std::env::temp_dir().join(format!("pulse_rules_test_scope_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pulse_rules_test_scope_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("rules.toml");
         save_rules(&path, &rules_fixture()).expect("guardar reglas");
@@ -236,7 +259,10 @@ mod tests {
         save_rules(&path, &reglas).expect("reescribir reglas");
 
         let releidas = load_rules(&path).expect("releer reglas");
-        let exempt = releidas.iter().find(|r| r.zone_id == Some(7)).expect("la excepcion sigue ahi");
+        let exempt = releidas
+            .iter()
+            .find(|r| r.zone_id == Some(7))
+            .expect("la excepcion sigue ahi");
         assert_eq!(exempt.zone_risk, None);
         assert_eq!(exempt.command, Some("none".to_string()));
         assert!(!releidas[0].enabled);
@@ -270,11 +296,20 @@ mod tests {
         // Verifica que el archivo en disco realmente se actualizo, no solo
         // la respuesta HTTP.
         let releidas = load_rules(&rules_path).expect("leer reglas tras el PUT");
-        let regla = releidas.iter().find(|r| r.name == "no_helmet_rojo").expect("regla presente");
-        assert!(!regla.enabled, "enabled deberia haber quedado en false en el archivo");
+        let regla = releidas
+            .iter()
+            .find(|r| r.name == "no_helmet_rojo")
+            .expect("regla presente");
+        assert!(
+            !regla.enabled,
+            "enabled deberia haber quedado en false en el archivo"
+        );
 
         // La otra regla no debe haberse tocado.
-        let otra = releidas.iter().find(|r| r.name == "person_amarillo").expect("otra regla presente");
+        let otra = releidas
+            .iter()
+            .find(|r| r.name == "person_amarillo")
+            .expect("otra regla presente");
         assert!(otra.enabled);
     }
 
