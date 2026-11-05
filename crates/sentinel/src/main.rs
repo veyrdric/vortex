@@ -4,7 +4,7 @@
 //!
 //! ```text
 //!   [vision cam_01] ──connect──┐
-//!   [vision cam_02] ──connect──┤ PULL bind :5557  SENTINEL  PUSH bind :5561 ──► VORTEX (connect)
+//!   [vision cam_02] ──connect──┤ PULL bind 127.0.0.1:5557  SENTINEL  PUSH bind 127.0.0.1:5561 ──► VORTEX (connect)
 //!   [vision cam_NN] ──connect──┘
 //! ```
 //!
@@ -12,6 +12,16 @@
 //! bindea y VORTEX se conecta, y dos procesos no pueden bindear el mismo
 //! puerto. Con SENTINEL en el medio, el que bindea es uno solo y los
 //! productores se conectan, que es la topologia natural de PUSH/PULL.
+//!
+//! Los dos sockets escuchan solo en `127.0.0.1`: la vision, SENTINEL y VORTEX
+//! corren en la misma MiniPC. Escuchando en todas las interfaces, cualquier
+//! equipo de la red podria inyectar personas inexistentes por la ingesta, o
+//! conectarse a la salida y quedarse con parte de los cuadros: ZeroMQ reparte
+//! los mensajes de un PUSH por turnos entre los receptores conectados, asi
+//! que VORTEX dejaria de ver detecciones sin ningun error (ADR-13, hallazgo
+//! 1). Las variables `SENTINEL_INGEST_ADDR` y `SENTINEL_OUTPUT_ADDR` permiten
+//! cambiar las direcciones; si alguna no es local, SENTINEL arranca igual y
+//! emite un aviso que nombra el socket expuesto.
 //!
 //! ## Fase 1 (lo que hace este binario hoy)
 //!
@@ -30,12 +40,20 @@ use std::env;
 use sentinel::identity::GlobalIdRegistry;
 use sentinel::relay::rewrite_track_ids;
 
-/// SENTINEL bindea: los procesos de vision se conectan aca.
-const DEFAULT_INGEST_BIND_ADDR: &str = "tcp://*:5557";
+/// SENTINEL bindea: los procesos de vision se conectan aca. Solo loopback
+/// (ver el encabezado del modulo); el pipeline Python se conecta a
+/// `tcp://localhost:5557`, que con IPv6 desactivado, el valor por defecto de
+/// ZeroMQ, se resuelve a `127.0.0.1`.
+const DEFAULT_INGEST_BIND_ADDR: &str = "tcp://127.0.0.1:5557";
 
 /// Salida hacia VORTEX. Puerto nuevo para no pisar 5558 (alertas a PULSE),
-/// 5559 (BLACKBOX) ni 5560 (telemetria). VORTEX se conecta como PULL.
-const DEFAULT_OUTPUT_BIND_ADDR: &str = "tcp://*:5561";
+/// 5559 (BLACKBOX) ni 5560 (telemetria). VORTEX se conecta como PULL. Solo
+/// loopback, igual que la ingesta.
+const DEFAULT_OUTPUT_BIND_ADDR: &str = "tcp://127.0.0.1:5561";
+
+/// Prefijos de las direcciones que solo aceptan conexiones desde la propia
+/// maquina. `ipc://` es un socket de archivo local: no tiene interfaz de red.
+const LOCAL_ADDR_PREFIXES: [&str; 3] = ["tcp://127.0.0.1:", "tcp://localhost:", "ipc://"];
 
 /// Cada cuantos frames se barren las equivalencias vencidas. No hace falta en
 /// cada frame: el registro solo crece cuando aparece un track nuevo.
@@ -48,6 +66,8 @@ fn main() {
         env::var("SENTINEL_INGEST_ADDR").unwrap_or_else(|_| DEFAULT_INGEST_BIND_ADDR.to_string());
     let output_addr =
         env::var("SENTINEL_OUTPUT_ADDR").unwrap_or_else(|_| DEFAULT_OUTPUT_BIND_ADDR.to_string());
+    warn_if_exposed(&ingest_addr, "ingesta", "SENTINEL_INGEST_ADDR");
+    warn_if_exposed(&output_addr, "salida", "SENTINEL_OUTPUT_ADDR");
 
     let ctx = zmq::Context::new();
 
@@ -117,6 +137,27 @@ fn frame_timestamp(json: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// `true` si la direccion solo acepta conexiones desde la propia maquina.
+fn is_local_addr(addr: &str) -> bool {
+    LOCAL_ADDR_PREFIXES.iter().any(|prefix| addr.starts_with(prefix))
+}
+
+/// Avisa cuando una direccion configurada deja un socket accesible desde la
+/// red. No impide el arranque: puede haber un despliegue repartido en varias
+/// maquinas a proposito, y ese caso necesita autenticacion CURVE de ZeroMQ,
+/// que hoy no existe (ADR-13, alternativas descartadas).
+fn warn_if_exposed(addr: &str, role: &str, env_var: &str) {
+    if !is_local_addr(addr) {
+        tracing::warn!(
+            socket = role,
+            addr,
+            variable = env_var,
+            "el socket de {role} escucha en una direccion que no es local: \
+             cualquier equipo de la red puede conectarse a el"
+        );
+    }
+}
+
 fn bind_socket(ctx: &zmq::Context, kind: zmq::SocketType, addr: &str, role: &str) -> Option<zmq::Socket> {
     let socket = match ctx.socket(kind) {
         Ok(socket) => socket,
@@ -132,4 +173,33 @@ fn bind_socket(ctx: &zmq::Context, kind: zmq::SocketType, addr: &str, role: &str
         return None;
     }
     Some(socket)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_bind_addresses_are_loopback_only() {
+        for addr in [DEFAULT_INGEST_BIND_ADDR, DEFAULT_OUTPUT_BIND_ADDR] {
+            assert!(
+                addr.starts_with("tcp://127.0.0.1:"),
+                "SENTINEL no debe escuchar fuera de la MiniPC por defecto: {addr}"
+            );
+        }
+    }
+
+    #[test]
+    fn loopback_and_ipc_addresses_are_local() {
+        for addr in ["tcp://127.0.0.1:5557", "tcp://localhost:5557", "ipc:///tmp/x"] {
+            assert!(is_local_addr(addr), "{addr} deberia considerarse local");
+        }
+    }
+
+    #[test]
+    fn wildcard_and_lan_addresses_are_not_local() {
+        for addr in ["tcp://*:5557", "tcp://0.0.0.0:5557", "tcp://192.168.1.50:5557"] {
+            assert!(!is_local_addr(addr), "{addr} no deberia considerarse local");
+        }
+    }
 }
