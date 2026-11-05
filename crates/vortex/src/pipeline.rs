@@ -7,6 +7,7 @@ use std::collections::{HashMap, HashSet};
 use common::config::{RiskLevel, RiskZone};
 use common::homography::{self, Matrix3, QuadPoints};
 use common::detection::{BBox, Detection, Frame};
+use common::messages::EvidenceEvent;
 use serde_json::{Map, Value, json};
 
 use crate::config::watcher::SharedConfig;
@@ -14,12 +15,17 @@ use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 use crate::fsm::transitions::RulesEngine as HysteresisRules;
 use crate::geometry::rtree::ZoneIndex;
 use crate::geometry::sat::polygons_intersect;
-use crate::rules::engine::{Command, Decision};
+use crate::incidents::{Authorization, IncidentTracker};
+use crate::rules::engine::Command;
 
 /// Umbral de limpieza de entidades: si no se ve un track_id por mas de esto
 /// (medido en timestamp_ms del propio frame sensado, no reloj de CPU), se
 /// descarta su estado de la FSM.
-const STALE_ENTITY_TIMEOUT_MS: u64 = 2000;
+///
+/// Es tambien el tiempo sin autorizaciones tras el cual se cierra un
+/// incidente (`incidents::IncidentTracker`): una sola regla de tiempo en todo
+/// el motor (ADR-14, seccion 4 bis).
+pub const STALE_ENTITY_TIMEOUT_MS: u64 = 2000;
 
 /// Cuanto puede faltar una entidad antes de que su FSM avance con `zone=None`
 /// (es decir, antes de empezar a des-escalar).
@@ -90,28 +96,14 @@ fn command_to_str(command: Command) -> &'static str {
     }
 }
 
-/// Serializa el evento de alerta con los siete campos de ADR-12.
-///
-/// Se serializa con `serde_json` porque dos campos son texto que VORTEX no
-/// controla: el nombre de la regla lo escribe el operador y `camera_id` llega
-/// del pipeline de vision. Concatenado a mano, una comilla o una barra
-/// invertida en cualquiera de los dos produciria un JSON invalido.
-fn build_event_json(
-    entity: &TrackedEntity,
-    zone: &RiskZone,
-    decision: Decision<'_>,
-    frame: &Frame,
-) -> String {
-    json!({
-        "track_id": entity.track_id,
-        "zone_id": zone.id,
-        "camera_id": frame.camera_id,
-        "class": entity.class.as_str(),
-        "rule": decision.rule,
-        "command": command_to_str(decision.command),
-        "timestamp_ms": frame.timestamp_ms,
-    })
-    .to_string()
+/// Serializa un mensaje de evidencia con el contrato de `common::messages` y
+/// lo agrega a `events`. Si la serializacion falla, el mensaje se pierde pero
+/// el cuadro se sigue procesando: un error aca no puede frenar el motor.
+fn push_evidence(events: &mut Vec<String>, event: &EvidenceEvent) {
+    match serde_json::to_string(event) {
+        Ok(json) => events.push(json),
+        Err(err) => tracing::error!(%err, ?event, "no se pudo serializar el mensaje de evidencia"),
+    }
 }
 
 fn risk_state_str(state: RiskState) -> &'static str {
@@ -311,18 +303,18 @@ fn release_orphaned_latch(entity: &mut TrackedEntity, zones: &ZoneIndex) {
     }
 }
 
-/// Resultado de procesar un frame: los eventos de alerta (solo cuando una
-/// regla dispara un comando) y el mensaje de frame completo (siempre se
-/// produce, tenga o no alertas — representa el estado de todas las
-/// entidades detectadas en este frame).
+/// Resultado de procesar un frame: los mensajes de evidencia ya serializados
+/// (`incident_opened` al abrir un incidente e `incident_closed` al cerrarlo,
+/// ver `common::messages`) y el mensaje de frame completo, que se produce
+/// siempre y representa el estado de todas las entidades detectadas.
 pub struct FrameProcessingResult {
-    pub alert_events: Vec<String>,
+    pub evidence_events: Vec<String>,
     pub frame_message: String,
 }
 
-/// Procesa un frame completo: homografia -> R-Tree -> SAT -> FSM -> reglas.
-/// Devuelve los eventos de alerta ya serializados y el mensaje de frame
-/// completo, listos para despachar a PULSE/BLACKBOX.
+/// Procesa un frame completo: homografia -> R-Tree -> SAT -> FSM -> reglas
+/// -> incidentes. Devuelve los mensajes de evidencia ya serializados y el
+/// mensaje de frame completo, listos para despachar a PULSE/BLACKBOX.
 pub fn process_frame(
     frame: &Frame,
     homography: &Matrix3,
@@ -330,6 +322,7 @@ pub fn process_frame(
     last_seen_ms: &mut HashMap<u64, u64>,
     shared: &SharedConfig,
     hysteresis_rules: &HysteresisRules,
+    incidents: &mut IncidentTracker,
 ) -> FrameProcessingResult {
     let mut events = Vec::new();
     let mut tracks = Vec::new();
@@ -340,7 +333,7 @@ pub fn process_frame(
         Err(err) => {
             tracing::error!(%err, "lock de zonas envenenado, se descarta el frame");
             return FrameProcessingResult {
-                alert_events: events,
+                evidence_events: events,
                 frame_message: build_frame_message(frame, &tracks),
             };
         }
@@ -350,7 +343,7 @@ pub fn process_frame(
         Err(err) => {
             tracing::error!(%err, "lock de reglas envenenado, se descarta el frame");
             return FrameProcessingResult {
-                alert_events: events,
+                evidence_events: events,
                 frame_message: build_frame_message(frame, &tracks),
             };
         }
@@ -413,15 +406,24 @@ pub fn process_frame(
 
         if let Some(zone) = active_zone
             && let Some(decision) = rule_engine.evaluate_with_rule(entity, zone)
+            && let Some(opened) = incidents.on_authorized(Authorization {
+                track_id: entity.track_id,
+                zone_id: zone.id,
+                camera_id: &frame.camera_id,
+                class: entity.class.as_str(),
+                rule: decision.rule,
+                command: command_to_str(decision.command),
+                timestamp_ms: frame.timestamp_ms,
+            })
         {
-            let command = decision.command;
             tracing::info!(
-                "[ALERTA] track_id={} en zone={} -> accion={}",
+                "[ALERTA] incidente {} abierto: track_id={} en zone={} -> accion={}",
+                opened.incident_id,
                 entity.track_id,
                 zone.id,
-                command_to_str(command)
+                opened.command
             );
-            events.push(build_event_json(entity, zone, decision, frame));
+            push_evidence(&mut events, &EvidenceEvent::IncidentOpened(opened));
         }
     }
 
@@ -459,9 +461,22 @@ pub fn process_frame(
         tracing::info!(track_id, "entidad limpiada por inactividad (>2s sin verse)");
     }
 
+    // Despues del barrido de rancias, no antes: el motivo de cierre depende
+    // de si la entidad sigue en `entities` (`left_zone`) o ya se borro
+    // (`entity_lost`).
+    for closed in incidents.sweep(frame.timestamp_ms, entities) {
+        tracing::info!(
+            "[ALERTA] incidente {} cerrado: motivo={:?}, ultima autorizacion={}",
+            closed.incident_id,
+            closed.reason,
+            closed.timestamp_ms
+        );
+        push_evidence(&mut events, &EvidenceEvent::IncidentClosed(closed));
+    }
+
     FrameProcessingResult {
         frame_message: build_frame_message(frame, &tracks),
-        alert_events: events,
+        evidence_events: events,
     }
 }
 

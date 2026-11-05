@@ -34,6 +34,7 @@ use vortex::geometry::sat::polygons_intersect;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS,
 };
+use vortex::incidents::IncidentTracker;
 use vortex::rules::engine::RuleEngine;
 
 /// Cada cuantas iteraciones se "renuevan" los track_id de las entidades
@@ -255,6 +256,7 @@ fn bench_evaluate_frame_nominal(c: &mut Criterion) {
 
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
+    let mut incidents = IncidentTracker::new();
     let mut frame_id: u64 = 0;
     let mut timestamp_ms: u64 = 0;
     let mut iteration: u64 = 0;
@@ -283,6 +285,7 @@ fn bench_evaluate_frame_nominal(c: &mut Criterion) {
                     &mut last_seen_ms,
                     &shared,
                     &hysteresis_rules,
+                    &mut incidents,
                 ))
             },
             BatchSize::SmallInput,
@@ -316,6 +319,7 @@ fn bench_evaluate_frame_stress(c: &mut Criterion) {
 
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
+    let mut incidents = IncidentTracker::new();
     let mut frame_id: u64 = 0;
     let mut timestamp_ms: u64 = 0;
     let mut iteration: u64 = 0;
@@ -346,6 +350,7 @@ fn bench_evaluate_frame_stress(c: &mut Criterion) {
                     &mut last_seen_ms,
                     &shared,
                     &hysteresis_rules,
+                    &mut incidents,
                 ))
             },
             BatchSize::SmallInput,
