@@ -5,11 +5,11 @@ use std::time::Instant;
 
 use common::detection::Frame;
 
+use common::homography::compute;
 use vortex::config::watcher::{ConfigWatcher, SharedConfig};
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
 use vortex::incidents::IncidentTracker;
-use common::homography::compute;
 use vortex::{network, pipeline};
 
 #[tokio::main]
@@ -36,8 +36,10 @@ async fn main() {
         }
     };
 
-    let homography = match compute(&pipeline::CALIBRATION_PIXEL_POINTS, &pipeline::CALIBRATION_WORLD_POINTS)
-    {
+    let homography = match compute(
+        &pipeline::CALIBRATION_PIXEL_POINTS,
+        &pipeline::CALIBRATION_WORLD_POINTS,
+    ) {
         Ok(h) => h,
         Err(err) => {
             tracing::error!(error = %err, "calibracion de camara invalida");
@@ -51,17 +53,20 @@ async fn main() {
 
     let ctx = zmq::Context::new();
     let pulse_socket = network::create_push_socket(&ctx, network::PULSE_PUSH_ADDR, "PULSE");
-    let blackbox_socket = network::create_push_socket(&ctx, network::BLACKBOX_PUSH_ADDR, "BLACKBOX");
-    let telemetry_socket = network::create_push_socket(&ctx, network::TELEMETRY_PUSH_ADDR, "PULSE_TELEMETRY");
+    let blackbox_socket =
+        network::create_push_socket(&ctx, network::BLACKBOX_PUSH_ADDR, "BLACKBOX");
+    let telemetry_socket =
+        network::create_push_socket(&ctx, network::TELEMETRY_PUSH_ADDR, "PULSE_TELEMETRY");
 
     // De donde entran los frames. Por defecto, directo del pipeline Python
     // (una camara). Con SENTINEL en el medio se apunta a su salida:
     //   VORTEX_INGEST_ADDR=tcp://localhost:5561
     // En los dos casos VORTEX se conecta; el que bindea es el productor.
-    let ingest_addr = std::env::var("VORTEX_INGEST_ADDR")
-        .unwrap_or_else(|_| network::ZMQ_PULL_ADDR.to_string());
+    let ingest_addr =
+        std::env::var("VORTEX_INGEST_ADDR").unwrap_or_else(|_| network::ZMQ_PULL_ADDR.to_string());
 
-    let (frame_tx, mut frame_rx) = tokio::sync::mpsc::channel::<String>(network::FRAME_CHANNEL_CAPACITY);
+    let (frame_tx, mut frame_rx) =
+        tokio::sync::mpsc::channel::<String>(network::FRAME_CHANNEL_CAPACITY);
     network::spawn_pull_receiver(ctx.clone(), ingest_addr.clone(), frame_tx);
 
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
@@ -111,7 +116,11 @@ async fn main() {
         // (`common::messages::EvidenceEvent`) y descartaria la telemetria con
         // un aviso por cuadro. BLACKBOX tampoco la recibe: firma hechos con
         // valor de auditoria, no el estado de cada cuadro.
-        network::dispatch_event(telemetry_socket.as_ref(), &result.frame_message, "PULSE_TELEMETRY");
+        network::dispatch_event(
+            telemetry_socket.as_ref(),
+            &result.frame_message,
+            "PULSE_TELEMETRY",
+        );
     }
 
     tracing::error!("el canal de ingesta ZeroMQ se cerro, deteniendo el motor");

@@ -86,4 +86,3 @@ impl BBox {
         (self.x_max - self.x_min) * (self.y_max - self.y_min)
     }
 }
-

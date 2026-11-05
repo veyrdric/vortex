@@ -139,7 +139,9 @@ fn frame_timestamp(json: &str) -> u64 {
 
 /// `true` si la direccion solo acepta conexiones desde la propia maquina.
 fn is_local_addr(addr: &str) -> bool {
-    LOCAL_ADDR_PREFIXES.iter().any(|prefix| addr.starts_with(prefix))
+    LOCAL_ADDR_PREFIXES
+        .iter()
+        .any(|prefix| addr.starts_with(prefix))
 }
 
 /// Avisa cuando una direccion configurada deja un socket accesible desde la
@@ -158,7 +160,12 @@ fn warn_if_exposed(addr: &str, role: &str, env_var: &str) {
     }
 }
 
-fn bind_socket(ctx: &zmq::Context, kind: zmq::SocketType, addr: &str, role: &str) -> Option<zmq::Socket> {
+fn bind_socket(
+    ctx: &zmq::Context,
+    kind: zmq::SocketType,
+    addr: &str,
+    role: &str,
+) -> Option<zmq::Socket> {
     let socket = match ctx.socket(kind) {
         Ok(socket) => socket,
         Err(err) => {
@@ -191,14 +198,22 @@ mod tests {
 
     #[test]
     fn loopback_and_ipc_addresses_are_local() {
-        for addr in ["tcp://127.0.0.1:5557", "tcp://localhost:5557", "ipc:///tmp/x"] {
+        for addr in [
+            "tcp://127.0.0.1:5557",
+            "tcp://localhost:5557",
+            "ipc:///tmp/x",
+        ] {
             assert!(is_local_addr(addr), "{addr} deberia considerarse local");
         }
     }
 
     #[test]
     fn wildcard_and_lan_addresses_are_not_local() {
-        for addr in ["tcp://*:5557", "tcp://0.0.0.0:5557", "tcp://192.168.1.50:5557"] {
+        for addr in [
+            "tcp://*:5557",
+            "tcp://0.0.0.0:5557",
+            "tcp://192.168.1.50:5557",
+        ] {
             assert!(!is_local_addr(addr), "{addr} no deberia considerarse local");
         }
     }

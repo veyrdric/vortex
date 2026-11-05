@@ -16,7 +16,8 @@ use vortex::fsm::transitions::RulesEngine as HysteresisRules;
 use vortex::geometry::rtree::ZoneIndex;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
-    self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, STALE_ENTITY_TIMEOUT_MS,
+    self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS,
+    STALE_ENTITY_TIMEOUT_MS,
 };
 use vortex::rules::engine::RuleEngine;
 
@@ -57,13 +58,19 @@ fn shared_config_with_rules(rules_toml: &str) -> SharedConfig {
 }
 
 fn test_homography() -> Matrix3 {
-    compute(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS).expect("calibracion de test valida")
+    compute(&CALIBRATION_PIXEL_POINTS, &CALIBRATION_WORLD_POINTS)
+        .expect("calibracion de test valida")
 }
 
 /// bbox centrado en el mundo en (~4.95m, ~2.60m), dentro de la zona roja de
 /// test ((2,1)-(6,3.5)) y de la zona de riesgo simulada por
 /// `tools/vision-mock` (X:700-1200, Y:250-750 px).
-fn frame_with_detection(frame_id: u64, timestamp_ms: u64, class_name: &str, track_id: u64) -> Frame {
+fn frame_with_detection(
+    frame_id: u64,
+    timestamp_ms: u64,
+    class_name: &str,
+    track_id: u64,
+) -> Frame {
     Frame {
         frame_id,
         timestamp_ms,
@@ -116,7 +123,11 @@ fn intruder_without_helmet_triggers_emergency_stop_end_to_end() {
             &hysteresis_rules,
             &mut incidents,
         );
-        if events.evidence_events.iter().any(|e| e.contains("emergency_stop")) {
+        if events
+            .evidence_events
+            .iter()
+            .any(|e| e.contains("emergency_stop"))
+        {
             emergency_stop_emitted = true;
         }
     }
@@ -206,7 +217,10 @@ impl Motor {
 
     /// Procesa varios cuadros y junta todos sus mensajes de evidencia.
     fn run(&mut self, frames: impl IntoIterator<Item = Frame>) -> Vec<serde_json::Value> {
-        frames.into_iter().flat_map(|frame| self.step(&frame)).collect()
+        frames
+            .into_iter()
+            .flat_map(|frame| self.step(&frame))
+            .collect()
     }
 }
 
@@ -245,15 +259,34 @@ fn holding_150_frames_in_the_zone_opens_exactly_one_incident() {
     }));
 
     let opened = of_type(&events, "incident_opened");
-    assert_eq!(opened.len(), 1, "150 autorizaciones seguidas son un solo incidente: {events:?}");
+    assert_eq!(
+        opened.len(),
+        1,
+        "150 autorizaciones seguidas son un solo incidente: {events:?}"
+    );
     assert!(of_type(&events, "incident_closed").is_empty());
 
     let event = opened[0];
-    let mut keys: Vec<&str> = event.as_object().expect("objeto").keys().map(String::as_str).collect();
+    let mut keys: Vec<&str> = event
+        .as_object()
+        .expect("objeto")
+        .keys()
+        .map(String::as_str)
+        .collect();
     keys.sort_unstable();
     assert_eq!(
         keys,
-        vec!["camera_id", "class", "command", "incident_id", "rule", "timestamp_ms", "track_id", "type", "zone_id"]
+        vec![
+            "camera_id",
+            "class",
+            "command",
+            "incident_id",
+            "rule",
+            "timestamp_ms",
+            "track_id",
+            "type",
+            "zone_id"
+        ]
     );
     assert_eq!(event["track_id"], 1);
     assert_eq!(event["zone_id"], 1);
@@ -279,14 +312,27 @@ fn leaving_the_zone_closes_the_incident_2001_ms_after_the_last_authorization() {
         frame_id += 1;
     }
     later.extend(motor.step(&outside(frame_id, last_auth + STALE_ENTITY_TIMEOUT_MS)));
-    assert!(later.is_empty(), "a los 2000 ms todavia no cierra: {later:?}");
+    assert!(
+        later.is_empty(),
+        "a los 2000 ms todavia no cierra: {later:?}"
+    );
 
-    let closing = motor.step(&outside(frame_id + 1, last_auth + STALE_ENTITY_TIMEOUT_MS + 1));
-    assert_eq!(closing.len(), 1, "a los 2001 ms sale un solo cierre: {closing:?}");
+    let closing = motor.step(&outside(
+        frame_id + 1,
+        last_auth + STALE_ENTITY_TIMEOUT_MS + 1,
+    ));
+    assert_eq!(
+        closing.len(),
+        1,
+        "a los 2001 ms sale un solo cierre: {closing:?}"
+    );
     assert_eq!(closing[0]["type"], "incident_closed");
     assert_eq!(closing[0]["incident_id"], incident_id);
     assert_eq!(closing[0]["reason"], "left_zone");
-    assert_eq!(closing[0]["timestamp_ms"], last_auth, "la hora es la de la ultima autorizacion");
+    assert_eq!(
+        closing[0]["timestamp_ms"], last_auth,
+        "la hora es la de la ultima autorizacion"
+    );
 }
 
 #[test]
@@ -296,14 +342,18 @@ fn an_entity_that_stops_being_seen_closes_with_entity_lost() {
     let incident_id = of_type(&events, "incident_opened")[0]["incident_id"].clone();
 
     // La camara sigue mandando cuadros, pero ya no ve a nadie.
-    let later = motor.run((1..=25u64).map(|i| frame_without_detections(150 + i, last_auth + i * 100)));
+    let later =
+        motor.run((1..=25u64).map(|i| frame_without_detections(150 + i, last_auth + i * 100)));
 
     let closed = of_type(&later, "incident_closed");
     assert_eq!(closed.len(), 1, "{later:?}");
     assert_eq!(closed[0]["incident_id"], incident_id);
     assert_eq!(closed[0]["reason"], "entity_lost");
     assert_eq!(closed[0]["timestamp_ms"], last_auth);
-    assert!(!motor.entities.contains_key(&1), "el barrido de rancias ya la borro");
+    assert!(
+        !motor.entities.contains_key(&1),
+        "el barrido de rancias ya la borro"
+    );
 }
 
 #[test]
@@ -328,7 +378,10 @@ fn returning_before_2_s_keeps_the_incident_and_returning_after_opens_another() {
         frame_id += 1;
     }
     let back_in_time = motor.run(frames);
-    assert!(back_in_time.is_empty(), "volver antes de 2 s es el mismo incidente: {back_in_time:?}");
+    assert!(
+        back_in_time.is_empty(),
+        "volver antes de 2 s es el mismo incidente: {back_in_time:?}"
+    );
     let second_last_auth = ts;
 
     // Sale de nuevo hasta que el incidente cierra.
@@ -370,8 +423,15 @@ fn when_the_winning_rule_changes_a_new_incident_opens_and_the_old_one_closes() {
     let (events, last_auth) = hold_inside_for_150_frames(&mut motor);
 
     let opened = of_type(&events, "incident_opened");
-    assert_eq!(opened.len(), 1, "dos reglas que matchean son un solo incidente: {events:?}");
-    assert_eq!(opened[0]["rule"], "no_helmet_zone_1_test", "con la regla ganadora (ADR-08)");
+    assert_eq!(
+        opened.len(),
+        1,
+        "dos reglas que matchean son un solo incidente: {events:?}"
+    );
+    assert_eq!(
+        opened[0]["rule"], "no_helmet_zone_1_test",
+        "con la regla ganadora (ADR-08)"
+    );
     let old_id = opened[0]["incident_id"].clone();
 
     // Recarga de rules.toml sin la regla por zona: gana la de color.
@@ -386,7 +446,11 @@ fn when_the_winning_rule_changes_a_new_incident_opens_and_the_old_one_closes() {
     assert_ne!(reopened[0]["incident_id"], old_id);
 
     let closed = of_type(&after_reload, "incident_closed");
-    assert_eq!(closed.len(), 1, "solo cierra el incidente de la regla vieja: {after_reload:?}");
+    assert_eq!(
+        closed.len(),
+        1,
+        "solo cierra el incidente de la regla vieja: {after_reload:?}"
+    );
     assert_eq!(closed[0]["incident_id"], old_id);
     assert_eq!(closed[0]["reason"], "left_zone");
     assert_eq!(closed[0]["timestamp_ms"], last_auth);
@@ -544,7 +608,10 @@ fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
         "la entidad no deberia haberse eliminado todavia (no pasaron los 2s de limpieza)"
     );
     assert!(
-        matches!(entities.get(&1).map(|e| e.state), Some(RiskState::Critical { .. })),
+        matches!(
+            entities.get(&1).map(|e| e.state),
+            Some(RiskState::Critical { .. })
+        ),
         "una ausencia de 33 ms esta dentro de la gracia: no corresponde des-escalar"
     );
 
@@ -561,7 +628,10 @@ fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
     );
 
     assert!(
-        !matches!(entities.get(&1).map(|e| e.state), Some(RiskState::Critical { .. })),
+        !matches!(
+            entities.get(&1).map(|e| e.state),
+            Some(RiskState::Critical { .. })
+        ),
         "pasada la gracia el estado debe re-evaluarse, no quedar congelado en Critical"
     );
 }
@@ -668,7 +738,10 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
         &mut incidents,
     );
 
-    assert!(result.evidence_events.is_empty(), "helmet en zona roja no deberia disparar alertas");
+    assert!(
+        result.evidence_events.is_empty(),
+        "helmet en zona roja no deberia disparar alertas"
+    );
 
     let mensaje: serde_json::Value =
         serde_json::from_str(&result.frame_message).expect("frame_message debe ser JSON valido");
@@ -679,7 +752,9 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
     // varias camaras pinta las detecciones de todas sobre una sola.
     assert_eq!(mensaje["camera_id"], "cam_test");
 
-    let tracks = mensaje["tracks"].as_array().expect("tracks debe ser un array");
+    let tracks = mensaje["tracks"]
+        .as_array()
+        .expect("tracks debe ser un array");
     assert_eq!(tracks.len(), 1);
 
     let track = &tracks[0];
@@ -694,7 +769,9 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
 
     // bbox = [910,300,990,500] px sobre un frame de 1920x1080 ->
     // x_norm=910/1920, y_norm=300/1080, w_norm=80/1920, h_norm=200/1080.
-    let bbox = track["bbox"].as_array().expect("bbox debe ser un array de 4");
+    let bbox = track["bbox"]
+        .as_array()
+        .expect("bbox debe ser un array de 4");
     assert_eq!(bbox.len(), 4);
     assert!((bbox[0].as_f64().unwrap() - 910.0 / 1920.0).abs() < 1e-9);
     assert!((bbox[1].as_f64().unwrap() - 300.0 / 1080.0).abs() < 1e-9);
@@ -766,10 +843,15 @@ fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
 
     let mensaje: serde_json::Value =
         serde_json::from_str(&result.frame_message).expect("frame_message debe ser JSON valido");
-    let bbox = mensaje["tracks"][0]["bbox"].as_array().expect("bbox debe ser un array");
+    let bbox = mensaje["tracks"][0]["bbox"]
+        .as_array()
+        .expect("bbox debe ser un array");
 
     for valor in bbox {
-        assert!(valor.is_number(), "bbox no debe convertirse en null (Infinity no serializable): {valor:?}");
+        assert!(
+            valor.is_number(),
+            "bbox no debe convertirse en null (Infinity no serializable): {valor:?}"
+        );
         assert!(
             valor.as_f64().expect("es numero").is_finite(),
             "bbox debe quedar finito aunque frame_width/height sean 0"
@@ -833,9 +915,13 @@ fn downgrading_the_zone_to_yellow_also_releases_the_latch() {
     let mut motor = Motor::new(test_shared_config());
 
     let state = run_frames(&mut motor, 0, 20);
-    assert!(matches!(state, RiskState::EmergencyStop { .. }), "precondicion");
+    assert!(
+        matches!(state, RiskState::EmergencyStop { .. }),
+        "precondicion"
+    );
 
-    let zones = load_zones_from_toml_str(TEST_ZONES_TOML_DEGRADADA_A_AMARILLA).expect("zonas validas");
+    let zones =
+        load_zones_from_toml_str(TEST_ZONES_TOML_DEGRADADA_A_AMARILLA).expect("zonas validas");
     *motor.shared.zones.write().expect("lock de zonas") = ZoneIndex::nuevo(zones);
 
     // Se suelta el enclave y la FSM re-evalua desde Safe: como la entidad
@@ -855,7 +941,10 @@ fn latch_is_not_released_while_its_red_zone_still_exists() {
     let mut motor = Motor::new(test_shared_config());
 
     let state = run_frames(&mut motor, 0, 20);
-    assert!(matches!(state, RiskState::EmergencyStop { .. }), "precondicion");
+    assert!(
+        matches!(state, RiskState::EmergencyStop { .. }),
+        "precondicion"
+    );
 
     // La entidad deja de detectarse (salio de la zona), pero sin llegar a los
     // 2s que disparan la limpieza de entidades rancias.

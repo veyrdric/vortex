@@ -51,6 +51,9 @@ mod tests {
         let toml_text = format!("name = \"{escaped}\"\n");
 
         let valor: toml::Value = toml_text.parse().expect("debe ser TOML valido");
-        assert_eq!(valor.get("name").and_then(|v| v.as_str()), Some(name_with_control));
+        assert_eq!(
+            valor.get("name").and_then(|v| v.as_str()),
+            Some(name_with_control)
+        );
     }
 }

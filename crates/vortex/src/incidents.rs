@@ -152,7 +152,11 @@ impl IncidentTracker {
     ///
     /// Los cierres salen ordenados por hora y despues por `incident_id`, para
     /// que el orden del log no dependa del orden interno del `HashMap`.
-    pub fn sweep(&mut self, now_ms: u64, entities: &HashMap<u64, TrackedEntity>) -> Vec<IncidentClosed> {
+    pub fn sweep(
+        &mut self,
+        now_ms: u64,
+        entities: &HashMap<u64, TrackedEntity>,
+    ) -> Vec<IncidentClosed> {
         let mut closed = std::mem::take(&mut self.pending_closed);
 
         self.open.retain(|key, incident| {
@@ -250,7 +254,9 @@ mod tests {
         tracker.on_authorized(auth(1, 1, "r", 500));
 
         assert!(
-            tracker.sweep(500 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1])).is_empty(),
+            tracker
+                .sweep(500 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1]))
+                .is_empty(),
             "a los 2000 ms exactos todavia no cierra"
         );
 
@@ -285,7 +291,11 @@ mod tests {
         assert!(tracker.sweep(1500, &alive(&[1])).is_empty());
         // Vuelve a los 1,9 s de la ultima autorizacion.
         assert!(tracker.on_authorized(auth(1, 1, "r", 1900)).is_none());
-        assert!(tracker.sweep(1900 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1])).is_empty());
+        assert!(
+            tracker
+                .sweep(1900 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1]))
+                .is_empty()
+        );
         assert_eq!(tracker.open_count(), 1);
     }
 
@@ -329,9 +339,15 @@ mod tests {
     #[test]
     fn another_zone_or_another_rule_is_another_incident() {
         let mut tracker = IncidentTracker::new();
-        let yellow = tracker.on_authorized(auth(1, 1, "person_yellow_warning", 0)).expect("abre");
-        let red = tracker.on_authorized(auth(1, 2, "no_helmet_red_emergency", 100)).expect("otra zona");
-        let other_rule = tracker.on_authorized(auth(1, 2, "no_helmet_zone_2", 200)).expect("otra regla");
+        let yellow = tracker
+            .on_authorized(auth(1, 1, "person_yellow_warning", 0))
+            .expect("abre");
+        let red = tracker
+            .on_authorized(auth(1, 2, "no_helmet_red_emergency", 100))
+            .expect("otra zona");
+        let other_rule = tracker
+            .on_authorized(auth(1, 2, "no_helmet_zone_2", 200))
+            .expect("otra regla");
 
         assert_ne!(yellow.incident_id, red.incident_id);
         assert_ne!(red.incident_id, other_rule.incident_id);

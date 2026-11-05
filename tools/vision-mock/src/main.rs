@@ -57,7 +57,7 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use common::detection::{Detection, Frame};
 
@@ -255,7 +255,9 @@ impl SimulationState {
             Scenario::Stopped => Vec::new(),
             Scenario::Intruder => step_linear_path(&mut self.intruder),
             Scenario::Compliant => step_linear_path(&mut self.compliant),
-            Scenario::Flickering => step_flickering(&mut self.flickering, &mut self.flickering_ciclo),
+            Scenario::Flickering => {
+                step_flickering(&mut self.flickering, &mut self.flickering_ciclo)
+            }
             Scenario::Stress => step_stress(&mut self.stress),
         }
     }
@@ -370,15 +372,26 @@ fn imprimir_banner(scenario_inicial: Scenario) {
     println!("\n\x1b[1;36m╔══════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[1;36m║     VISION MOCK  —  Simulador de Pipeline    ║\x1b[0m");
     println!("\x1b[1;36m╚══════════════════════════════════════════════╝\x1b[0m");
-    println!("  Escenario inicial : \x1b[1;33m{}\x1b[0m", scenario_inicial.as_str());
+    println!(
+        "  Escenario inicial : \x1b[1;33m{}\x1b[0m",
+        scenario_inicial.as_str()
+    );
     println!("  Socket ZeroMQ     : \x1b[1;33m{}\x1b[0m", SOCKET_ADDR);
-    println!("  VORTEX en         : \x1b[1;33m{}\x1b[0m", VORTEX_CONNECT_ADDR);
-    println!("  Control HTTP      : \x1b[1;33mhttp://{}\x1b[0m", HTTP_ADDR);
+    println!(
+        "  VORTEX en         : \x1b[1;33m{}\x1b[0m",
+        VORTEX_CONNECT_ADDR
+    );
+    println!(
+        "  Control HTTP      : \x1b[1;33mhttp://{}\x1b[0m",
+        HTTP_ADDR
+    );
     println!("  FPS               : \x1b[1;33m{}\x1b[0m", FPS);
     println!();
     println!("  Endpoints de control:");
     println!("    GET  /scenario       -> escenario activo");
-    println!("    POST /scenario       body: {{\"scenario\": \"intruder\"|\"compliant\"|\"flickering\"|\"stress\"|\"stop\"}}");
+    println!(
+        "    POST /scenario       body: {{\"scenario\": \"intruder\"|\"compliant\"|\"flickering\"|\"stress\"|\"stop\"}}"
+    );
     println!("    POST /scenario/stop  -> silencio total (sin enviar detecciones)");
     println!();
     println!("  \x1b[1;90mPresioná Ctrl+C para detener.\x1b[0m");
@@ -388,7 +401,10 @@ fn imprimir_banner(scenario_inicial: Scenario) {
 /// Imprime el estado del frame actual en una sola línea (se sobreescribe).
 fn print_status(frame_id: u64, activo: Scenario, detections: &[Detection]) {
     if activo == Scenario::Stopped {
-        print!("\r  frame:{:>6} | \x1b[1;90m[STOPPED — sin envio de detecciones]\x1b[0m                    ", frame_id);
+        print!(
+            "\r  frame:{:>6} | \x1b[1;90m[STOPPED — sin envio de detecciones]\x1b[0m                    ",
+            frame_id
+        );
     } else {
         let in_zone = detections.iter().filter(|d| detection_in_zone(d)).count();
         let zone_str = if in_zone > 0 {
@@ -419,7 +435,9 @@ fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>) {
     let socket = match ctx.socket(zmq::PUSH) {
         Ok(socket) => socket,
         Err(err) => {
-            eprintln!("\x1b[1;31m✗ No se pudo crear el socket ZeroMQ. ¿Está instalado libzmq? ({err})\x1b[0m");
+            eprintln!(
+                "\x1b[1;31m✗ No se pudo crear el socket ZeroMQ. ¿Está instalado libzmq? ({err})\x1b[0m"
+            );
             std::process::exit(1);
         }
     };
@@ -428,7 +446,10 @@ fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>) {
     socket.set_sndhwm(1000).ok();
 
     if let Err(err) = socket.bind(SOCKET_ADDR) {
-        eprintln!("\x1b[1;31m✗ Error al bindear en {}: {}\x1b[0m", SOCKET_ADDR, err);
+        eprintln!(
+            "\x1b[1;31m✗ Error al bindear en {}: {}\x1b[0m",
+            SOCKET_ADDR, err
+        );
         eprintln!("  Posible causa: otro proceso ya está usando ese puerto.");
         eprintln!("  Intentá: lsof -i :5557");
         std::process::exit(1);
@@ -497,7 +518,10 @@ async fn set_scenario(State(state): State<AppState>, Json(body): Json<Value>) ->
 
 async fn stop_scenario(State(state): State<AppState>) -> impl IntoResponse {
     write_scenario(&state.scenario, Scenario::Stopped);
-    (StatusCode::OK, Json(scenario_status_json(Scenario::Stopped)))
+    (
+        StatusCode::OK,
+        Json(scenario_status_json(Scenario::Stopped)),
+    )
 }
 
 // ─── MAIN ─────────────────────────────────────────────────────────────────────
@@ -537,13 +561,19 @@ async fn main() {
     let listener = match tokio::net::TcpListener::bind(HTTP_ADDR).await {
         Ok(listener) => listener,
         Err(err) => {
-            eprintln!("\x1b[1;31m✗ No se pudo bindear el servidor HTTP en {}: {}\x1b[0m", HTTP_ADDR, err);
+            eprintln!(
+                "\x1b[1;31m✗ No se pudo bindear el servidor HTTP en {}: {}\x1b[0m",
+                HTTP_ADDR, err
+            );
             std::process::exit(1);
         }
     };
 
     if let Err(err) = axum::serve(listener, app).await {
-        eprintln!("\x1b[1;31m✗ Error en el servidor HTTP de control: {}\x1b[0m", err);
+        eprintln!(
+            "\x1b[1;31m✗ Error en el servidor HTTP de control: {}\x1b[0m",
+            err
+        );
     }
 }
 
@@ -575,7 +605,11 @@ mod tests {
     async fn post_scenario_updates_the_shared_state() {
         let state = test_state();
 
-        let _ = set_scenario(State(state.clone()), Json(json!({"scenario": "flickering"}))).await;
+        let _ = set_scenario(
+            State(state.clone()),
+            Json(json!({"scenario": "flickering"})),
+        )
+        .await;
 
         assert_eq!(read_scenario(&state.scenario), Scenario::Flickering);
     }

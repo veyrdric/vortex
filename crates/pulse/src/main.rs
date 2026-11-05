@@ -20,7 +20,11 @@ const MOCK_BASE_URL: &str = "http://localhost:3001";
 /// queden abiertos a cualquier maquina de la LAN.
 fn allowed_origins_from_env() -> Vec<String> {
     match std::env::var("PULSE_ALLOWED_ORIGINS") {
-        Ok(valor) => valor.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect(),
+        Ok(valor) => valor
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
         Err(_) => vec![pulse::DEFAULT_ALLOWED_ORIGIN.to_string()],
     }
 }
@@ -42,7 +46,13 @@ async fn main() {
         }
     };
 
-    let state = match AppState::new(zones_path.clone(), rules_path, cameras_path.clone(), homography, MOCK_BASE_URL.to_string()) {
+    let state = match AppState::new(
+        zones_path.clone(),
+        rules_path,
+        cameras_path.clone(),
+        homography,
+        MOCK_BASE_URL.to_string(),
+    ) {
         Ok(state) => state,
         Err(err) => {
             tracing::error!(error = %err, "no se pudo inicializar el estado de PULSE");
@@ -56,7 +66,10 @@ async fn main() {
         state.ws_tx.clone(),
         state.clone(),
     );
-    zmq_receiver::spawn_telemetry(zmq_receiver::VORTEX_TELEMETRY_BIND_ADDR.to_string(), state.ws_tx.clone());
+    zmq_receiver::spawn_telemetry(
+        zmq_receiver::VORTEX_TELEMETRY_BIND_ADDR.to_string(),
+        state.ws_tx.clone(),
+    );
 
     let allowed_origins = allowed_origins_from_env();
     let app = match pulse::build_router(state, &allowed_origins) {

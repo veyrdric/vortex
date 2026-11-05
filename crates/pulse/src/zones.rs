@@ -12,17 +12,17 @@ use std::fs;
 use std::path::Path;
 use std::str::FromStr;
 
+use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::Json;
 use common::config::{RiskLevel, RiskZone};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::atomic_fs::atomic_write;
-use common::homography;
 use crate::state::AppState;
 use crate::toml_util::escape_toml_string;
+use common::homography;
 
 /// Un poligono con mas vertices que esto se persiste igual en TOML, pero
 /// VORTEX lo evalua con SAT (O(n*m) contra cada zona candidata del R-Tree)
@@ -101,8 +101,9 @@ fn parse_zone(value: &toml::Value) -> Result<RiskZone, String> {
     // u32::MAX. Ese id nunca coincidiria con nada real (ni con el R-Tree de
     // VORTEX ni con /zones/:id en la API), y se persistiria tal cual si
     // alguien hace un PUT sobre la zona.
-    let id = u32::try_from(id_raw)
-        .map_err(|_| format!("zona invalida: 'id' ({id_raw}) debe ser un entero no negativo que entre en u32"))?;
+    let id = u32::try_from(id_raw).map_err(|_| {
+        format!("zona invalida: 'id' ({id_raw}) debe ser un entero no negativo que entre en u32")
+    })?;
     let name = value
         .get("name")
         .and_then(|v| v.as_str())
@@ -118,8 +119,9 @@ fn parse_zone(value: &toml::Value) -> Result<RiskZone, String> {
         .get("dwell_time_ms")
         .and_then(|v| v.as_integer())
         .ok_or_else(|| "zona invalida: falta 'dwell_time_ms'".to_string())?;
-    let dwell_time_ms = u64::try_from(tiempo_raw)
-        .map_err(|_| format!("zona invalida: 'dwell_time_ms' ({tiempo_raw}) debe ser un entero no negativo"))?;
+    let dwell_time_ms = u64::try_from(tiempo_raw).map_err(|_| {
+        format!("zona invalida: 'dwell_time_ms' ({tiempo_raw}) debe ser un entero no negativo")
+    })?;
     validate_dwell_time_ms(dwell_time_ms)?;
     let polygon = value
         .get("polygon")
@@ -182,7 +184,11 @@ fn save_zones(path: &Path, zones: &[RiskZone]) -> Result<(), String> {
     let header = "# Zonas de riesgo del piso de planta.\n\
                   # Los poligonos se definen en METROS (coordenadas del mundo real).\n\
                   # Generado/editado por crates/pulse (API REST de zonas).\n\n";
-    let cuerpo = zones.iter().map(zone_to_toml_block).collect::<Vec<_>>().join("\n");
+    let cuerpo = zones
+        .iter()
+        .map(zone_to_toml_block)
+        .collect::<Vec<_>>()
+        .join("\n");
     atomic_write(path, &format!("{header}{cuerpo}"))
 }
 
@@ -203,7 +209,10 @@ pub fn zone_name_by_id(path: &Path, zone_id: u32) -> Option<String> {
 /// (ej. un rectangulo que llega como triangulo) rompe la trazabilidad
 /// visual que el operador usa para validar si una alarma es real, sin
 /// ningun indicio de que algo se perdio en el camino.
-fn zona_a_json_pixeles(z: &RiskZone, homography_inv: &homography::Matrix3) -> Result<Value, String> {
+fn zona_a_json_pixeles(
+    z: &RiskZone,
+    homography_inv: &homography::Matrix3,
+) -> Result<Value, String> {
     let polygon_px: Vec<Value> = z
         .polygon
         .iter()
@@ -245,7 +254,11 @@ pub async fn get_zones(State(state): State<AppState>) -> Response {
 
 /// Convierte el cuerpo del request (poligono en pixeles + metadata) en una
 /// `RiskZone` en metros, o `Err` con el mensaje a devolver al cliente.
-fn zone_from_body(body: &Value, homography: &homography::Matrix3, id: u32) -> Result<RiskZone, String> {
+fn zone_from_body(
+    body: &Value,
+    homography: &homography::Matrix3,
+    id: u32,
+) -> Result<RiskZone, String> {
     let name = body
         .get("name")
         .and_then(Value::as_str)
@@ -267,9 +280,17 @@ fn zone_from_body(body: &Value, homography: &homography::Matrix3, id: u32) -> Re
 
     let mut poligono_mundo = Vec::with_capacity(polygon_px.len());
     for punto in polygon_px {
-        let coords = punto.as_array().ok_or_else(|| "punto de poligono invalido".to_string())?;
-        let px = coords.first().and_then(Value::as_f64).ok_or_else(|| "falta x en poligono".to_string())?;
-        let py = coords.get(1).and_then(Value::as_f64).ok_or_else(|| "falta y en poligono".to_string())?;
+        let coords = punto
+            .as_array()
+            .ok_or_else(|| "punto de poligono invalido".to_string())?;
+        let px = coords
+            .first()
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "falta x en poligono".to_string())?;
+        let py = coords
+            .get(1)
+            .and_then(Value::as_f64)
+            .ok_or_else(|| "falta y en poligono".to_string())?;
         let mundo = homography::apply(homography, px, py)
             .ok_or_else(|| format!("punto de poligono ({px}, {py}) se proyecta al horizonte"))?;
         poligono_mundo.push(mundo);
@@ -388,7 +409,8 @@ mod tests {
         // El caso que rompia todo: al borrar la ultima zona, `save_zones`
         // escribe solo el header (sin [[zonas]]) y a partir de ahi CUALQUIER
         // operacion sobre zonas —incluido crear una nueva— fallaba con 500.
-        let dir = std::env::temp_dir().join(format!("pulse_zones_test_vacio_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pulse_zones_test_vacio_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("zones.toml");
 
@@ -417,12 +439,16 @@ mod tests {
         assert_eq!(releidas[0].id, 1);
         assert_eq!(releidas[0].name, "Zona Test");
         assert_eq!(releidas[0].risk, RiskLevel::Red);
-        assert_eq!(releidas[0].polygon, vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]);
+        assert_eq!(
+            releidas[0].polygon,
+            vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]
+        );
     }
 
     #[test]
     fn zone_name_with_quotes_is_escaped_and_round_trips() {
-        let dir = std::env::temp_dir().join(format!("pulse_zones_test_quotes_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pulse_zones_test_quotes_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("zones.toml");
 
@@ -468,7 +494,8 @@ mod tests {
         // si m[2][2] = 0. El resto de los vertices de zone_fixture()
         // proyectan bien, asi que un filter_map silencioso devolveria un
         // poligono de 3 vertices en vez de 4, sin ningun error.
-        let matriz_con_horizonte: homography::Matrix3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
+        let matriz_con_horizonte: homography::Matrix3 =
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]];
         let zone = zone_fixture();
 
         let result = zona_a_json_pixeles(&zone, &matriz_con_horizonte);
@@ -492,7 +519,10 @@ mod tests {
 
         assert_eq!(zone.id, 9);
         assert_eq!(zone.risk, RiskLevel::Yellow);
-        assert_eq!(zone.polygon, vec![(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)]);
+        assert_eq!(
+            zone.polygon,
+            vec![(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)]
+        );
     }
 
     #[test]
@@ -537,7 +567,10 @@ mod tests {
 
         let result = zone_from_body(&body, &IDENTITY, 1);
 
-        assert!(result.is_err(), "dwell_time_ms=0 dispararia la FSM de forma instantanea");
+        assert!(
+            result.is_err(),
+            "dwell_time_ms=0 dispararia la FSM de forma instantanea"
+        );
     }
 
     #[test]
@@ -551,12 +584,16 @@ mod tests {
 
         let result = zone_from_body(&body, &IDENTITY, 1);
 
-        assert!(result.is_err(), "dwell_time_ms=u64::MAX congelaria la histeresis para siempre");
+        assert!(
+            result.is_err(),
+            "dwell_time_ms=u64::MAX congelaria la histeresis para siempre"
+        );
     }
 
     #[test]
     fn load_zones_rejects_toml_with_out_of_range_dwell_time_ms() {
-        let dir = std::env::temp_dir().join(format!("pulse_zones_test_rango_{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("pulse_zones_test_rango_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("zones.toml");
         fs::write(

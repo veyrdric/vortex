@@ -32,7 +32,9 @@ const DEFAULT_SECRET: &str = "vortex-blackbox-dev-secret-DO-NOT-USE-IN-PRODUCTIO
 /// archivo fuente — no aporta integridad real contra alguien que lee el
 /// codigo. Es responsabilidad del despliegue configurar `BLACKBOX_SECRET`.
 pub fn hmac_secret() -> Vec<u8> {
-    std::env::var("BLACKBOX_SECRET").unwrap_or_else(|_| DEFAULT_SECRET.to_string()).into_bytes()
+    std::env::var("BLACKBOX_SECRET")
+        .unwrap_or_else(|_| DEFAULT_SECRET.to_string())
+        .into_bytes()
 }
 
 /// Mensaje canonico sobre el que se firma: el objeto sin `hmac`, serializado
@@ -103,7 +105,10 @@ pub fn verify_entry(entry: &Value, secret: &[u8]) -> Result<bool> {
     message.remove(HMAC_FIELD);
 
     let expected_hmac = compute_hmac(&message, secret)?;
-    Ok(constant_time_eq(expected_hmac.as_bytes(), stored_hmac.as_bytes()))
+    Ok(constant_time_eq(
+        expected_hmac.as_bytes(),
+        stored_hmac.as_bytes(),
+    ))
 }
 
 #[cfg(test)]
@@ -151,10 +156,14 @@ mod tests {
     fn the_canonical_message_has_its_keys_sorted() {
         let canonical = canonical_message(&opened()).expect("serializa");
         assert!(
-            canonical.starts_with(r#"{"camera_id":"cam_industrial_01","class":"no_helmet","command""#),
+            canonical
+                .starts_with(r#"{"camera_id":"cam_industrial_01","class":"no_helmet","command""#),
             "{canonical}"
         );
-        assert!(canonical.ends_with(r#""type":"incident_opened","zone_id":3}"#), "{canonical}");
+        assert!(
+            canonical.ends_with(r#""type":"incident_opened","zone_id":3}"#),
+            "{canonical}"
+        );
     }
 
     #[test]

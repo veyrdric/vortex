@@ -6,8 +6,8 @@ use common::config::{RiskLevel, RiskZone};
 
 /// Carga las zonas de riesgo desde un archivo TOML (ver `config/zones.toml`).
 pub fn load_zones_from_file(path: &Path) -> Result<Vec<RiskZone>, String> {
-    let contents = fs::read_to_string(path)
-        .map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
+    let contents =
+        fs::read_to_string(path).map_err(|e| format!("no se pudo leer {}: {e}", path.display()))?;
     load_zones_from_toml_str(&contents)
 }
 
@@ -53,7 +53,8 @@ fn parse_zone(value: &toml::Value) -> Result<RiskZone, String> {
     let dwell_time_ms = value
         .get("dwell_time_ms")
         .and_then(|v| v.as_integer())
-        .ok_or_else(|| "zona invalida: falta 'dwell_time_ms'".to_string())? as u64;
+        .ok_or_else(|| "zona invalida: falta 'dwell_time_ms'".to_string())?
+        as u64;
 
     let polygon_raw = value
         .get("polygon")
@@ -120,7 +121,10 @@ mod tests {
         assert_eq!(zones.len(), 1);
         assert_eq!(zones[0].id, 1);
         assert_eq!(zones[0].risk, RiskLevel::Red);
-        assert_eq!(zones[0].polygon, vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]);
+        assert_eq!(
+            zones[0].polygon,
+            vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        );
     }
 
     #[test]

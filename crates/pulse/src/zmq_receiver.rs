@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 use common::messages::{EvidenceEvent, IncidentClosed, IncidentOpened};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::state::AppState;
@@ -73,8 +73,8 @@ enum BufferAction {
 /// `incident_id` se reenvian sin transformar; el front todavia no los
 /// muestra. Si la zona ya no esta en `zones.toml`, el nombre es `zona_<id>`.
 fn translate_opened(opened: &IncidentOpened, zones_path: &Path) -> Value {
-    let zone_display_name =
-        zone_name_by_id(zones_path, opened.zone_id).unwrap_or_else(|| format!("zona_{}", opened.zone_id));
+    let zone_display_name = zone_name_by_id(zones_path, opened.zone_id)
+        .unwrap_or_else(|| format!("zona_{}", opened.zone_id));
 
     json!({
         "type": "alert",
@@ -127,7 +127,12 @@ fn route_message(raw_json: &str, zones_path: &Path) -> Option<Routed> {
 
 /// Bindea el PULL en un hilo OS dedicado (el socket de `zmq` es sincronico)
 /// y entrega cada mensaje recibido a `handle_message`.
-pub fn spawn(bind_addr: String, zones_path: PathBuf, ws_tx: broadcast::Sender<String>, state: AppState) {
+pub fn spawn(
+    bind_addr: String,
+    zones_path: PathBuf,
+    ws_tx: broadcast::Sender<String>,
+    state: AppState,
+) {
     run_pull_loop(bind_addr, "eventos", move |raw_json| {
         handle_message(&raw_json, &zones_path, &ws_tx, &state);
     });
@@ -139,7 +144,12 @@ pub fn spawn(bind_addr: String, zones_path: PathBuf, ws_tx: broadcast::Sender<St
 /// El WebSocket se manda antes de tocar el buffer, y los metodos de
 /// `AppState` toman y sueltan el lock adentro: el lock nunca queda tomado
 /// mientras se publica.
-fn handle_message(raw_json: &str, zones_path: &Path, ws_tx: &broadcast::Sender<String>, state: &AppState) {
+fn handle_message(
+    raw_json: &str,
+    zones_path: &Path,
+    ws_tx: &broadcast::Sender<String>,
+    state: &AppState,
+) {
     let Some(routed) = route_message(raw_json, zones_path) else {
         return;
     };
@@ -169,7 +179,11 @@ pub fn spawn_telemetry(bind_addr: String, ws_tx: broadcast::Sender<String>) {
 /// error de ZeroMQ (EINTR, una reconexion momentanea, etc.): el receptor
 /// nunca debe quedar sordo en silencio mientras la API HTTP sigue
 /// respondiendo 200 como si todo estuviera bien.
-fn run_pull_loop(bind_addr: String, etiqueta: &'static str, mut on_message: impl FnMut(String) + Send + 'static) {
+fn run_pull_loop(
+    bind_addr: String,
+    etiqueta: &'static str,
+    mut on_message: impl FnMut(String) + Send + 'static,
+) {
     std::thread::spawn(move || {
         let ctx = zmq::Context::new();
         let socket = match ctx.socket(zmq::PULL) {
@@ -197,7 +211,10 @@ fn run_pull_loop(bind_addr: String, etiqueta: &'static str, mut on_message: impl
                 }
                 Ok(Err(_)) => {
                     fallos_consecutivos = 0;
-                    tracing::warn!(etiqueta, "mensaje de VORTEX no es UTF-8 valido, se descarta");
+                    tracing::warn!(
+                        etiqueta,
+                        "mensaje de VORTEX no es UTF-8 valido, se descarta"
+                    );
                 }
                 Err(err) => {
                     fallos_consecutivos = fallos_consecutivos.saturating_add(1);
@@ -234,7 +251,10 @@ mod tests {
     use std::time::Duration;
 
     fn zones_file(name: &str, contents: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pulse_zmq_receiver_test_{name}_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "pulse_zmq_receiver_test_{name}_{}",
+            std::process::id()
+        ));
         let _ = fs::create_dir_all(&dir);
         let zones_path = dir.join("zones.toml");
         fs::write(&zones_path, contents).expect("escribir zones.toml de test");
@@ -292,7 +312,12 @@ mod tests {
     }
 
     fn sorted_keys(value: &Value) -> Vec<&str> {
-        let mut keys: Vec<&str> = value.as_object().expect("objeto").keys().map(String::as_str).collect();
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .expect("objeto")
+            .keys()
+            .map(String::as_str)
+            .collect();
         keys.sort_unstable();
         keys
     }
@@ -320,7 +345,11 @@ mod tests {
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
         let routed = route_message(&raw, &one_zone()).expect("es un EvidenceEvent");
 
-        assert_eq!(routed.buffer, BufferAction::Store, "la apertura va a /incidents");
+        assert_eq!(
+            routed.buffer,
+            BufferAction::Store,
+            "la apertura va a /incidents"
+        );
         let message = &routed.ws_message;
         assert_eq!(message["type"], "alert");
         assert_eq!(message["track_id"], 7);
@@ -330,7 +359,10 @@ mod tests {
         assert_eq!(message["class"], "no_helmet");
         assert_eq!(message["rule"], "no_helmet_red_emergency");
         assert_eq!(message["camera_id"], "cam_industrial_01");
-        assert_eq!(message["incident_id"], "0192f0c4-7a3b-7c2d-9e1f-0123456789ab");
+        assert_eq!(
+            message["incident_id"],
+            "0192f0c4-7a3b-7c2d-9e1f-0123456789ab"
+        );
 
         // El front depende de estos nombres y tipos: si uno cambia de nombre
         // o desaparece, el dashboard deja de mostrar la alerta bien.
@@ -340,7 +372,17 @@ mod tests {
         assert!(message["action"].is_string());
         assert_eq!(
             sorted_keys(message),
-            vec!["action", "camera_id", "class", "incident_id", "rule", "timestamp_ms", "track_id", "type", "zone"]
+            vec![
+                "action",
+                "camera_id",
+                "class",
+                "incident_id",
+                "rule",
+                "timestamp_ms",
+                "track_id",
+                "type",
+                "zone"
+            ]
         );
     }
 
@@ -349,7 +391,11 @@ mod tests {
         let raw = serialized(EvidenceEvent::IncidentClosed(closed()));
         let routed = route_message(&raw, &one_zone()).expect("es un EvidenceEvent");
 
-        assert_eq!(routed.buffer, BufferAction::Close(closed()), "un cierre no es un incidente nuevo");
+        assert_eq!(
+            routed.buffer,
+            BufferAction::Close(closed()),
+            "un cierre no es un incidente nuevo"
+        );
         assert_eq!(
             routed.ws_message,
             json!({
@@ -389,12 +435,25 @@ mod tests {
         let state = test_state();
         let mut ws_rx = state.ws_tx.subscribe();
 
-        handle_message(&serialized(EvidenceEvent::IncidentOpened(opened(1))), &zones_path, &state.ws_tx, &state);
-        handle_message(&serialized(EvidenceEvent::IncidentClosed(closed())), &zones_path, &state.ws_tx, &state);
+        handle_message(
+            &serialized(EvidenceEvent::IncidentOpened(opened(1))),
+            &zones_path,
+            &state.ws_tx,
+            &state,
+        );
+        handle_message(
+            &serialized(EvidenceEvent::IncidentClosed(closed())),
+            &zones_path,
+            &state.ws_tx,
+            &state,
+        );
 
         let incidents = state.recent_incidents(10);
         assert_eq!(incidents.len(), 1, "el cierre no agrega un incidente");
-        assert_eq!(incidents[0]["incident_id"], "0192f0c4-7a3b-7c2d-9e1f-0123456789ab");
+        assert_eq!(
+            incidents[0]["incident_id"],
+            "0192f0c4-7a3b-7c2d-9e1f-0123456789ab"
+        );
         assert_eq!(incidents[0]["closed_timestamp_ms"], 1_234_569_890u64);
         assert_eq!(incidents[0]["close_reason"], "entity_lost");
 
@@ -403,7 +462,11 @@ mod tests {
         let alert: Value = serde_json::from_str(&ws_rx.try_recv().expect("alert")).expect("JSON");
         assert_eq!(alert["type"], "alert");
         assert!(alert.get("closed_timestamp_ms").is_none());
-        let close: Value = serde_json::from_str(&ws_rx.try_recv().expect("incident_closed")).expect("JSON");
-        assert_eq!(sorted_keys(&close), vec!["incident_id", "reason", "timestamp_ms", "type"]);
+        let close: Value =
+            serde_json::from_str(&ws_rx.try_recv().expect("incident_closed")).expect("JSON");
+        assert_eq!(
+            sorted_keys(&close),
+            vec!["incident_id", "reason", "timestamp_ms", "type"]
+        );
     }
 }

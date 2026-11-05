@@ -54,7 +54,8 @@ pub fn append_message(path: &Path, message: &Value, secret: &[u8]) -> Result<()>
         .open(path)
         .with_context(|| format!("no se pudo abrir {} para escritura", path.display()))?;
 
-    writeln!(file, "{line}").with_context(|| format!("no se pudo escribir en {}", path.display()))?;
+    writeln!(file, "{line}")
+        .with_context(|| format!("no se pudo escribir en {}", path.display()))?;
 
     // fsync explicito: writeln! solo deja los bytes en el page cache del
     // kernel. BLACKBOX es el log forense de una planta industrial — un
@@ -63,7 +64,8 @@ pub fn append_message(path: &Path, message: &Value, secret: &[u8]) -> Result<()>
     // alimentacion antes de que el kernel decida volcar el page cache,
     // la linea nunca llega al disco fisico y la evidencia se pierde para
     // siempre. sync_data() fuerza esa escritura antes de devolver Ok.
-    file.sync_data().with_context(|| format!("no se pudo sincronizar a disco {}", path.display()))
+    file.sync_data()
+        .with_context(|| format!("no se pudo sincronizar a disco {}", path.display()))
 }
 
 /// Verifica que TODAS las entradas del log tengan un HMAC valido para la
@@ -83,17 +85,20 @@ pub fn verify_log_integrity(path: &str) -> Result<bool> {
     let reader = BufReader::new(file);
 
     for (line_number, linea_res) in reader.lines().enumerate() {
-        let linea =
-            linea_res.with_context(|| format!("{path}: error leyendo la linea {}", line_number + 1))?;
+        let linea = linea_res
+            .with_context(|| format!("{path}: error leyendo la linea {}", line_number + 1))?;
         if linea.trim().is_empty() {
             continue;
         }
         let entry: Value = serde_json::from_str(&linea)
             .with_context(|| format!("{path}: la linea {} no es JSON valido", line_number + 1))?;
 
-        if !integrity::verify_entry(&entry, &secret)
-            .with_context(|| format!("{path}: la linea {} no tiene la forma esperada", line_number + 1))?
-        {
+        if !integrity::verify_entry(&entry, &secret).with_context(|| {
+            format!(
+                "{path}: la linea {} no tiene la forma esperada",
+                line_number + 1
+            )
+        })? {
             return Ok(false);
         }
     }
@@ -159,7 +164,8 @@ mod tests {
         assert_eq!(escritas[0]["type"], "incident_opened");
         assert_eq!(escritas[1]["type"], "incident_closed");
 
-        let valido = verify_log_integrity(path.to_str().expect("ruta valida")).expect("archivo legible");
+        let valido =
+            verify_log_integrity(path.to_str().expect("ruta valida")).expect("archivo legible");
         assert!(valido);
     }
 
@@ -186,10 +192,18 @@ mod tests {
 
         // Edicion a mano de una linea: cambia track_id sin recalcular el hmac.
         let contenido = std::fs::read_to_string(&path).expect("leer log");
-        std::fs::write(&path, contenido.replace("\"track_id\":2", "\"track_id\":999")).expect("escribir");
+        std::fs::write(
+            &path,
+            contenido.replace("\"track_id\":2", "\"track_id\":999"),
+        )
+        .expect("escribir");
 
-        let valido = verify_log_integrity(path.to_str().expect("ruta valida")).expect("archivo legible");
-        assert!(!valido, "una linea modificada a mano debe fallar la verificacion");
+        let valido =
+            verify_log_integrity(path.to_str().expect("ruta valida")).expect("archivo legible");
+        assert!(
+            !valido,
+            "una linea modificada a mano debe fallar la verificacion"
+        );
     }
 
     #[test]
@@ -199,7 +213,11 @@ mod tests {
         append_message(&path, &opened(2), b"clave-de-test").expect("segunda escritura");
 
         let escritas = lines(&path);
-        assert_eq!(escritas.len(), 2, "cada llamada agrega una linea, nunca sobreescribe");
+        assert_eq!(
+            escritas.len(),
+            2,
+            "cada llamada agrega una linea, nunca sobreescribe"
+        );
         assert_eq!(escritas[0]["track_id"], 1);
         assert_eq!(escritas[1]["track_id"], 2);
     }
@@ -217,7 +235,10 @@ mod tests {
             json!({"type": 5}),
             con_hmac,
         ] {
-            assert!(append_message(&path, &message, b"clave-de-test").is_err(), "{message}");
+            assert!(
+                append_message(&path, &message, b"clave-de-test").is_err(),
+                "{message}"
+            );
         }
         assert!(!path.exists(), "ningun mensaje rechazado debe crear el log");
     }
@@ -226,9 +247,11 @@ mod tests {
     fn an_unknown_type_is_written_and_verifies() {
         let path = fresh_log_path("tipo_nuevo.jsonl");
         let secret = integrity::hmac_secret();
-        append_message(&path, &json!({"type": "heartbeat", "ts_ms": 1}), &secret).expect("escribir");
+        append_message(&path, &json!({"type": "heartbeat", "ts_ms": 1}), &secret)
+            .expect("escribir");
 
-        let valido = verify_log_integrity(path.to_str().expect("ruta valida")).expect("archivo legible");
+        let valido =
+            verify_log_integrity(path.to_str().expect("ruta valida")).expect("archivo legible");
         assert!(valido);
     }
 

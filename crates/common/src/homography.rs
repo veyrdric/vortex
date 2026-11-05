@@ -195,8 +195,12 @@ mod tests {
     /// Camara inclinada: el rectangulo del piso se ve como un TRAPECIO. Es el
     /// unico caso que ejercita la division perspectiva de verdad; una
     /// calibracion cenital la deja en 1.0 y no prueba nada.
-    const TILTED_PIXEL: QuadPoints =
-        [(200.0, 1000.0), (1720.0, 1000.0), (1200.0, 400.0), (720.0, 400.0)];
+    const TILTED_PIXEL: QuadPoints = [
+        (200.0, 1000.0),
+        (1720.0, 1000.0),
+        (1200.0, 400.0),
+        (720.0, 400.0),
+    ];
     const TILTED_WORLD: QuadPoints = [(0.0, 0.0), (10.0, 0.0), (10.0, 8.0), (0.0, 8.0)];
 
     #[test]
@@ -323,7 +327,11 @@ mod tests {
     #[test]
     fn scaling_matrix_inverse_undoes_the_forward_transform() {
         // 1920x1080 px -> 10m x 5.625m.
-        let scale: Matrix3 = [[10.0 / 1920.0, 0.0, 0.0], [0.0, 5.625 / 1080.0, 0.0], [0.0, 0.0, 1.0]];
+        let scale: Matrix3 = [
+            [10.0 / 1920.0, 0.0, 0.0],
+            [0.0, 5.625 / 1080.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
         let inv = invert(&scale).expect("matriz de escala es invertible");
 
         let (world_x, world_y) = apply(&scale, 960.0, 540.0).expect("punto finito");

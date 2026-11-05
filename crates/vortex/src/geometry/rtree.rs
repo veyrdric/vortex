@@ -1,6 +1,6 @@
 use common::config::RiskZone;
 use common::detection::BBox;
-use rstar::{RTree, RTreeObject, AABB};
+use rstar::{AABB, RTree, RTreeObject};
 
 /// Wrapper de una RiskZone para poder indexarla en el R-Tree
 pub struct IndexedZone {
@@ -17,15 +17,26 @@ impl RTreeObject for IndexedZone {
         let mut max_y = f64::NEG_INFINITY;
 
         for &(x, y) in &self.zone.polygon {
-            if x < min_x { min_x = x; }
-            if y < min_y { min_y = y; }
-            if x > max_x { max_x = x; }
-            if y > max_y { max_y = y; }
+            if x < min_x {
+                min_x = x;
+            }
+            if y < min_y {
+                min_y = y;
+            }
+            if x > max_x {
+                max_x = x;
+            }
+            if y > max_y {
+                max_y = y;
+            }
         }
 
         // Si la zona es degenerada sin puntos, devolvemos un punto en el infinito
         if min_x == f64::INFINITY {
-            min_x = 0.0; min_y = 0.0; max_x = 0.0; max_y = 0.0;
+            min_x = 0.0;
+            min_y = 0.0;
+            max_x = 0.0;
+            max_y = 0.0;
         }
 
         AABB::from_corners([min_x, min_y], [max_x, max_y])
@@ -58,10 +69,7 @@ impl ZoneIndex {
 
     /// Retorna las zonas cuyo "bounding box" (envelope) se solapa con el BBox dado
     pub fn nearby_zones(&self, bbox: &BBox) -> Vec<&RiskZone> {
-        let envelope = AABB::from_corners(
-            [bbox.x_min, bbox.y_min],
-            [bbox.x_max, bbox.y_max]
-        );
+        let envelope = AABB::from_corners([bbox.x_min, bbox.y_min], [bbox.x_max, bbox.y_max]);
 
         self.tree
             .locate_in_envelope_intersecting(&envelope)
@@ -95,7 +103,7 @@ mod tests {
         let mut zones = Vec::new();
         // Crear 50 zonas alineadas en X
         for i in 0..50 {
-            // Cada zona mide 10x10. 
+            // Cada zona mide 10x10.
             // Zona 0: 0-10, Zona 1: 10-20, ..., Zona 10: 100-110
             let x = (i as f64) * 10.0;
             zones.push(create_zone(i, x, 0.0, x + 10.0, 10.0));
@@ -116,9 +124,9 @@ mod tests {
         };
 
         let result = indice.nearby_zones(&bbox);
-        
+
         assert_eq!(result.len(), 3, "Debería retornar exactamente 3 zonas");
-        
+
         let mut ids: Vec<u32> = result.iter().map(|z| z.id).collect();
         ids.sort();
         assert_eq!(ids, vec![10, 11, 12], "Los IDs deben ser 10, 11 y 12");

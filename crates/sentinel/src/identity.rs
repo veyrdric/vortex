@@ -94,7 +94,10 @@ mod tests {
         let cam1 = registry.global_id("cam_industrial_01", 1, 1000);
         let cam2 = registry.global_id("cam_industrial_02", 1, 1000);
 
-        assert_ne!(cam1, cam2, "dos camaras distintas no pueden compartir identidad");
+        assert_ne!(
+            cam1, cam2,
+            "dos camaras distintas no pueden compartir identidad"
+        );
     }
 
     #[test]
@@ -107,7 +110,11 @@ mod tests {
 
         assert_eq!(first, second);
         assert_eq!(second, third);
-        assert_eq!(registry.len(), 1, "no deberia dar de alta una entrada por frame");
+        assert_eq!(
+            registry.len(),
+            1,
+            "no deberia dar de alta una entrada por frame"
+        );
     }
 
     #[test]

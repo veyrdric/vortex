@@ -137,7 +137,11 @@ mod tests {
     #[test]
     fn as_str_round_trips_through_the_vision_and_rules_parsers() {
         for (position, class) in ALL_CLASSES.into_iter().enumerate() {
-            assert_eq!(class_index(class), position, "ALL_CLASSES desalineado con class_index");
+            assert_eq!(
+                class_index(class),
+                position,
+                "ALL_CLASSES desalineado con class_index"
+            );
 
             let name = class.as_str();
             assert_eq!(

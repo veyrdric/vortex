@@ -90,7 +90,11 @@ fn main() -> anyhow::Result<()> {
     let ctx = zmq::Context::new();
     let socket = ctx.socket(zmq::PULL)?;
     socket.bind(VORTEX_BLACKBOX_BIND_ADDR)?;
-    tracing::info!(addr = VORTEX_BLACKBOX_BIND_ADDR, log_path = LOG_PATH, "BLACKBOX escuchando");
+    tracing::info!(
+        addr = VORTEX_BLACKBOX_BIND_ADDR,
+        log_path = LOG_PATH,
+        "BLACKBOX escuchando"
+    );
 
     // Reintentos con backoff en vez de morir ante un error de ZeroMQ
     // (EINTR, una reconexion momentanea): un logger forense que se cae en
@@ -201,8 +205,10 @@ mod tests {
         let opened = r#"{"type":"incident_opened","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","track_id":7,"zone_id":1,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000}"#;
         let closed = r#"{"type":"incident_closed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","timestamp_ms":1700000002000,"reason":"left_zone"}"#;
 
-        process_event(opened, &log_path, secret, &UnknownTypeWarnings::new()).expect("apertura valida");
-        process_event(closed, &log_path, secret, &UnknownTypeWarnings::new()).expect("cierre valido");
+        process_event(opened, &log_path, secret, &UnknownTypeWarnings::new())
+            .expect("apertura valida");
+        process_event(closed, &log_path, secret, &UnknownTypeWarnings::new())
+            .expect("cierre valido");
 
         let lines = written_lines(&log_path);
         assert_eq!(lines.len(), 2);
@@ -223,10 +229,18 @@ mod tests {
             r#"{"type":5}"#,
             r#"{"type":"incident_opened","hmac":"puesto por el emisor"}"#,
         ] {
-            let result = process_event(raw, &log_path, b"clave-de-test", &UnknownTypeWarnings::new());
+            let result = process_event(
+                raw,
+                &log_path,
+                b"clave-de-test",
+                &UnknownTypeWarnings::new(),
+            );
             assert!(result.is_err(), "{raw}");
         }
-        assert!(!log_path.exists(), "ningun mensaje rechazado debe escribir el log");
+        assert!(
+            !log_path.exists(),
+            "ningun mensaje rechazado debe escribir el log"
+        );
     }
 
     #[test]
@@ -235,19 +249,28 @@ mod tests {
         let warnings = UnknownTypeWarnings::new();
 
         for _ in 0..3 {
-            process_event(r#"{"type":"heartbeat","ts_ms":1}"#, &log_path, b"clave-de-test", &warnings)
-                .expect("se firma igual");
+            process_event(
+                r#"{"type":"heartbeat","ts_ms":1}"#,
+                &log_path,
+                b"clave-de-test",
+                &warnings,
+            )
+            .expect("se firma igual");
         }
         assert_eq!(written_lines(&log_path).len(), 3);
         assert!(!warnings.first_time("heartbeat"), "'heartbeat' ya se aviso");
-        assert!(warnings.first_time("config_changed"), "otro tipo tiene su propio aviso");
+        assert!(
+            warnings.first_time("config_changed"),
+            "otro tipo tiene su propio aviso"
+        );
     }
 
     #[test]
     fn known_types_do_not_consume_a_warning() {
         let log_path = fresh_log_path("tipos_conocidos.jsonl");
         let warnings = UnknownTypeWarnings::new();
-        let closed = r#"{"type":"incident_closed","incident_id":"x","timestamp_ms":1,"reason":"left_zone"}"#;
+        let closed =
+            r#"{"type":"incident_closed","incident_id":"x","timestamp_ms":1,"reason":"left_zone"}"#;
 
         process_event(closed, &log_path, b"clave-de-test", &warnings).expect("cierre valido");
         assert!(warnings.first_time("incident_closed"));

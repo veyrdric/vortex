@@ -121,8 +121,8 @@ impl TrackedEntity {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use super::super::states::EntityClass;
+    use super::*;
 
     fn yellow_zone(dwell_time_ms: u64) -> RiskZone {
         RiskZone {
@@ -155,7 +155,9 @@ mod tests {
     }
 
     fn rules(critical_timeout_ms: u64) -> RulesEngine {
-        RulesEngine { critical_timeout_ms }
+        RulesEngine {
+            critical_timeout_ms,
+        }
     }
 
     #[test]
@@ -316,7 +318,8 @@ mod tests {
     }
 
     #[test]
-    fn critical_crossing_into_contiguous_red_zone_inherits_timer_and_still_reaches_emergency_stop() {
+    fn critical_crossing_into_contiguous_red_zone_inherits_timer_and_still_reaches_emergency_stop()
+    {
         let engine = rules(2000);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
         entity.state = RiskState::Critical {

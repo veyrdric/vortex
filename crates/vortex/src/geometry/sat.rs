@@ -15,22 +15,22 @@ pub fn polygons_intersect(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
 
             // Vector de la arista
             let edge = (p2.0 - p1.0, p2.1 - p1.1);
-            
+
             // Si la arista es (0,0), es un polígono degenerado con puntos duplicados, lo saltamos
             if edge.0 == 0.0 && edge.1 == 0.0 {
                 continue;
             }
-            
+
             // Vector normal (perpendicular a la arista)
             let axis = (-edge.1, edge.0);
-            
+
             // Proyectar ambos polígonos sobre el eje
             let (min_a, max_a) = project_polygon(a, axis);
             let (min_b, max_b) = project_polygon(b, axis);
-            
+
             // Si hay un hueco (las proyecciones no se solapan), encontramos un eje separador
             if max_a < min_b || max_b < min_a {
-                return false; 
+                return false;
             }
         }
         true
@@ -46,10 +46,10 @@ pub fn polygons_intersect(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
     }
 
     // Si ningún eje separa a los polígonos, entonces se intersectan
-    true 
+    true
 }
 
-/// Proyecta todos los vértices de un polígono sobre un eje dado 
+/// Proyecta todos los vértices de un polígono sobre un eje dado
 /// y retorna el valor mínimo y máximo de esa proyección (rango).
 fn project_polygon(poly: &[(f64, f64)], axis: (f64, f64)) -> (f64, f64) {
     let mut min = f64::INFINITY;
@@ -101,14 +101,14 @@ mod tests {
         let single_point = vec![(5.0, 5.0)];
         let linea = vec![(0.0, 0.0), (10.0, 10.0)];
         let normal = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)];
-        
+
         // No debe paniquear en ninguno de estos casos
         assert!(!polygons_intersect(&vacio, &normal));
         assert!(!polygons_intersect(&single_point, &normal));
-        
+
         // Una línea (2 puntos) ahora se descarta por seguridad (polígono degenerado)
         assert!(!polygons_intersect(&linea, &normal));
-        
+
         // Una línea contra un cuadrado donde NO choca
         let linea_lejos = vec![(20.0, 20.0), (30.0, 30.0)];
         assert!(!polygons_intersect(&linea_lejos, &normal));

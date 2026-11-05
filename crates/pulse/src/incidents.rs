@@ -3,16 +3,19 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Query, State};
 use axum::Json;
-use serde_json::{json, Value};
+use axum::extract::{Query, State};
+use serde_json::{Value, json};
 
 use crate::state::AppState;
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = crate::state::INCIDENTS_MAX;
 
-pub async fn get_incidents(State(state): State<AppState>, Query(params): Query<HashMap<String, String>>) -> Json<Value> {
+pub async fn get_incidents(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Json<Value> {
     let limit = params
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())

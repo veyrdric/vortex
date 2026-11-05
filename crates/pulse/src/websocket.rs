@@ -1,8 +1,8 @@
 //! /ws — cada cliente se suscribe al broadcast de `AppState::ws_tx` y recibe
 //! una copia de cada evento que llega de VORTEX por ZeroMQ (ver `zmq_receiver`).
 
-use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use tokio::sync::broadcast;
 
@@ -55,7 +55,8 @@ mod tests {
     async fn broadcast_sender_delivers_to_a_subscriber() {
         let (tx, mut rx) = broadcast::channel::<String>(16);
 
-        tx.send("{\"type\":\"alert\"}".to_string()).expect("hay al menos un suscriptor");
+        tx.send("{\"type\":\"alert\"}".to_string())
+            .expect("hay al menos un suscriptor");
 
         let recibido = rx.recv().await.expect("mensaje disponible");
         assert_eq!(recibido, "{\"type\":\"alert\"}");
