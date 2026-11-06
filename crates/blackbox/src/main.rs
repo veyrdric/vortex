@@ -4,6 +4,12 @@
 //! `logs/incidents.jsonl`, cada linea firmada con HMAC-SHA256 (ver
 //! `integrity.rs`) para poder probar despues que el log no fue alterado.
 //!
+//! La clave sale de un archivo propio de la instalacion: el que diga
+//! `BLACKBOX_SECRET_FILE`, o `secrets/blackbox.secret`. BLACKBOX no arranca
+//! (no abre la base ni el socket, y sale con codigo 1) si el archivo falta,
+//! si otros usuarios pueden leerlo, si la clave tiene menos de 32 bytes, o si
+//! no verifica la ultima linea del log que ya existe (ver `startup_secret`).
+//!
 //! ## Topologia del socket
 //!
 //! VORTEX (`crates/vortex/src/network.rs::BLACKBOX_PUSH_ADDR`) emite por un
@@ -53,8 +59,8 @@ use serde::de::value::MapDeserializer;
 use serde_json::Value;
 
 use blackbox::db::{CloseOutcome, IncidentDb, OpenOutcome, OtherSchemaVersion};
-use blackbox::integrity::hmac_secret;
-use blackbox::logger;
+use blackbox::integrity::read_secret_file;
+use blackbox::logger::{self, LastLine};
 use common::messages::EvidenceEvent;
 
 /// Debe coincidir con `vortex::network::BLACKBOX_PUSH_ADDR` (puerto 5559).
@@ -69,6 +75,13 @@ const LOG_PATH: &str = "logs/incidents.jsonl";
 
 /// Relativa al directorio de trabajo, igual que `LOG_PATH`.
 const DB_PATH: &str = "data/incidents.db";
+
+/// Variable de entorno con la ruta del archivo del secreto.
+const SECRET_FILE_ENV: &str = "BLACKBOX_SECRET_FILE";
+
+/// Ruta del secreto si `SECRET_FILE_ENV` no esta definida. Relativa al
+/// directorio de trabajo, igual que `LOG_PATH` y `DB_PATH`.
+const INSTALLED_SECRET_PATH: &str = "secrets/blackbox.secret";
 
 /// Registro de los `type` que `EvidenceEvent` no tiene y ya se avisaron, para
 /// emitir un unico aviso por tipo durante toda la vida del proceso: un emisor nuevo
@@ -100,8 +113,16 @@ static TYPE_WARNINGS: UnknownTypeWarnings = UnknownTypeWarnings::new();
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
-    let secret = hmac_secret();
     let log_path = PathBuf::from(LOG_PATH);
+    let secret_path = std::env::var_os(SECRET_FILE_ENV)
+        .map_or_else(|| PathBuf::from(INSTALLED_SECRET_PATH), PathBuf::from);
+
+    // Antes que nada: sin una clave valida no se crea `logs/` ni `data/`, ni
+    // se ocupa el puerto. `process::exit` y no `return Err`, porque `main`
+    // imprimiria el error una segunda vez, fuera de `tracing`.
+    let Some(secret) = signing_secret(&secret_path, &log_path) else {
+        std::process::exit(1);
+    };
 
     let db = open_database(Path::new(DB_PATH))?;
 
@@ -145,6 +166,49 @@ fn main() -> anyhow::Result<()> {
                 std::thread::sleep(wait);
             }
         }
+    }
+}
+
+/// La clave de firma, o `None` despues de registrar por que BLACKBOX no
+/// arranca. Los errores de `startup_secret` nunca llevan el contenido del
+/// archivo del secreto, asi que se registran enteros.
+fn signing_secret(secret_path: &Path, log_path: &Path) -> Option<Vec<u8>> {
+    match startup_secret(secret_path, log_path) {
+        Ok(secret) => Some(secret),
+        Err(err) => {
+            tracing::error!(error = %format!("{err:#}"), "BLACKBOX no arranca");
+            None
+        }
+    }
+}
+
+/// Lee la clave de `secret_path` y comprueba que coincide con el log que ya
+/// existe en `log_path`. Un log que no existe o esta vacio se empieza con esta
+/// clave.
+///
+/// Si la ultima linea no verifica, BLACKBOX no arranca: seguir escribiendo
+/// dejaria el log con firmas de dos claves, o de dos formatos, y la
+/// verificacion fallaria sin que nadie lo haya alterado.
+fn startup_secret(secret_path: &Path, log_path: &Path) -> anyhow::Result<Vec<u8>> {
+    let secret = read_secret_file(secret_path)?;
+    let log = log_path.display();
+    let way_out = format!(
+        "Hay dos salidas: usar el secreto de esta instalacion (el archivo que diga \
+         {SECRET_FILE_ENV}, o {INSTALLED_SECRET_PATH} si no esta definida), o, si el log \
+         es de otro secreto o de otro formato, archivarlo antes de arrancar, por ejemplo \
+         con `mv {log} {log}.archivado-AAAAMMDD`"
+    );
+    match logger::check_last_line(log_path, &secret)? {
+        LastLine::Missing | LastLine::Empty | LastLine::Matches => Ok(secret),
+        LastLine::OtherSecret => anyhow::bail!(
+            "la ultima linea de {log} no verifica con el secreto de {}: el log se firmo \
+             con otro secreto, o esa linea se altero. {way_out}",
+            secret_path.display()
+        ),
+        LastLine::OtherFormat => anyhow::bail!(
+            "la ultima linea de {log} no es del formato actual del log, asi que no se \
+             puede saber con que secreto se firmo. {way_out}"
+        ),
     }
 }
 
@@ -447,6 +511,97 @@ mod tests {
         logs.lines()
             .filter(|l| l.contains(level) && l.contains(text))
             .count()
+    }
+
+    const HEX_64: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    const OTHER_HEX_64: &str = "60303ae22b998861bce3b28f33eec1be758a213c86c93c076dbe9f558c11c752";
+
+    /// Archivo de secreto con permisos `0600`, propio de cada test.
+    fn secret_file(name: &str, contents: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = test_dir().join(name);
+        std::fs::write(&path, contents).expect("escribir secreto");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("fijar permisos");
+        path
+    }
+
+    #[test]
+    fn blackbox_starts_without_a_log_or_with_an_empty_one() {
+        let secret_path = secret_file("arranque_sin_log.secret", &format!("{HEX_64}\n"));
+        let log_path = fresh_log_path("arranque_sin_log.jsonl");
+
+        let secret = startup_secret(&secret_path, &log_path).expect("no hay log");
+        assert_eq!(secret, HEX_64.as_bytes());
+
+        std::fs::write(&log_path, "").expect("log vacio");
+        startup_secret(&secret_path, &log_path).expect("log vacio");
+    }
+
+    #[test]
+    fn blackbox_starts_when_the_last_line_was_signed_with_the_same_secret() {
+        let secret_path = secret_file("arranque_mismo.secret", &format!("{HEX_64}\n"));
+        let log_path = fresh_log_path("arranque_mismo.jsonl");
+        let message: Value = serde_json::from_str(OPENED).expect("JSON valido");
+        logger::append_message(&log_path, &message, HEX_64.as_bytes()).expect("escribir");
+
+        startup_secret(&secret_path, &log_path).expect("mismo secreto");
+    }
+
+    #[test]
+    fn blackbox_does_not_start_when_the_last_line_was_signed_with_another_secret() {
+        let secret_path = secret_file("arranque_otro.secret", &format!("{HEX_64}\n"));
+        let log_path = fresh_log_path("arranque_otro.jsonl");
+        let message: Value = serde_json::from_str(OPENED).expect("JSON valido");
+        logger::append_message(&log_path, &message, OTHER_HEX_64.as_bytes()).expect("escribir");
+
+        let err = match startup_secret(&secret_path, &log_path) {
+            Ok(_) => panic!("otro secreto no puede arrancar"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("otro secreto"), "{err}");
+        assert!(err.contains("BLACKBOX_SECRET_FILE"), "{err}");
+        assert!(err.contains("mv "), "{err}");
+    }
+
+    #[test]
+    fn blackbox_does_not_start_when_the_last_line_is_of_another_format() {
+        let secret_path = secret_file("arranque_formato.secret", &format!("{HEX_64}\n"));
+        let log_path = fresh_log_path("arranque_formato.jsonl");
+        std::fs::write(
+            &log_path,
+            r#"{"action":"emergency_stop","camera_id":"cam_industrial_01","class":"no_helmet","hmac":"fd8e25a0765ba97ea6b34619537934f6109af09edac50642d6ffdf183f7de2ce","rule":"no_helmet_red_emergency","timestamp_ns":1793886410209000000,"track_id":1,"zone_id":3}"#,
+        )
+        .expect("escribir linea de VORTEX-30");
+
+        let err = match startup_secret(&secret_path, &log_path) {
+            Ok(_) => panic!("otro formato no puede arrancar"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("formato"), "{err}");
+        assert!(err.contains("mv "), "{err}");
+    }
+
+    #[test]
+    fn without_a_valid_secret_blackbox_logs_why_and_never_the_value() {
+        // Sin palabras ni numeros que puedan aparecer en el mensaje.
+        let short = "Qz9#Wv2!Xq";
+        let secret_path = secret_file("arranque_corto.secret", &format!("{short}\n"));
+        let log_path = fresh_log_path("arranque_corto.jsonl");
+
+        let (secret, logs) = capture_logs(|| signing_secret(&secret_path, &log_path));
+
+        assert!(secret.is_none());
+        assert_eq!(
+            log_lines(&logs, "ERROR", "BLACKBOX no arranca"),
+            1,
+            "{logs}"
+        );
+        assert!(logs.contains("openssl rand -hex 32"), "{logs}");
+        for piece in short.as_bytes().windows(4) {
+            let piece = std::str::from_utf8(piece).expect("secreto ASCII");
+            assert!(!logs.contains(piece), "'{piece}' aparece en: {logs}");
+        }
     }
 
     #[test]

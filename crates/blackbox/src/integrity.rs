@@ -8,11 +8,20 @@
 //! codigo nuevo aca, y que un campo agregado a una linea ya escrita invalide
 //! su firma.
 //!
+//! La clave es un secreto propio de cada instalacion, de al menos 32 bytes,
+//! que se lee de un archivo protegido (ver `read_secret_file`). No hay clave por defecto: una clave escrita en el
+//! codigo la conoce cualquiera que lo lea, y con ella se fabrican lineas que
+//! verifican (ADR-13, la clave de firma es un activo).
+//!
 //! Pendiente: las claves repetidas dentro de una linea y la deteccion de
-//! lineas borradas van con la cadena de hashes de VORTEX-46; el reemplazo de
-//! la clave de desarrollo, con VORTEX-43.
+//! lineas borradas van con la cadena de hashes de VORTEX-46.
 
-use anyhow::{Context, Result};
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
 use sha2::Sha256;
@@ -23,18 +32,71 @@ type HmacSha256 = Hmac<Sha256>;
 /// canonico, porque firmarlo seria circular.
 pub const HMAC_FIELD: &str = "hmac";
 
-/// Clave de desarrollo. NUNCA usar en produccion — ver `hmac_secret()`.
-const DEFAULT_SECRET: &str = "vortex-blackbox-dev-secret-DO-NOT-USE-IN-PRODUCTION";
+/// Largo minimo de la clave, en bytes: el de la salida de SHA-256. Con menos,
+/// adivinar la clave puede ser mas facil que adivinar una firma. La clave se
+/// usa tal cual, como texto: los 64 caracteres de `openssl rand -hex 32` son
+/// 64 bytes.
+pub const MIN_SECRET_BYTES: usize = 32;
 
-/// Clave HMAC: `BLACKBOX_SECRET` si esta seteada, o el default de
-/// desarrollo. Un operador que arranca blackbox en produccion sin setear
-/// esta variable tiene un log firmado con una clave publica en este mismo
-/// archivo fuente — no aporta integridad real contra alguien que lee el
-/// codigo. Es responsabilidad del despliegue configurar `BLACKBOX_SECRET`.
-pub fn hmac_secret() -> Vec<u8> {
-    std::env::var("BLACKBOX_SECRET")
-        .unwrap_or_else(|_| DEFAULT_SECRET.to_string())
-        .into_bytes()
+/// Lee la clave HMAC del archivo `path`.
+///
+/// El secreto es uno por instalacion: se genera una sola vez al instalar y
+/// cada arranque lee el mismo archivo. BLACKBOX nunca lo genera ni lo
+/// escribe. Las lineas firmadas con una clave solo verifican con esa misma
+/// clave, asi que cambiarla obliga a archivar el log.
+///
+/// Da error si el archivo no se puede leer, si el grupo u otros usuarios
+/// tienen algun permiso sobre el (como `ssh` con las claves privadas), o si
+/// el contenido no es una clave valida (ver `secret_from`). Ningun error lleva
+/// el contenido del archivo.
+pub fn read_secret_file(path: &Path) -> Result<Vec<u8>> {
+    let generate = format!(
+        "Generalo una sola vez al instalar, con `openssl rand -hex 32 > {p}` y \
+         `chmod 600 {p}`, y guarda una copia fuera de la MiniPC",
+        p = path.display()
+    );
+    let mut file = File::open(path).with_context(|| {
+        format!(
+            "no se pudo abrir el secreto de BLACKBOX en {}. {generate}",
+            path.display()
+        )
+    })?;
+
+    // Los permisos se miran sobre el archivo ya abierto, y antes de leer: si
+    // otro usuario puede leerlo, el secreto ya no es propio, se use o no.
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("no se pudieron leer los permisos de {}", path.display()))?;
+    let mode = metadata.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        bail!(
+            "el secreto de BLACKBOX en {p} tiene permisos {mode:03o}: el grupo u otros \
+             usuarios pueden usarlo. Dejalo solo para su dueño con `chmod 600 {p}`",
+            p = path.display()
+        );
+    }
+
+    let mut contents = Vec::new();
+    file.read_to_end(&mut contents)
+        .with_context(|| format!("no se pudo leer el secreto de {}", path.display()))?;
+    secret_from(&contents)
+        .with_context(|| format!("secreto de BLACKBOX en {}. {generate}", path.display()))
+}
+
+/// Valida el contenido del archivo del secreto y devuelve la clave: el
+/// contenido sin los espacios y saltos de linea del final, porque
+/// `openssl rand -hex 32 > archivo` termina en `\n`. Da error si queda vacio
+/// o si tiene menos de `MIN_SECRET_BYTES` bytes. Los errores no dicen ni el
+/// valor ni su largo.
+pub fn secret_from(contents: &[u8]) -> Result<Vec<u8>> {
+    let secret = contents.trim_ascii_end();
+    if secret.is_empty() {
+        bail!("el secreto esta vacio");
+    }
+    if secret.len() < MIN_SECRET_BYTES {
+        bail!("el secreto es demasiado corto: necesita al menos {MIN_SECRET_BYTES} bytes");
+    }
+    Ok(secret.to_vec())
 }
 
 /// Mensaje canonico sobre el que se firma: el objeto sin `hmac`, serializado
@@ -245,6 +307,110 @@ mod tests {
         assert!(!constant_time_eq(b"abc", b"ab"));
         assert!(!constant_time_eq(b"", b"a"));
         assert!(constant_time_eq(b"", b""));
+    }
+
+    /// Falla si `text` contiene `secret`, cualquier pedazo suyo de 4 bytes o
+    /// su largo.
+    fn assert_does_not_leak(text: &str, secret: &str) {
+        for piece in secret.as_bytes().windows(4) {
+            let piece = std::str::from_utf8(piece).expect("secreto ASCII");
+            assert!(!text.contains(piece), "'{piece}' aparece en: {text}");
+        }
+        let len = secret.trim_end().len().to_string();
+        assert!(
+            !text.split(|c: char| !c.is_ascii_digit()).any(|n| n == len),
+            "el largo {len} aparece en: {text}"
+        );
+    }
+
+    /// Archivo de secreto propio de cada test, con `contents` y `mode`.
+    fn secret_file(name: &str, contents: &[u8], mode: u32) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("blackbox_secret_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("crear directorio");
+        let path = dir.join(name);
+        std::fs::write(&path, contents).expect("escribir secreto");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+            .expect("fijar permisos");
+        path
+    }
+
+    const HEX_64: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+
+    #[test]
+    fn an_empty_secret_is_an_error() {
+        assert!(secret_from(b"").is_err());
+    }
+
+    #[test]
+    fn a_secret_that_is_only_a_newline_is_an_error() {
+        assert!(secret_from(b"\n").is_err());
+    }
+
+    #[test]
+    fn a_secret_of_31_bytes_is_an_error() {
+        let value = "Qz9#Wv2!Kp4$Mx7&Rb3*Tn8@Hj5%Lc6";
+        assert_eq!(value.len(), 31);
+        assert!(secret_from(value.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_secret_of_32_bytes_is_the_key_with_those_same_bytes() {
+        let value = "Qz9#Wv2!Kp4$Mx7&Rb3*Tn8@Hj5%Lc6^";
+        assert_eq!(value.len(), 32);
+        assert_eq!(
+            secret_from(value.as_bytes()).expect("32 bytes alcanzan"),
+            value.as_bytes()
+        );
+    }
+
+    #[test]
+    fn the_newline_that_openssl_leaves_is_not_part_of_the_key() {
+        let contents = format!("{HEX_64}\n");
+        assert_eq!(
+            secret_from(contents.as_bytes()).expect("clave valida"),
+            HEX_64.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_secret_file_that_others_can_read_is_an_error_and_with_0600_it_is_accepted() {
+        let contents = format!("{HEX_64}\n");
+        for mode in [0o644, 0o640, 0o604, 0o620, 0o601, 0o660] {
+            let path = secret_file(&format!("abierto_{mode:o}"), contents.as_bytes(), mode);
+            let err = read_secret_file(&path).expect_err("permisos abiertos");
+            let text = format!("{err:#}");
+            assert!(text.contains("chmod 600"), "{text}");
+            assert_does_not_leak(&text, HEX_64);
+        }
+        let path = secret_file("cerrado", contents.as_bytes(), 0o600);
+        assert_eq!(
+            read_secret_file(&path).expect("0600 es valido"),
+            HEX_64.as_bytes()
+        );
+    }
+
+    #[test]
+    fn a_missing_secret_file_is_an_error_that_says_how_to_generate_it() {
+        let path = std::env::temp_dir().join("blackbox_secret_que_no_existe/blackbox.secret");
+        let text = format!("{:#}", read_secret_file(&path).expect_err("no existe"));
+        assert!(text.contains("openssl rand -hex 32"), "{text}");
+        assert!(text.contains("chmod 600"), "{text}");
+    }
+
+    #[test]
+    fn no_error_shows_the_secret_nor_its_length() {
+        // Valores sin palabras ni numeros que puedan aparecer en el mensaje o en
+        // la ruta del archivo.
+        let short = "Qz9#Wv2!Xq\n";
+        let thirty_one = "Qz9#Wv2!Kp4$Mx7&Rb3*Tn8@Hj5%Lc6";
+        for (name, value) in [("a", "\n"), ("b", short), ("c", thirty_one)] {
+            let path = secret_file(name, value.as_bytes(), 0o600);
+            let err = read_secret_file(&path).expect_err("no es una clave valida");
+            for text in [format!("{err}"), format!("{err:#}"), format!("{err:?}")] {
+                assert!(text.contains("openssl rand -hex 32"), "{text}");
+                assert_does_not_leak(&text, value);
+            }
+        }
     }
 
     #[test]
