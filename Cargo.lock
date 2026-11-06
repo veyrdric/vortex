@@ -136,6 +136,7 @@ dependencies = [
  "common",
  "hmac",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2",
  "tracing",

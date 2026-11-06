@@ -23,26 +23,36 @@
 //! hoy `incident_opened` e `incident_closed`. BLACKBOX firma el objeto
 //! completo tal como llega, sin interpretar sus campos (enmienda del 05-11 de
 //! ADR-12). Un mensaje que no es un `common::messages::EvidenceEvent` se firma
-//! igual, porque la evidencia se registra y no se descarta, y se avisa una vez
-//! por `type`. Un mensaje que no es un objeto, no tiene `type` de texto o ya
-//! trae `hmac` se descarta con un aviso.
+//! igual, porque la evidencia se registra y no se descarta. Despues se avisa
+//! segun el caso:
+//!
+//! - un `type` que `EvidenceEvent` no tiene: un `warn` por tipo, una sola vez;
+//! - un `type` de `EvidenceEvent` con el resto mal formado: un `error` por
+//!   mensaje, porque es una fila que falta en la base.
+//!
+//! Un mensaje que no es un objeto, no tiene `type` de texto o ya trae `hmac`
+//! se descarta con un aviso, sin escribir nada.
 //!
 //! ## La base de incidentes
 //!
 //! Despues de firmar, cada `EvidenceEvent` se guarda tambien en
 //! `data/incidents.db` (ver `db.rs`), que es para consultar. El orden importa:
 //! la linea firmada ya esta en disco cuando se toca la base, y un error de la
-//! base se registra y no corta la recepcion.
+//! base se registra y no corta la recepcion. Si la base no abre al arrancar,
+//! BLACKBOX sigue sin base (ver `open_database`).
 
 use std::collections::BTreeSet;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use anyhow::Context;
+use serde::Deserialize;
+use serde::de::value::MapDeserializer;
 use serde_json::Value;
 
-use blackbox::db::{CloseOutcome, IncidentDb, OpenOutcome};
+use blackbox::db::{CloseOutcome, IncidentDb, OpenOutcome, OtherSchemaVersion};
 use blackbox::integrity::hmac_secret;
 use blackbox::logger;
 use common::messages::EvidenceEvent;
@@ -60,7 +70,7 @@ const LOG_PATH: &str = "logs/incidents.jsonl";
 /// Relativa al directorio de trabajo, igual que `LOG_PATH`.
 const DB_PATH: &str = "data/incidents.db";
 
-/// Registro de los `type` que no son un `EvidenceEvent` y ya se avisaron, para
+/// Registro de los `type` que `EvidenceEvent` no tiene y ya se avisaron, para
 /// emitir un unico aviso por tipo durante toda la vida del proceso: un emisor nuevo
 /// puede mandar ese tipo en cada mensaje, y un aviso por mensaje ocultaria el
 /// resto del log de BLACKBOX.
@@ -93,11 +103,7 @@ fn main() -> anyhow::Result<()> {
     let secret = hmac_secret();
     let log_path = PathBuf::from(LOG_PATH);
 
-    // Se abre antes del socket: si la base es de otra version o no se puede
-    // abrir, BLACKBOX no arranca y lo dice, en lugar de recibir evidencia
-    // durante horas sin que nadie note que la base no se llena.
-    let db = IncidentDb::open(Path::new(DB_PATH))
-        .context("BLACKBOX no arranca: no se pudo abrir la base de incidentes")?;
+    let db = open_database(Path::new(DB_PATH))?;
 
     let ctx = zmq::Context::new();
     let socket = ctx.socket(zmq::PULL)?;
@@ -106,6 +112,7 @@ fn main() -> anyhow::Result<()> {
         addr = VORTEX_BLACKBOX_BIND_ADDR,
         log_path = LOG_PATH,
         db_path = DB_PATH,
+        con_base = db.is_some(),
         "BLACKBOX escuchando"
     );
 
@@ -121,7 +128,8 @@ fn main() -> anyhow::Result<()> {
         match socket.recv_string(0) {
             Ok(Ok(raw_json)) => {
                 consecutive_failures = 0;
-                if let Err(err) = process_event(&raw_json, &log_path, &secret, &db, &TYPE_WARNINGS)
+                if let Err(err) =
+                    process_event(&raw_json, &log_path, &secret, db.as_ref(), &TYPE_WARNINGS)
                 {
                     tracing::warn!(error = %format!("{err:#}"), "mensaje invalido, se descarta");
                 }
@@ -140,38 +148,167 @@ fn main() -> anyhow::Result<()> {
     }
 }
 
+/// Abre la base al arrancar. Devuelve `Ok(None)` si BLACKBOX tiene que
+/// arrancar sin base.
+///
+/// Solo una base de otra version del esquema impide arrancar: es un error de
+/// instalacion, se arregla con el binario o la base que corresponden, y
+/// escribir en ella mezclaria filas de dos formatos. Cualquier otro error
+/// (archivo corrupto, que no es SQLite, `data/` sin permisos) no puede costar
+/// la evidencia: el log firmado es la evidencia y la base es para consultar
+/// (enmienda del 05-11 de ADR-12), asi que BLACKBOX sigue firmando sin base y
+/// lo dice una vez, al arrancar. El archivo que no abrio no se toca.
+fn open_database(path: &Path) -> anyhow::Result<Option<IncidentDb>> {
+    match IncidentDb::open(path) {
+        Ok(db) => Ok(Some(db)),
+        Err(err) if err.downcast_ref::<OtherSchemaVersion>().is_some() => {
+            Err(err.context("BLACKBOX no arranca: la base de incidentes es de otra version"))
+        }
+        Err(err) => {
+            tracing::error!(
+                db_path = %path.display(),
+                error = %format!("{err:#}"),
+                "no se pudo abrir la base de incidentes: BLACKBOX arranca sin base y no se \
+                 va a guardar nada en la base hasta reiniciarlo. El log firmado se escribe \
+                 igual"
+            );
+            Ok(None)
+        }
+    }
+}
+
 /// Parsea un mensaje crudo, lo agrega al log firmado y, si es un
-/// `EvidenceEvent`, lo guarda en la base. Devuelve `Err`, sin escribir nada,
-/// si no es JSON o no se puede firmar (ver `logger::append_message`). Un error
-/// de la base no es un `Err`: la linea ya quedo firmada y el mensaje no era
-/// invalido.
+/// `EvidenceEvent` y hay base, lo guarda en la base. Devuelve `Err`, sin
+/// escribir nada, si no es JSON o no se puede firmar (ver
+/// `logger::append_message`). Un error de la base no es un `Err`: la linea ya
+/// quedo firmada y el mensaje no era invalido.
 fn process_event(
     raw_json: &str,
     log_path: &Path,
     secret: &[u8],
-    db: &IncidentDb,
+    db: Option<&IncidentDb>,
     unknown_types: &UnknownTypeWarnings,
 ) -> anyhow::Result<()> {
     let message: Value = serde_json::from_str(raw_json).context("el mensaje no es JSON valido")?;
     logger::append_message(log_path, &message, secret)?;
 
-    match serde_json::from_value::<EvidenceEvent>(message.clone()) {
-        Ok(event) => store(db, &event),
-        Err(err) => {
-            // `append_message` ya comprobo que `type` es un texto.
-            let kind = message.get("type").and_then(Value::as_str).unwrap_or("");
-            if unknown_types.first_time(kind) {
+    match classify(&message) {
+        Signed::Event(event) => {
+            // Sin base ya se aviso al arrancar; repetirlo en cada mensaje no
+            // agrega nada.
+            if let Some(db) = db {
+                store(db, &event);
+            }
+        }
+        Signed::UnknownType(kind) => {
+            if unknown_types.first_time(&kind) {
                 tracing::warn!(
-                    tipo = kind,
-                    error = %err,
-                    "se firmo un mensaje que no es un EvidenceEvent de common::messages, \
-                     y no se guarda en la base. No se vuelve a avisar por este tipo \
-                     hasta reiniciar BLACKBOX"
+                    tipo = %kind,
+                    "se firmo un mensaje de un tipo que common::messages::EvidenceEvent \
+                     no tiene, y no se guarda en la base. No se vuelve a avisar por este \
+                     tipo hasta reiniciar BLACKBOX"
                 );
             }
         }
+        Signed::MalformedEvent {
+            kind,
+            incident_id,
+            error,
+        } => tracing::error!(
+            tipo = %kind,
+            incident_id = incident_id.as_deref().unwrap_or("(no trae)"),
+            error = %error,
+            "se firmo un mensaje de evidencia que no coincide con common::messages: \
+             falta su fila en la base"
+        ),
     }
     Ok(())
+}
+
+/// Que es un mensaje que ya quedo firmado, visto desde la base.
+#[derive(Debug)]
+enum Signed {
+    /// Se guarda en la base.
+    Event(EvidenceEvent),
+    /// Un `type` que `EvidenceEvent` no tiene, por ejemplo de un emisor mas
+    /// nuevo que este BLACKBOX. No le corresponde ninguna fila.
+    UnknownType(String),
+    /// Un `type` de `EvidenceEvent` cuyo resto no coincide con el contrato: le
+    /// corresponde una fila que no se puede escribir.
+    MalformedEvent {
+        kind: String,
+        incident_id: Option<String>,
+        error: serde_json::Error,
+    },
+}
+
+fn classify(message: &Value) -> Signed {
+    let error = match serde_json::from_value::<EvidenceEvent>(message.clone()) {
+        Ok(event) => return Signed::Event(event),
+        Err(error) => error,
+    };
+    // `append_message` ya comprobo que `type` es un texto.
+    let kind = message
+        .get("type")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    if !is_evidence_type(&kind) {
+        return Signed::UnknownType(kind);
+    }
+    let incident_id = message
+        .get("incident_id")
+        .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_string));
+    Signed::MalformedEvent {
+        kind,
+        incident_id,
+        error,
+    }
+}
+
+/// `true` si `kind` es el `type` de alguna variante de `EvidenceEvent`.
+///
+/// Los nombres de los tipos estan solo en `common::messages`, en el enum. En
+/// vez de repetirlos aca, se le pide a serde que lea un objeto que trae solo
+/// `{"type": kind}`: serde llama a `unknown_variant` unicamente cuando el
+/// `type` no es de ninguna variante. Si lo es, falla despues, por los campos
+/// que faltan, y eso no importa. Una variante nueva en `common` queda
+/// reconocida sin tocar BLACKBOX.
+fn is_evidence_type(kind: &str) -> bool {
+    let only_type = MapDeserializer::<_, TagProbe>::new(std::iter::once(("type", kind)));
+    !matches!(
+        EvidenceEvent::deserialize(only_type),
+        Err(TagProbe::UnknownType)
+    )
+}
+
+/// Error de serde para `is_evidence_type`: solo distingue si el `type` fue
+/// rechazado.
+#[derive(Debug)]
+enum TagProbe {
+    UnknownType,
+    Other,
+}
+
+impl fmt::Display for TagProbe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            TagProbe::UnknownType => "type desconocido",
+            TagProbe::Other => "otro error",
+        })
+    }
+}
+
+impl std::error::Error for TagProbe {}
+
+impl serde::de::Error for TagProbe {
+    fn custom<T: fmt::Display>(_msg: T) -> Self {
+        TagProbe::Other
+    }
+
+    fn unknown_variant(_variant: &str, _expected: &'static [&'static str]) -> Self {
+        TagProbe::UnknownType
+    }
 }
 
 /// Guarda un evento en la base. No devuelve el error: lo registra, porque la
@@ -222,6 +359,7 @@ fn backoff(consecutive_failures: u32) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
 
     const OPENED: &str = r#"{"type":"incident_opened","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","track_id":7,"zone_id":1,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000}"#;
     const CLOSED: &str = r#"{"type":"incident_closed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","timestamp_ms":1700000002000,"reason":"left_zone"}"#;
@@ -272,6 +410,45 @@ mod tests {
             .collect()
     }
 
+    /// Lo que se escribe con `tracing` mientras corre `f`, en este hilo.
+    fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("buffer").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+            type Writer = Buffer;
+            fn make_writer(&'a self) -> Buffer {
+                self.clone()
+            }
+        }
+
+        let buffer = Buffer::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(buffer.clone())
+            .with_ansi(false)
+            .finish();
+        let result = tracing::subscriber::with_default(subscriber, f);
+        let logs = String::from_utf8(buffer.0.lock().expect("buffer").clone()).expect("UTF-8");
+        (result, logs)
+    }
+
+    /// Las lineas de `logs` de un nivel (`ERROR`, `WARN`) que contienen `text`.
+    fn log_lines(logs: &str, level: &str, text: &str) -> usize {
+        logs.lines()
+            .filter(|l| l.contains(level) && l.contains(text))
+            .count()
+    }
+
     #[test]
     fn the_vortex_socket_binds_only_on_loopback() {
         assert!(
@@ -294,8 +471,14 @@ mod tests {
         let (db, db_path) = fresh_db("mensajes_de_vortex.db");
         let secret = b"clave-de-test";
 
-        process_event(OPENED, &log_path, secret, &db, &UnknownTypeWarnings::new())
-            .expect("apertura valida");
+        process_event(
+            OPENED,
+            &log_path,
+            secret,
+            Some(&db),
+            &UnknownTypeWarnings::new(),
+        )
+        .expect("apertura valida");
         assert_eq!(
             db_rows(&db_path),
             vec![(
@@ -305,8 +488,14 @@ mod tests {
             )]
         );
 
-        process_event(CLOSED, &log_path, secret, &db, &UnknownTypeWarnings::new())
-            .expect("cierre valido");
+        process_event(
+            CLOSED,
+            &log_path,
+            secret,
+            Some(&db),
+            &UnknownTypeWarnings::new(),
+        )
+        .expect("cierre valido");
 
         let lines = written_lines(&log_path);
         assert_eq!(lines.len(), 2);
@@ -340,7 +529,7 @@ mod tests {
                 raw,
                 &log_path,
                 b"clave-de-test",
-                &db,
+                Some(&db),
                 &UnknownTypeWarnings::new(),
             );
             assert!(result.is_err(), "{raw}");
@@ -358,17 +547,21 @@ mod tests {
         let (db, db_path) = fresh_db("tipo_nuevo.db");
         let warnings = UnknownTypeWarnings::new();
 
-        for _ in 0..3 {
-            process_event(
-                r#"{"type":"heartbeat","ts_ms":1}"#,
-                &log_path,
-                b"clave-de-test",
-                &db,
-                &warnings,
-            )
-            .expect("se firma igual");
-        }
+        let ((), logs) = capture_logs(|| {
+            for _ in 0..3 {
+                process_event(
+                    r#"{"type":"heartbeat","ts_ms":1}"#,
+                    &log_path,
+                    b"clave-de-test",
+                    Some(&db),
+                    &warnings,
+                )
+                .expect("se firma igual");
+            }
+        });
         assert_eq!(written_lines(&log_path).len(), 3);
+        assert_eq!(log_lines(&logs, "WARN", "heartbeat"), 1, "{logs}");
+        assert_eq!(log_lines(&logs, "ERROR", ""), 0, "{logs}");
         assert!(
             db_rows(&db_path).is_empty(),
             "un tipo desconocido no toca la base"
@@ -388,7 +581,8 @@ mod tests {
         let closed =
             r#"{"type":"incident_closed","incident_id":"x","timestamp_ms":1,"reason":"left_zone"}"#;
 
-        process_event(closed, &log_path, b"clave-de-test", &db, &warnings).expect("cierre valido");
+        process_event(closed, &log_path, b"clave-de-test", Some(&db), &warnings)
+            .expect("cierre valido");
         assert!(warnings.first_time("incident_closed"));
     }
 
@@ -413,9 +607,9 @@ mod tests {
             .expect("crear triggers");
 
         let warnings = UnknownTypeWarnings::new();
-        process_event(OPENED, &log_path, secret, &db, &warnings)
+        process_event(OPENED, &log_path, secret, Some(&db), &warnings)
             .expect("un error de la base no es un mensaje invalido");
-        process_event(CLOSED, &log_path, secret, &db, &warnings)
+        process_event(CLOSED, &log_path, secret, Some(&db), &warnings)
             .expect("y el siguiente mensaje tambien se procesa");
 
         let lines = written_lines(&log_path);
@@ -426,6 +620,135 @@ mod tests {
         assert!(
             db_rows(&db_path).is_empty(),
             "la escritura en la base fallo"
+        );
+    }
+
+    #[test]
+    fn a_signed_line_goes_before_the_row_so_a_rejected_message_writes_neither() {
+        let log_path = fresh_log_path("orden_linea_fila.jsonl");
+        let (db, db_path) = fresh_db("orden_linea_fila.db");
+        // Una apertura completa y valida como `EvidenceEvent`, pero con `hmac`:
+        // el log la rechaza. Si la base se escribiera antes que el log, la fila
+        // quedaria sin su linea firmada.
+        let mut message: Value = serde_json::from_str(OPENED).expect("JSON valido");
+        message["hmac"] = Value::String("puesto por el emisor".to_string());
+        assert!(
+            serde_json::from_value::<EvidenceEvent>(message.clone()).is_ok(),
+            "el mensaje tiene que ser un EvidenceEvent valido para que el test sirva"
+        );
+
+        let result = process_event(
+            &message.to_string(),
+            &log_path,
+            b"clave-de-test",
+            Some(&db),
+            &UnknownTypeWarnings::new(),
+        );
+
+        assert!(result.is_err(), "el log rechaza un mensaje con hmac");
+        assert!(!log_path.exists(), "no hay linea");
+        assert!(db_rows(&db_path).is_empty(), "y tampoco fila");
+    }
+
+    #[test]
+    fn a_file_that_is_not_sqlite_lets_blackbox_start_without_database_and_keep_signing() {
+        let db_path = test_dir().join("no_es_sqlite.db");
+        let content = "esto es un archivo de texto, no una base SQLite\n".repeat(100);
+        std::fs::write(&db_path, &content).expect("escribir archivo");
+        assert!(
+            IncidentDb::open(&db_path).is_err(),
+            "el archivo tiene que fallar al abrirse para que el test sirva"
+        );
+
+        let (opened, logs) = capture_logs(|| open_database(&db_path));
+
+        let db = opened.expect("un archivo que no es SQLite no impide arrancar");
+        assert!(db.is_none(), "BLACKBOX queda sin base");
+        assert_eq!(
+            log_lines(&logs, "ERROR", "no se va a guardar nada en la base"),
+            1,
+            "{logs}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&db_path).expect("leer archivo"),
+            content,
+            "el archivo que no abrio no se toca"
+        );
+
+        let log_path = fresh_log_path("sin_base.jsonl");
+        let secret = b"clave-de-test";
+        let warnings = UnknownTypeWarnings::new();
+        process_event(OPENED, &log_path, secret, db.as_ref(), &warnings).expect("apertura");
+        process_event(CLOSED, &log_path, secret, db.as_ref(), &warnings).expect("cierre");
+        let lines = written_lines(&log_path);
+        assert_eq!(lines.len(), 2);
+        for line in &lines {
+            assert!(blackbox::integrity::verify_entry(line, secret).expect("linea bien formada"));
+        }
+    }
+
+    #[test]
+    fn a_database_of_another_schema_version_stops_blackbox_from_starting() {
+        let db_path = test_dir().join("otra_version.db");
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
+        }
+        rusqlite::Connection::open(&db_path)
+            .expect("crear")
+            .pragma_update(None, "user_version", 2)
+            .expect("fijar version");
+
+        let err = match open_database(&db_path) {
+            Ok(_) => panic!("una base version 2 tiene que impedir arrancar"),
+            Err(err) => format!("{err:#}"),
+        };
+        assert!(err.contains("no arranca"), "{err}");
+        assert!(err.contains("version 2"), "{err}");
+    }
+
+    #[test]
+    fn the_evidence_types_are_the_ones_of_common_messages() {
+        let samples = [OPENED, CLOSED];
+        for raw in samples {
+            let event: EvidenceEvent = serde_json::from_str(raw).expect("EvidenceEvent");
+            let tag = serde_json::to_value(&event).expect("serializa")["type"].clone();
+            let tag = tag.as_str().expect("type de texto");
+            assert!(is_evidence_type(tag), "{tag}");
+        }
+        for unknown in ["heartbeat", "config_changed", "", "Incident_Opened"] {
+            assert!(!is_evidence_type(unknown), "{unknown}");
+        }
+    }
+
+    #[test]
+    fn a_malformed_evidence_message_is_signed_and_reported_as_an_error_every_time() {
+        let log_path = fresh_log_path("mal_formado.jsonl");
+        let (db, db_path) = fresh_db("mal_formado.db");
+        let warnings = UnknownTypeWarnings::new();
+        // Una apertura sin `camera_id` ni el resto de los campos, y un cierre
+        // con un motivo que no existe y sin `incident_id`.
+        let opened = r#"{"type":"incident_opened","incident_id":"inc-roto","track_id":7}"#;
+        let closed = r#"{"type":"incident_closed","timestamp_ms":1,"reason":"se_fue"}"#;
+
+        let ((), logs) = capture_logs(|| {
+            for raw in [opened, opened, opened, closed, closed] {
+                process_event(raw, &log_path, b"clave-de-test", Some(&db), &warnings)
+                    .expect("se firma igual");
+            }
+        });
+
+        assert_eq!(
+            written_lines(&log_path).len(),
+            5,
+            "las cinco lineas se firman"
+        );
+        assert!(db_rows(&db_path).is_empty());
+        assert_eq!(log_lines(&logs, "ERROR", "inc-roto"), 3, "{logs}");
+        assert_eq!(log_lines(&logs, "ERROR", "(no trae)"), 2, "{logs}");
+        assert_eq!(log_lines(&logs, "WARN", ""), 0, "{logs}");
+        assert!(
+            warnings.first_time("incident_opened") && warnings.first_time("incident_closed"),
+            "un mensaje mal formado no gasta el aviso de los tipos desconocidos"
         );
     }
 }

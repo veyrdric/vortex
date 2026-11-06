@@ -24,6 +24,7 @@
 //! Las horas son el `timestamp_ms` de cada mensaje, el reloj de los cuadros,
 //! y nunca la hora de BLACKBOX: asi cada fila coincide con su linea del log.
 
+use std::fmt;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
@@ -70,15 +71,35 @@ pub enum CloseOutcome {
     UnknownIncident,
 }
 
+/// La base tiene otra version del esquema. Es el unico error de apertura que
+/// impide arrancar a BLACKBOX (ver `main.rs::open_database`), asi que tiene un
+/// tipo propio para poder distinguirlo de los demas.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OtherSchemaVersion {
+    pub found: i64,
+}
+
+impl fmt::Display for OtherSchemaVersion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "la base tiene el esquema version {} y BLACKBOX usa la version \
+             {SCHEMA_VERSION}: es una base de otra version de BLACKBOX",
+            self.found
+        )
+    }
+}
+
+impl std::error::Error for OtherSchemaVersion {}
+
 pub struct IncidentDb {
     conn: Connection,
 }
 
 impl IncidentDb {
     /// Abre la base en `path`, o la crea con la tabla `incidents` si no
-    /// existe. Devuelve `Err` si la base es de otra version del esquema: se
-    /// prefiere que BLACKBOX no arranque a que escriba filas con un formato
-    /// que la base no espera.
+    /// existe. Si la base es de otra version del esquema, el `Err` lleva un
+    /// `OtherSchemaVersion`.
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(dir) = path.parent()
             && !dir.as_os_str().is_empty()
@@ -98,10 +119,7 @@ impl IncidentDb {
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .context("no se pudo leer PRAGMA user_version")?;
         if version != 0 && version != SCHEMA_VERSION {
-            bail!(
-                "la base tiene el esquema version {version} y BLACKBOX usa la version \
-                 {SCHEMA_VERSION}: es una base de otra version de BLACKBOX"
-            );
+            return Err(OtherSchemaVersion { found: version }.into());
         }
 
         // WAL deja que un lector (VORTEX-57) consulte mientras BLACKBOX
@@ -479,8 +497,13 @@ mod tests {
 
         let err = match IncidentDb::open(&path) {
             Ok(_) => panic!("una base version 2 no se debe abrir"),
-            Err(err) => format!("{err:#}"),
+            Err(err) => err,
         };
-        assert!(err.contains("version 2"), "{err}");
+        assert_eq!(
+            err.downcast_ref::<OtherSchemaVersion>(),
+            Some(&OtherSchemaVersion { found: 2 }),
+            "{err:#}"
+        );
+        assert!(format!("{err:#}").contains("version 2"), "{err:#}");
     }
 }

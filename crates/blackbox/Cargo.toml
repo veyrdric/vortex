@@ -11,6 +11,9 @@ serde_json = "1.0"
 anyhow = "1.0"
 tracing = "0.1"
 tracing-subscriber = "0.3"
+# Solo para `main.rs::is_evidence_type`, que necesita los traits de serde.
+# Ya llegaba por `common` y `serde_json`: no suma ningun crate a Cargo.lock.
+serde = "1.0"
 common = { path = "../common" }
 # `bundled` compila el SQLite propio dentro del binario: la MiniPC no necesita
 # tener instalada libsqlite3, ni una version en particular (VORTEX-35).
