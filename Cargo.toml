@@ -3,6 +3,7 @@ members = [
     "crates/blackbox",
     "crates/common",
     "crates/pulse",
+    "crates/recorder",
     "crates/sentinel",
     "crates/vortex",
     "tools/vision-mock",
