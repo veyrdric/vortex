@@ -2,11 +2,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::broadcast;
 
 use common::homography::{self, Matrix3};
-use common::messages::IncidentClosed;
+use common::messages::{CloseReason, IncidentClosed};
 
 /// Cantidad maxima de incidentes retenidos en memoria. PULSE no tiene un
 /// store persistente (eso le corresponderia a BLACKBOX, que todavia no
@@ -107,12 +107,46 @@ impl AppState {
                     _ => None,
                 });
         if let Some(opened) = opened {
-            opened.insert(
-                "closed_timestamp_ms".to_string(),
-                json!(closed.timestamp_ms),
-            );
-            opened.insert("close_reason".to_string(), json!(closed.reason));
+            mark_closed(opened, closed);
         }
+    }
+
+    /// Cierra todas las aperturas del buffer que siguen abiertas, con
+    /// `timestamp_ms` y `reason`, de la misma forma que `close_incident`.
+    /// Devuelve los cierres que aplico, de la apertura mas vieja a la mas
+    /// nueva, para mandarlos al WebSocket.
+    ///
+    /// Es lo que pasa cuando VORTEX anuncia `engine_started`: los incidentes
+    /// abiertos son de un VORTEX que se cayo, y sus cierres no van a llegar.
+    pub fn close_all_open_incidents(
+        &self,
+        timestamp_ms: u64,
+        reason: CloseReason,
+    ) -> Vec<IncidentClosed> {
+        let mut guard = match self.incidents.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut closes = Vec::new();
+        for incident in guard.iter_mut() {
+            let Some(opened) = incident.as_object_mut() else {
+                continue;
+            };
+            if opened.contains_key("closed_timestamp_ms") {
+                continue;
+            }
+            let Some(incident_id) = opened.get("incident_id").and_then(Value::as_str) else {
+                continue;
+            };
+            let closed = IncidentClosed {
+                incident_id: incident_id.to_string(),
+                timestamp_ms,
+                reason,
+            };
+            mark_closed(opened, &closed);
+            closes.push(closed);
+        }
+        closes
     }
 
     /// Ultimos `limit` incidentes, mas reciente primero.
@@ -125,10 +159,18 @@ impl AppState {
     }
 }
 
+/// Agrega a una apertura del buffer los dos campos de su cierre.
+fn mark_closed(opened: &mut Map<String, Value>, closed: &IncidentClosed) {
+    opened.insert(
+        "closed_timestamp_ms".to_string(),
+        json!(closed.timestamp_ms),
+    );
+    opened.insert("close_reason".to_string(), json!(closed.reason));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::messages::CloseReason;
 
     const INCIDENT_ID: &str = "0192f0c4-7a3b-7c2d-9e1f-0123456789ab";
 
@@ -213,5 +255,47 @@ mod tests {
         state.close_incident(&closed(INCIDENT_ID));
 
         assert_eq!(state.recent_incidents(INCIDENTS_MAX).len(), 1);
+    }
+
+    #[test]
+    fn closing_all_open_incidents_skips_the_closed_ones_and_returns_the_closes() {
+        let state = test_state();
+        state.push_incident(opened("viejo"));
+        state.push_incident(opened(INCIDENT_ID));
+        state.push_incident(opened("nuevo"));
+        state.close_incident(&closed(INCIDENT_ID));
+
+        let closes = state.close_all_open_incidents(1_234_600_000, CloseReason::EngineRestarted);
+
+        assert_eq!(
+            closes,
+            vec![
+                IncidentClosed {
+                    incident_id: "viejo".to_string(),
+                    timestamp_ms: 1_234_600_000,
+                    reason: CloseReason::EngineRestarted,
+                },
+                IncidentClosed {
+                    incident_id: "nuevo".to_string(),
+                    timestamp_ms: 1_234_600_000,
+                    reason: CloseReason::EngineRestarted,
+                },
+            ],
+            "de la apertura mas vieja a la mas nueva, sin la que ya estaba cerrada"
+        );
+        let incidents = state.recent_incidents(10);
+        assert_eq!(incidents[1]["incident_id"], INCIDENT_ID);
+        assert_eq!(incidents[1]["close_reason"], "left_zone", "no cambia");
+        assert_eq!(incidents[1]["closed_timestamp_ms"], 1_234_569_890u64);
+        for i in [0, 2] {
+            assert_eq!(incidents[i]["close_reason"], "engine_restarted");
+            assert_eq!(incidents[i]["closed_timestamp_ms"], 1_234_600_000u64);
+        }
+        assert!(
+            state
+                .close_all_open_incidents(1_234_700_000, CloseReason::EngineRestarted)
+                .is_empty(),
+            "una segunda vez no queda nada abierto"
+        );
     }
 }

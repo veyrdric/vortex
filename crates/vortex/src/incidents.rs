@@ -23,10 +23,15 @@
 //! cuadro de una no dice nada de lo que ve la otra (VORTEX-26). Pasar de una
 //! zona amarilla a una roja son dos incidentes, porque cambia la clave.
 //!
-//! Los motivos `config_changed` (VORTEX-50) y `engine_stopped` /
-//! `engine_restarted` (VORTEX-49) todavia no existen. Mientras tanto, borrar
-//! una zona o cambiar la regla ganadora cierra el incidente con `left_zone` a
-//! los 2 s, y un incidente abierto cuando VORTEX se cae queda sin cierre.
+//! Los incidentes viven solo en esta memoria. Si VORTEX se cae con uno
+//! abierto, su cierre no lo manda VORTEX: al volver a arrancar anuncia
+//! `engine_started` (ver `network::announce_engine_started`), y BLACKBOX y
+//! PULSE cierran los que tenian abiertos con `engine_restarted` (VORTEX-63).
+//!
+//! Los motivos `config_changed` (VORTEX-50) y `engine_stopped` (VORTEX-49)
+//! todavia no existen. Mientras tanto, borrar una zona o cambiar la regla
+//! ganadora cierra el incidente con `left_zone` a los 2 s. El incidente de una
+//! camara que deja de mandar cuadros es otro caso, de VORTEX-49.
 
 use std::collections::HashMap;
 

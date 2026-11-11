@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS incidents (
     incident_id   TEXT    PRIMARY KEY,
     opened_at_ms  INTEGER NOT NULL,  -- fecha y hora de apertura (ms desde 1970, UTC)
     closed_at_ms  INTEGER,           -- NULL mientras esta abierto
-    close_reason  TEXT,              -- left_zone | entity_lost; NULL mientras esta abierto
+    close_reason  TEXT,              -- left_zone | entity_lost | engine_restarted; NULL mientras esta abierto
     camera_id     TEXT    NOT NULL,  -- ubicacion: camara
     zone_id       INTEGER NOT NULL,  -- ubicacion: zona
     track_id      INTEGER NOT NULL,
@@ -222,6 +222,26 @@ impl IncidentDb {
             CloseOutcome::UnknownIncident
         })
     }
+
+    /// Los `incident_id` de los incidentes que siguen abiertos
+    /// (`closed_at_ms IS NULL`), del mas viejo al mas nuevo. Son los que hay
+    /// que cerrar cuando VORTEX anuncia que volvio a arrancar.
+    pub fn open_incident_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT incident_id FROM incidents
+                 WHERE closed_at_ms IS NULL
+                 ORDER BY opened_at_ms, incident_id",
+            )
+            .context("no se pudo preparar la busqueda de incidentes abiertos")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))
+            .context("no se pudieron buscar los incidentes abiertos")?
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .context("no se pudieron leer los incidentes abiertos")?;
+        Ok(ids)
+    }
 }
 
 /// SQLite guarda enteros con signo de 64 bits. Un valor que no entra da
@@ -373,6 +393,27 @@ mod tests {
         expected_a.closed_at_ms = Some(1_700_000_002_000);
         expected_a.close_reason = Some("entity_lost".to_string());
         assert_eq!(rows(&db), vec![expected_a, open_row(&opened("inc-b"))]);
+    }
+
+    #[test]
+    fn open_incident_ids_lists_only_the_open_ones_oldest_first() {
+        let db = IncidentDb::open(&fresh_db_path("abiertos.db")).expect("abrir");
+        let mut newer = opened("inc-nuevo");
+        newer.timestamp_ms += 5_000;
+        db.record_opened(&newer).expect("apertura");
+        db.record_opened(&opened("inc-viejo")).expect("apertura");
+        db.record_opened(&opened("inc-cerrado")).expect("apertura");
+        db.record_closed(&closed(
+            "inc-cerrado",
+            1_700_000_002_000,
+            CloseReason::LeftZone,
+        ))
+        .expect("cierre");
+
+        assert_eq!(
+            db.open_incident_ids().expect("consultar"),
+            vec!["inc-viejo".to_string(), "inc-nuevo".to_string()]
+        );
     }
 
     #[test]
