@@ -16,12 +16,10 @@
 //! Pendiente: las claves repetidas dentro de una linea y la deteccion de
 //! lineas borradas van con la cadena de hashes de VORTEX-46.
 
-use std::fs::File;
-use std::io::Read;
-use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use common::private_file::{PrivateFileError, read_private_file};
 use hmac::{Hmac, Mac};
 use serde_json::{Map, Value};
 use sha2::Sha256;
@@ -55,30 +53,25 @@ pub fn read_secret_file(path: &Path) -> Result<Vec<u8>> {
          `chmod 600 {p}`, y guarda una copia fuera de la MiniPC",
         p = path.display()
     );
-    let mut file = File::open(path).with_context(|| {
-        format!(
+    // La comprobacion de permisos es la de `common::private_file`, que
+    // comparte con el grabador. Aca solo se arma el mensaje de cada caso.
+    let contents = read_private_file(path).map_err(|err| match err {
+        PrivateFileError::Open(err) => anyhow::Error::new(err).context(format!(
             "no se pudo abrir el secreto de BLACKBOX en {}. {generate}",
             path.display()
-        )
-    })?;
-
-    // Los permisos se miran sobre el archivo ya abierto, y antes de leer: si
-    // otro usuario puede leerlo, el secreto ya no es propio, se use o no.
-    let metadata = file
-        .metadata()
-        .with_context(|| format!("no se pudieron leer los permisos de {}", path.display()))?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode & 0o077 != 0 {
-        bail!(
+        )),
+        PrivateFileError::Metadata(err) => anyhow::Error::new(err).context(format!(
+            "no se pudieron leer los permisos de {}",
+            path.display()
+        )),
+        PrivateFileError::Shared { mode } => anyhow!(
             "el secreto de BLACKBOX en {p} tiene permisos {mode:03o}: el grupo u otros \
              usuarios pueden usarlo. Dejalo solo para su dueño con `chmod 600 {p}`",
             p = path.display()
-        );
-    }
-
-    let mut contents = Vec::new();
-    file.read_to_end(&mut contents)
-        .with_context(|| format!("no se pudo leer el secreto de {}", path.display()))?;
+        ),
+        PrivateFileError::Read(err) => anyhow::Error::new(err)
+            .context(format!("no se pudo leer el secreto de {}", path.display())),
+    })?;
     secret_from(&contents)
         .with_context(|| format!("secreto de BLACKBOX en {}. {generate}", path.display()))
 }
@@ -177,6 +170,7 @@ pub fn verify_entry(entry: &Value, secret: &[u8]) -> Result<bool> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::os::unix::fs::PermissionsExt;
 
     const SECRET: &[u8] = b"clave-de-test";
 
