@@ -57,46 +57,140 @@ pub fn ffmpeg_args(input: &str, segments_dir: &Path) -> Vec<OsString> {
     args
 }
 
-/// Las partes secretas de la URL de una fuente: el `usuario:clave` completo y
-/// la clave sola. Vacio si la URL no lleva credenciales.
+/// La parte de usuario y contrasena de una fuente RTSP: todo lo que esta
+/// entre `://` y la **ultima** `@` de la `input`, sin interpretar la URL.
+/// `None` si la fuente no es de red o no lleva credenciales.
+///
+/// Se toma la ultima `@` y no se busca donde termina la "autoridad" de la URL
+/// porque una contrasena puede tener `@`, `/`, `?` o `#` sin codificar, y
+/// cualquier interpretacion de la URL la cortaria antes y dejaria la
+/// contrasena a la vista.
+pub fn credentials(input: &str) -> Option<&str> {
+    if !is_network_source(input) {
+        return None;
+    }
+    let start = input.find("://")? + 3;
+    let at = input.rfind('@')?;
+    (at > start).then(|| &input[start..at])
+}
+
+/// `true` si las credenciales de la fuente tienen `/`, `?` o `#` sin
+/// codificar. `ffmpeg` no las puede usar (con `#` dice "Port missing in uri"):
+/// la camara no conectaria nunca, y el error se repetiria en cada
+/// relanzamiento. Hay que codificarlos como `%2F`, `%3F` y `%23`.
+pub fn has_unusable_credentials(input: &str) -> bool {
+    credentials(input).is_some_and(|userinfo| userinfo.contains(['/', '?', '#']))
+}
+
+/// Los textos que se tapan en cada linea de `ffmpeg`: el `usuario:clave` y la
+/// clave sola, cada uno tal como esta en el archivo, decodificado (`%23` como
+/// `#`) y codificado (`#` como `%23`). Del mas largo al mas corto, para que
+/// un texto no deje a la vista el resto de otro que lo contiene. Vacio si la
+/// fuente no lleva credenciales.
 pub fn secrets_of(input: &str) -> Vec<String> {
-    let Some(userinfo) = userinfo_span(input, 0).map(|(from, to)| &input[from..to]) else {
+    let Some(userinfo) = credentials(input) else {
         return Vec::new();
     };
-    let mut secrets = vec![userinfo.to_string()];
-    if let Some((_, password)) = userinfo.split_once(':')
-        && password.len() >= MIN_MASKED_PASSWORD
-    {
-        secrets.push(password.to_string());
+    let mut secrets = Vec::new();
+    let mut add = |text: String| {
+        if !text.is_empty() && !secrets.contains(&text) {
+            secrets.push(text);
+        }
+    };
+
+    add(userinfo.to_string());
+    let decoded = percent_decode(userinfo);
+    match decoded.split_once(':') {
+        Some((user, password)) => {
+            add(format!(
+                "{}:{}",
+                percent_encode(user),
+                percent_encode(password)
+            ));
+            add(decoded.clone());
+            if let Some((_, raw_password)) = userinfo.split_once(':')
+                && password.chars().count() >= MIN_MASKED_PASSWORD
+            {
+                add(raw_password.to_string());
+                add(password.to_string());
+                add(percent_encode(password));
+            }
+        }
+        None => {
+            add(decoded.clone());
+            add(percent_encode(&decoded));
+        }
     }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     secrets
 }
 
+/// `%XX` como el byte que representa. Un `%` que no va seguido de dos digitos
+/// hexadecimales queda como esta, igual que lo deja `ffmpeg`.
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(i + 1).and_then(|b| (*b as char).to_digit(16)),
+                bytes.get(i + 2).and_then(|b| (*b as char).to_digit(16)),
+            )
+        {
+            // Dos digitos hexadecimales siempre entran en un byte.
+            out.push(u8::try_from(high * 16 + low).unwrap_or(b'?'));
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Cada byte fuera de los caracteres "no reservados" de una URL (letras,
+/// digitos, `-`, `.`, `_` y `~`) como `%XX`.
+fn percent_encode(text: &str) -> String {
+    text.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
 /// Una clave mas corta que esto no se busca suelta en las lineas: taparia
-/// cualquier aparicion de esos caracteres. Igual se tapa dentro de la URL.
+/// cualquier aparicion de esos caracteres. Igual se tapa dentro del
+/// `usuario:clave`.
 const MIN_MASKED_PASSWORD: usize = 4;
 
 /// Una linea de `ffmpeg` sin credenciales.
 ///
-/// - Toda URL con `esquema://usuario:clave@` queda `esquema://***@`.
-///   `ffmpeg` imprime la URL de entrada al fallar al abrirla.
-/// - Ademas, cada texto de `secrets` (ver `secrets_of`) que aparezca suelto
-///   se tapa con `***`, por si `ffmpeg` cita la clave fuera de la URL.
+/// 1. Cada texto de `secrets` (ver `secrets_of`) se tapa con `***`, este donde
+///    este. Es lo que cubre una contrasena con simbolos, porque no depende de
+///    entender la URL.
+/// 2. Ademas, toda URL con `esquema://usuario:clave@` queda `esquema://***@`,
+///    por si una linea trae credenciales que no son las de la fuente.
 pub fn redact(line: &str, secrets: &[String]) -> String {
-    let mut out = String::with_capacity(line.len());
+    let mut masked = line.to_string();
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        if masked.contains(secret.as_str()) {
+            masked = masked.replace(secret.as_str(), "***");
+        }
+    }
+
+    let mut out = String::with_capacity(masked.len());
     let mut rest = 0;
-    while let Some((from, to)) = userinfo_span(line, rest) {
-        out.push_str(&line[rest..from]);
+    while let Some((from, to)) = userinfo_span(&masked, rest) {
+        out.push_str(&masked[rest..from]);
         out.push_str("***");
         rest = to;
     }
-    out.push_str(&line[rest..]);
-
-    for secret in secrets.iter().filter(|s| !s.is_empty()) {
-        if out.contains(secret.as_str()) {
-            out = out.replace(secret.as_str(), "***");
-        }
-    }
+    out.push_str(&masked[rest..]);
     out
 }
 
@@ -261,5 +355,108 @@ mod tests {
             vec!["admin:abc"],
             "una clave muy corta no se busca suelta"
         );
+    }
+
+    // ── Correcciones del 11-11: contraseñas con simbolos ─────────────────
+
+    /// Los pedazos de 3 caracteres de `text`: ninguno puede quedar a la vista.
+    fn pieces(text: &str) -> Vec<String> {
+        let chars: Vec<char> = text.chars().collect();
+        chars.windows(3).map(|w| w.iter().collect()).collect()
+    }
+
+    /// Las lineas que puede imprimir `ffmpeg` con una fuente: la URL tal cual
+    /// (como en "Error opening input file"), y la clave sola en sus tres
+    /// formas.
+    fn lines_for(input: &str, raw: &str, decoded: &str, encoded: &str) -> Vec<String> {
+        vec![
+            format!("Error opening input file {input}."),
+            format!("[rtsp @ 0x55] auth failed for {raw}"),
+            format!("[rtsp @ 0x55] auth failed for {decoded}"),
+            format!("[rtsp @ 0x55] auth failed for {encoded}"),
+            format!("dos veces: {input} y {input}"),
+        ]
+    }
+
+    #[test]
+    fn passwords_with_symbols_never_survive_the_filter() {
+        // (clave como esta en el archivo, decodificada, codificada)
+        let cases = [
+            ("Zq#8Wm4r", "Zq#8Wm4r", "Zq%238Wm4r"),
+            ("Zq/8Wm4r", "Zq/8Wm4r", "Zq%2F8Wm4r"),
+            ("Zq?8Wm4r", "Zq?8Wm4r", "Zq%3F8Wm4r"),
+            ("Zq@8Wm4r", "Zq@8Wm4r", "Zq%408Wm4r"),
+            ("Zq:8Wm4r", "Zq:8Wm4r", "Zq%3A8Wm4r"),
+            ("Zq%8Wm4r", "Zq%8Wm4r", "Zq%258Wm4r"),
+            ("Zq%238Wm4r", "Zq#8Wm4r", "Zq%238Wm4r"),
+            ("Zq%2F8Wm4r", "Zq/8Wm4r", "Zq%2F8Wm4r"),
+            ("Zq%3F8Wm4r", "Zq?8Wm4r", "Zq%3F8Wm4r"),
+            ("Zq%408Wm4r", "Zq@8Wm4r", "Zq%408Wm4r"),
+            ("Zq%3A8Wm4r", "Zq:8Wm4r", "Zq%3A8Wm4r"),
+            ("Zq%258Wm4r", "Zq%8Wm4r", "Zq%258Wm4r"),
+        ];
+        for (raw, decoded, encoded) in cases {
+            let input = format!("rtsp://admin:{raw}@192.168.1.108:554/cam/realmonitor?channel=1");
+            let secrets = secrets_of(&input);
+            for line in lines_for(&input, raw, decoded, encoded) {
+                let masked = redact(&line, &secrets);
+                for form in [raw, decoded, encoded] {
+                    for piece in pieces(form) {
+                        assert!(
+                            !masked.contains(&piece),
+                            "clave {raw}: queda '{piece}' en {masked:?} (linea {line:?})"
+                        );
+                    }
+                }
+                assert!(masked.contains("***"), "{masked}");
+            }
+        }
+    }
+
+    #[test]
+    fn credentials_are_everything_up_to_the_last_at_sign() {
+        assert_eq!(
+            credentials("rtsp://admin:Zq@8W#m/4r?@192.168.1.108:554/cam?x=1"),
+            Some("admin:Zq@8W#m/4r?")
+        );
+        assert_eq!(credentials("rtsp://192.168.1.108:554/cam"), None);
+        assert_eq!(credentials("rtsp://@host/x"), None);
+        assert_eq!(
+            credentials("/videos/a@b.mp4"),
+            None,
+            "un archivo no tiene credenciales"
+        );
+    }
+
+    #[test]
+    fn only_slash_question_mark_and_hash_make_credentials_unusable() {
+        for symbol in ['#', '/', '?'] {
+            assert!(
+                has_unusable_credentials(&format!("rtsp://admin:Zq{symbol}8@h:554/cam")),
+                "{symbol}"
+            );
+        }
+        for password in ["Zq@8", "Zq:8", "Zq%8", "Zq%238", "Zq%2F8", "Zq%3F8"] {
+            assert!(
+                !has_unusable_credentials(&format!("rtsp://admin:{password}@h:554/cam?x=1#y")),
+                "{password}"
+            );
+        }
+        assert!(
+            !has_unusable_credentials("rtsp://h:554/cam?x=1#y"),
+            "sin credenciales"
+        );
+        assert!(!has_unusable_credentials("/videos/a#b?.mp4"), "un archivo");
+    }
+
+    #[test]
+    fn percent_encoding_round_trips() {
+        assert_eq!(percent_decode("Zq%238%2f%3A%25x"), "Zq#8/:%x");
+        assert_eq!(
+            percent_decode("Zq%8W%zz%"),
+            "Zq%8W%zz%",
+            "un % suelto queda"
+        );
+        assert_eq!(percent_encode("Zq#8/:%x-._~"), "Zq%238%2F%3A%25x-._~");
     }
 }

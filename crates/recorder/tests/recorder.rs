@@ -374,3 +374,53 @@ fn ctrl_c_stops_the_recorder_even_if_it_inherited_sigint_blocked() {
     assert_eq!(processes_using(&dir), "", "no queda ningun ffmpeg");
     clean_up(&dir);
 }
+
+/// Las formas de `Clave#2024x` que no pueden aparecer en ningun log: la clave
+/// sin codificar, codificada, y sus pedazos reconocibles.
+const SYMBOL_PASSWORD_PIECES: &[&str] = &["Clave", "#2024x", "%232024x", "2024x", "e#2", "e%23"];
+
+#[test]
+fn a_password_with_an_unencoded_hash_stops_the_recorder_without_showing_it() {
+    let dir = work_dir("clave_hash");
+    configure(&dir, "rtsp://admin:Clave#2024x@127.0.0.1:1/cam", 0o600);
+
+    let output = wait_with_limit(spawn_recorder(&dir), Duration::from_secs(10));
+    let logs = text(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{logs}");
+    assert!(logs.contains("sources, entrada 1"), "{logs}");
+    assert!(logs.contains("%23"), "dice como codificarla: {logs}");
+    for piece in SYMBOL_PASSWORD_PIECES {
+        assert!(!logs.contains(piece), "aparece '{piece}':\n{logs}");
+    }
+    assert!(!dir.join("segments").exists(), "no lanza nada");
+    clean_up(&dir);
+}
+
+#[test]
+fn a_password_with_an_encoded_hash_records_and_never_shows_it() {
+    if !ffmpeg_available() {
+        return;
+    }
+    let dir = work_dir("clave_hash_codificada");
+    configure(&dir, "rtsp://admin:Clave%232024x@127.0.0.1:1/cam", 0o600);
+
+    let recorder = spawn_recorder(&dir);
+    std::thread::sleep(Duration::from_millis(3_500));
+    send_signal(&recorder, "TERM");
+    let output = wait_with_limit(recorder, Duration::from_secs(10));
+    let logs = text(&output);
+
+    assert!(
+        output.status.success(),
+        "arranca y se detiene bien:\n{logs}"
+    );
+    assert!(
+        logs.contains("rtsp://***@127.0.0.1:1/cam"),
+        "la salida de ffmpeg llega, tapada:\n{logs}"
+    );
+    for piece in SYMBOL_PASSWORD_PIECES {
+        assert!(!logs.contains(piece), "aparece '{piece}':\n{logs}");
+    }
+    clean_up(&dir);
+}

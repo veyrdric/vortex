@@ -8,17 +8,21 @@
 //!   puede leer su dueño: se exige lo mismo que con el secreto de BLACKBOX
 //!   (`common::private_file`).
 //!
-//! **La URL nunca va a un mensaje.** Los errores nombran la fuente por su
-//! posicion o por su `camera_id`, y un error de sintaxis TOML se informa solo
-//! con su linea, porque el mensaje de `toml` cita la linea del archivo. `Source`
-//! tiene un `Debug` propio que no muestra la URL.
+//! **Ningun valor del archivo de fuentes va a un mensaje**, ni la URL ni el
+//! `camera_id`: alguien puede cruzar los campos y poner la URL donde va el
+//! `camera_id`. Los errores y avisos nombran la fuente solo por su posicion
+//! ("sources, entrada 2"), y un error de sintaxis TOML se informa solo con su
+//! linea, porque el mensaje de `toml` cita la linea del archivo. `Source` tiene
+//! un `Debug` propio que no muestra la URL.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::str::FromStr;
 
 use common::private_file::{PrivateFileError, read_private_file};
+
+use crate::ffmpeg::has_unusable_credentials;
 
 /// Ruta de `cameras.toml`, relativa al directorio de trabajo.
 pub const CAMERAS_PATH: &str = "config/cameras.toml";
@@ -39,6 +43,9 @@ pub const DEFAULT_SEGMENTS_DIR: &str = "segments";
 /// De donde se graba una camara.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Source {
+    /// Posicion de la fuente en el archivo, desde 1. Es como se nombra la
+    /// fuente en los avisos.
+    pub entry: usize,
     pub camera_id: String,
     /// URL RTSP, con usuario y contrasena, o ruta de un archivo de video.
     /// Es un secreto: no se muestra en `Debug` ni en ningun mensaje.
@@ -48,6 +55,7 @@ pub struct Source {
 impl fmt::Debug for Source {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Source")
+            .field("entry", &self.entry)
             .field("camera_id", &self.camera_id)
             .field("input", &"<oculta>")
             .finish()
@@ -92,7 +100,7 @@ pub fn parse_sources(contents: &str) -> Result<Vec<Source>, String> {
         .ok_or_else(|| "'sources' tiene que ser una lista de tablas [[sources]]".to_string())?;
 
     let mut sources = Vec::with_capacity(list.len());
-    let mut seen = HashSet::new();
+    let mut seen = HashMap::new();
     for (n, entry) in list.iter().enumerate() {
         let position = format!("sources, entrada {}", n + 1);
         let entry = entry
@@ -108,11 +116,10 @@ pub fn parse_sources(contents: &str) -> Result<Vec<Source>, String> {
         };
         if !is_safe_dir_name(&camera_id) {
             return Err(format!(
-                "{position}: el camera_id '{camera_id}' no sirve como nombre de directorio: \
-                 solo letras, digitos, '-', '_' y '.', sin empezar con '.'"
+                "{position}: 'camera_id' no sirve como nombre de directorio: solo letras, \
+                 digitos, '-', '_' y '.', sin empezar con '.'"
             ));
         }
-        let position = format!("{position} (camera_id '{camera_id}')");
         let input = match entry.get("input") {
             None => return Err(format!("{position}: falta 'input'")),
             Some(toml::Value::String(input)) if input.trim().is_empty() => {
@@ -121,13 +128,23 @@ pub fn parse_sources(contents: &str) -> Result<Vec<Source>, String> {
             Some(toml::Value::String(input)) => input.clone(),
             Some(_) => return Err(format!("{position}: 'input' tiene que ser texto")),
         };
-        if !seen.insert(camera_id.clone()) {
+        if has_unusable_credentials(&input) {
             return Err(format!(
-                "sources: el camera_id '{camera_id}' esta repetido (entrada {})",
+                "{position}: la parte de usuario y contrasena de la URL tiene '/', '?' o '#' \
+                 sin codificar, y ffmpeg no puede usarla. Codificalos como %2F, %3F y %23"
+            ));
+        }
+        if let Some(first) = seen.insert(camera_id.clone(), n + 1) {
+            return Err(format!(
+                "sources: las entradas {first} y {} tienen el mismo camera_id",
                 n + 1
             ));
         }
-        sources.push(Source { camera_id, input });
+        sources.push(Source {
+            entry: n + 1,
+            camera_id,
+            input,
+        });
     }
     Ok(sources)
 }
@@ -163,8 +180,9 @@ pub struct Plan {
     pub recorded: Vec<Source>,
     /// Estan en `cameras.toml` pero no tienen fuente: no se graban.
     pub without_source: Vec<String>,
-    /// Tienen fuente pero no estan en `cameras.toml`: se ignoran.
-    pub unknown: Vec<String>,
+    /// Posiciones, en el archivo de fuentes, de las fuentes de camaras que no
+    /// estan en `cameras.toml`: se ignoran.
+    pub unknown: Vec<usize>,
 }
 
 /// Cruza las camaras con las fuentes, y avisa lo que no se va a grabar: un
@@ -182,11 +200,13 @@ pub fn plan(cameras: &[String], mut sources: Vec<Source>) -> Plan {
             }
         }
     }
-    let unknown: Vec<String> = sources.into_iter().map(|s| s.camera_id).collect();
-    for camera_id in &unknown {
+    // Se nombran por su posicion y no por su `camera_id`, que es un valor del
+    // archivo de fuentes y no coincide con ninguna camara conocida.
+    let unknown: Vec<usize> = sources.into_iter().map(|s| s.entry).collect();
+    for entry in &unknown {
         tracing::warn!(
-            %camera_id,
-            "hay una fuente para una camara que no esta en cameras.toml: se ignora"
+            fuente = %format!("sources, entrada {entry}"),
+            "el camera_id de esta fuente no esta en cameras.toml: se ignora"
         );
     }
     Plan {
@@ -297,7 +317,7 @@ mod tests {
                         [[sources]]\ncamera_id = \"cam_1\"\ninput = \"/b.mp4\"\n";
         assert_eq!(
             parse_sources(repeated),
-            Err("sources: el camera_id 'cam_1' esta repetido (entrada 2)".to_string())
+            Err("sources: las entradas 1 y 2 tienen el mismo camera_id".to_string())
         );
         assert_eq!(
             parse_sources("[[sources]]\ncamera_id = \"\"\ninput = \"/a.mp4\"\n"),
@@ -315,15 +335,15 @@ mod tests {
             ("", "falta la lista [[sources]]"),
             (
                 "[[sources]]\ncamera_id = \"cam_1\"\n",
-                "sources, entrada 1 (camera_id 'cam_1'): falta 'input'",
+                "sources, entrada 1: falta 'input'",
             ),
             (
                 "[[sources]]\ncamera_id = \"cam_1\"\ninput = 7\n",
-                "sources, entrada 1 (camera_id 'cam_1'): 'input' tiene que ser texto",
+                "sources, entrada 1: 'input' tiene que ser texto",
             ),
             (
                 "[[sources]]\ncamera_id = \"../etc\"\ninput = \"/a.mp4\"\n",
-                "sources, entrada 1: el camera_id '../etc' no sirve como nombre de directorio: solo letras, digitos, '-', '_' y '.', sin empezar con '.'",
+                "sources, entrada 1: 'camera_id' no sirve como nombre de directorio: solo letras, digitos, '-', '_' y '.', sin empezar con '.'",
             ),
         ] {
             assert_eq!(
@@ -339,10 +359,12 @@ mod tests {
         let cameras = vec!["cam_1".to_string(), "cam_2".to_string()];
         let sources = vec![
             Source {
+                entry: 1,
                 camera_id: "cam_2".to_string(),
                 input: "/b.mp4".to_string(),
             },
             Source {
+                entry: 2,
                 camera_id: "cam_9".to_string(),
                 input: URL.to_string(),
             },
@@ -353,11 +375,16 @@ mod tests {
         assert_eq!(plan.recorded.len(), 1);
         assert_eq!(plan.recorded[0].camera_id, "cam_2");
         assert_eq!(plan.without_source, vec!["cam_1"]);
-        assert_eq!(plan.unknown, vec!["cam_9"]);
+        assert_eq!(plan.unknown, vec![2]);
         assert!(
-            logs.lines()
-                .any(|l| l.contains("WARN") && l.contains("cam_9") && l.contains("se ignora")),
+            logs.lines().any(|l| l.contains("WARN")
+                && l.contains("sources, entrada 2")
+                && l.contains("se ignora")),
             "{logs}"
+        );
+        assert!(
+            !logs.contains("cam_9"),
+            "el aviso no cita el camera_id: {logs}"
         );
         assert!(
             logs.lines()
@@ -399,6 +426,7 @@ mod tests {
         assert!(!err.contains(PASSWORD), "{err}");
 
         let source = Source {
+            entry: 1,
             camera_id: "cam_1".to_string(),
             input: URL.to_string(),
         };
@@ -421,5 +449,82 @@ mod tests {
         let ids = camera_ids(&std::fs::read_to_string(real).expect("leer cameras.toml"))
             .expect("cameras.toml del repo");
         assert!(ids.contains(&"cam_industrial_01".to_string()));
+    }
+
+    // ── Correcciones del 11-11 ───────────────────────────────────────────
+
+    #[test]
+    fn credentials_with_unencoded_slash_question_mark_or_hash_stop_the_recorder() {
+        for (n, symbol) in ['#', '/', '?'].into_iter().enumerate() {
+            let input = format!("rtsp://admin:Zq{symbol}8Wm4r@192.168.1.108:554/cam");
+            let contents = format!(
+                "[[sources]]\ncamera_id = \"cam_a\"\ninput = \"/a.mp4\"\n\
+                 [[sources]]\ncamera_id = \"cam_b\"\ninput = \"{input}\"\n"
+            );
+            let err = parse_sources(&contents).expect_err("ffmpeg no la puede usar");
+            assert_eq!(
+                err,
+                "sources, entrada 2: la parte de usuario y contrasena de la URL tiene '/', \
+                 '?' o '#' sin codificar, y ffmpeg no puede usarla. Codificalos como %2F, \
+                 %3F y %23",
+                "{symbol}"
+            );
+            let path = sources_file(&format!("sin_codificar_{n}.toml"), &contents, 0o600);
+            let err = read_sources(&path).expect_err("no arranca");
+            for piece in ["Zq", "8Wm4r", "admin"] {
+                assert!(!err.contains(piece), "{symbol}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_same_credentials_encoded_or_with_at_colon_or_percent_are_accepted() {
+        for password in [
+            "Zq%238Wm4r",
+            "Zq%2F8Wm4r",
+            "Zq%3F8Wm4r",
+            "Zq@8Wm4r",
+            "Zq%408Wm4r",
+            "Zq:8Wm4r",
+            "Zq%3A8Wm4r",
+            "Zq%8Wm4r",
+            "Zq%258Wm4r",
+        ] {
+            let contents = format!(
+                "[[sources]]\ncamera_id = \"cam_a\"\n\
+                 input = \"rtsp://admin:{password}@192.168.1.108:554/cam?channel=1\"\n"
+            );
+            let sources =
+                parse_sources(&contents).unwrap_or_else(|err| panic!("{password}: {err}"));
+            assert_eq!(sources.len(), 1, "{password}");
+        }
+    }
+
+    #[test]
+    fn no_error_of_the_sources_file_quotes_a_value() {
+        // La URL puesta por error en `camera_id`, y otros valores reconocibles
+        // en cada campo que da error.
+        let cases = [
+            format!("[[sources]]\ncamera_id = \"{URL}\"\ninput = \"/a.mp4\"\n"),
+            "[[sources]]\ncamera_id = \"cam_valor_unico\"\n".to_string(),
+            "[[sources]]\ncamera_id = \"cam_valor_unico\"\ninput = 7\n".to_string(),
+            "[[sources]]\ncamera_id = \"cam_valor_unico\"\ninput = \"/a.mp4\"\n\
+             [[sources]]\ncamera_id = \"cam_valor_unico\"\ninput = \"/b.mp4\"\n"
+                .to_string(),
+            "[[sources]]\ncamera_id = \"cam_valor_unico\"\ninput = \"\"\n".to_string(),
+            format!("[[sources]]\ncamera_id = [\"{URL}\"]\ninput = \"/a.mp4\"\n"),
+        ];
+        for (n, contents) in cases.iter().enumerate() {
+            let err = parse_sources(contents).expect_err("invalido");
+            for value in [
+                PASSWORD,
+                "admin",
+                "192.168.1.108",
+                "cam_valor_unico",
+                "/a.mp4",
+            ] {
+                assert!(!err.contains(value), "caso {n} cita '{value}': {err}");
+            }
+        }
     }
 }
