@@ -32,8 +32,8 @@ use crate::zones::zone_name_by_id;
 /// mandar alertas falsas al dashboard (ADR-13, hallazgo 1). Con IPv6
 /// desactivado, que es el valor por defecto de ZeroMQ, el `connect` a
 /// `localhost` de VORTEX se resuelve a `127.0.0.1` y llega igual. La API HTTP
-/// es distinta: tiene que verse desde los puestos del dashboard y sigue
-/// escuchando en todas las interfaces (ver `HTTP_ADDR` en `main.rs`).
+/// sigue el mismo criterio: escucha en `127.0.0.1:8080` por defecto, y solo
+/// atiende a otros equipos si se configura `PULSE_HTTP_ADDR` (ver `main.rs`).
 pub const VORTEX_EVENTS_BIND_ADDR: &str = "tcp://127.0.0.1:5558";
 
 /// Debe coincidir con `vortex::network::TELEMETRY_PUSH_ADDR` (puerto 5560).
@@ -276,11 +276,22 @@ mod tests {
     use super::*;
     use common::messages::CloseReason;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
 
+    /// Los tests corren en paralelo y comparten el pid. Sin este contador,
+    /// todos los que piden el mismo fixture escribirian el mismo `zones.toml`,
+    /// y `fs::write` lo vacia antes de escribirlo: un test que lo lee en ese
+    /// momento no encuentra la zona. Es el mismo patron que
+    /// `unique_test_dir` de `tests/api.rs`.
+    static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    /// Un `zones.toml` con `contents`, en un directorio propio de esta
+    /// llamada.
     fn zones_file(name: &str, contents: &str) -> PathBuf {
+        let n = TEST_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
-            "pulse_zmq_receiver_test_{name}_{}",
+            "pulse_zmq_receiver_test_{name}_{}_{n}",
             std::process::id()
         ));
         let _ = fs::create_dir_all(&dir);
@@ -357,6 +368,19 @@ mod tests {
             .collect();
         keys.sort_unstable();
         keys
+    }
+
+    #[test]
+    fn each_zones_file_gets_its_own_path_even_with_the_same_name() {
+        let first = zones_file("mismo_nombre", "zones = []\n");
+        let second = zones_file("mismo_nombre", "# otro contenido\nzones = []\n");
+
+        assert_ne!(first, second);
+        assert_eq!(
+            fs::read_to_string(&first).expect("leer el primero"),
+            "zones = []\n",
+            "escribir el segundo no toca el primero"
+        );
     }
 
     #[test]
