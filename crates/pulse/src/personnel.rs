@@ -23,10 +23,13 @@
 //! El cuerpo del `503` solo dice que el padron no esta disponible. La ruta del
 //! archivo y el motivo van al `warn!` del servidor, que lee quien instala.
 //!
-//! **Ningun nombre, legajo ni rol del archivo va a un log ni a un mensaje de
-//! error.** Los errores nombran la entrada por su posicion o por su `id`. Por
-//! eso un error de sintaxis TOML se informa solo con su linea: el mensaje de
-//! `toml` cita la linea del archivo, y a veces el valor.
+//! **Ningun texto del archivo va a un log ni a un mensaje de error**: ni
+//! nombres, legajos o roles, ni `id`, ni claves. Cualquiera de ellos puede ser
+//! un nombre (un padron armado pegando `"Nombre Apellido" = "1234"` desde una
+//! planilla tiene nombres como claves). Los errores nombran la entrada solo
+//! por su posicion ("people, entrada 3"). Por eso un error de sintaxis TOML
+//! se informa solo con su linea: el mensaje de `toml` cita la linea del
+//! archivo, y a veces el valor.
 //!
 //! Limitacion: no hay autenticacion de operadores. Quien firma elige su
 //! nombre de la lista, sin contrasena.
@@ -158,8 +161,8 @@ fn check_permissions(path: &Path, warning: &PermissionWarning) {
     }
 }
 
-/// Valida el contenido de un padron. Los errores no citan ningun valor del
-/// archivo salvo los `id` (ver el encabezado del modulo).
+/// Valida el contenido de un padron. Los errores no citan ningun texto del
+/// archivo (ver el encabezado del modulo).
 pub fn parse_roster(contents: &str) -> Result<Roster, String> {
     let root = toml::Value::from_str(contents).map_err(|err| match err.span() {
         Some(span) => format!(
@@ -171,13 +174,12 @@ pub fn parse_roster(contents: &str) -> Result<Roster, String> {
     let root = root
         .as_table()
         .ok_or_else(|| "no es una tabla TOML".to_string())?;
-    known_keys(root, ROOT_KEYS, "en la raiz")?;
+    known_keys(root, ROOT_KEYS, "la raiz")?;
 
     let mut roster = Roster::default();
     for (n, entry) in entries(root, "operators")?.into_iter().enumerate() {
         let position = format!("operators, entrada {}", n + 1);
         let id = required(entry, &position, "id")?;
-        let position = format!("{position} (id '{id}')");
         known_keys(entry, OPERATOR_KEYS, &position)?;
         roster.operators.push(Operator {
             name: required(entry, &position, "name")?,
@@ -188,7 +190,6 @@ pub fn parse_roster(contents: &str) -> Result<Roster, String> {
     for (n, entry) in entries(root, "people")?.into_iter().enumerate() {
         let position = format!("people, entrada {}", n + 1);
         let id = required(entry, &position, "id")?;
-        let position = format!("{position} (id '{id}')");
         known_keys(entry, PERSON_KEYS, &position)?;
         roster.people.push(Person {
             name: required(entry, &position, "name")?,
@@ -204,16 +205,17 @@ pub fn parse_roster(contents: &str) -> Result<Roster, String> {
     Ok(roster)
 }
 
-/// Una clave que no esta en `allowed` invalida el padron. El error nombra la
-/// clave, que no es un dato personal, y no su valor.
+/// Una clave que no esta en `allowed` invalida el padron. El error dice donde
+/// esta y cuales son las validas, pero no cita la clave: tambien es texto del
+/// archivo, y puede ser un nombre.
 fn known_keys(table: &toml::Table, allowed: &[&str], position: &str) -> Result<(), String> {
-    match table.keys().find(|key| !allowed.contains(&key.as_str())) {
-        Some(key) => Err(format!(
-            "{position}: la clave '{key}' no es del padron (se esperaba una de: {})",
-            allowed.join(", ")
-        )),
-        None => Ok(()),
+    if table.keys().all(|key| allowed.contains(&key.as_str())) {
+        return Ok(());
     }
+    Err(format!(
+        "clave desconocida en {position} (las validas son: {})",
+        allowed.join(", ")
+    ))
 }
 
 /// Numero de linea (desde 1) del byte `offset` de `contents`.
@@ -275,7 +277,7 @@ fn unique_ids<'a>(list: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), 
     for (n, id) in ids.enumerate() {
         if let Some(first) = seen.insert(id, n + 1) {
             return Err(format!(
-                "{list}: el id '{id}' esta repetido en las entradas {first} y {}",
+                "{list}: las entradas {first} y {} tienen el mismo id",
                 n + 1
             ));
         }
@@ -543,11 +545,11 @@ mod tests {
         for (contents, expected) in [
             (
                 "[[people]]\nid = \"p-1\"\nname = \"A\"\n[[people]]\nid = \"p-1\"\nname = \"B\"\n",
-                "people: el id 'p-1' esta repetido en las entradas 1 y 2",
+                "people: las entradas 1 y 2 tienen el mismo id",
             ),
             (
                 "[[operators]]\nid = \"op-1\"\nname = \"  \"\n",
-                "operators, entrada 1 (id 'op-1'): 'name' esta vacio",
+                "operators, entrada 1: 'name' esta vacio",
             ),
             (
                 "[[people]]\nname = \"A\"\n",
@@ -718,25 +720,20 @@ mod tests {
     fn an_unknown_key_at_the_root_or_in_an_entry_invalidates_the_roster() {
         assert_eq!(
             parse_roster("[[personas]]\nid = \"p-1\"\nname = \"A\"\n"),
-            Err(
-                "en la raiz: la clave 'personas' no es del padron (se esperaba una de: \
-                 operators, people)"
-                    .to_string()
-            )
+            Err("clave desconocida en la raiz (las validas son: operators, people)".to_string())
         );
         assert_eq!(
             parse_roster("[[people]]\nid = \"p-1\"\nname = \"A\"\nlegajo = \"1\"\n"),
             Err(
-                "people, entrada 1 (id 'p-1'): la clave 'legajo' no es del padron (se \
-                 esperaba una de: id, name, badge, role, area)"
+                "clave desconocida en people, entrada 1 (las validas son: id, name, badge, \
+                 role, area)"
                     .to_string()
             )
         );
         assert_eq!(
             parse_roster("[[operators]]\nid = \"op-1\"\nname = \"A\"\narea = \"x\"\n"),
             Err(
-                "operators, entrada 1 (id 'op-1'): la clave 'area' no es del padron (se \
-                 esperaba una de: id, name, role)"
+                "clave desconocida en operators, entrada 1 (las validas son: id, name, role)"
                     .to_string()
             ),
             "un operador no tiene area"
@@ -846,6 +843,62 @@ mod tests {
                 logs.contains(file_name),
                 "la ruta va al log del servidor: {logs}"
             );
+        }
+    }
+
+    // ── VORTEX-66: ningun texto del archivo en errores ni logs ───────────
+
+    const SECRET_NAME: &str = "Nombre Secreto Perez";
+
+    #[test]
+    fn an_unknown_key_that_looks_like_a_name_never_reaches_the_error_or_the_log() {
+        let cases = [
+            // Pegado de una planilla: el nombre quedo como clave, en la raiz.
+            format!("\"{SECRET_NAME}\" = \"1234\"\n[[people]]\nid = \"p-1\"\nname = \"A\"\n"),
+            // El nombre como clave dentro de una entrada.
+            format!("[[people]]\nid = \"p-1\"\nname = \"A\"\n\"{SECRET_NAME}\" = \"1234\"\n"),
+            // Y dentro de un operador.
+            format!("[[operators]]\nid = \"op-1\"\nname = \"A\"\n\"{SECRET_NAME}\" = \"x\"\n"),
+        ];
+        for (n, contents) in cases.iter().enumerate() {
+            let error = parse_roster(contents).expect_err("clave desconocida");
+            assert!(
+                error.starts_with("clave desconocida en "),
+                "caso {n}: {error}"
+            );
+
+            let path = temp_file(&format!("clave_nombre_{n}.toml"), contents);
+            let ((status, body), logs) = capture_logs(|| operators_response(&path));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(logs.contains("clave desconocida"), "caso {n}: {logs}");
+            for text in [error.as_str(), &body.to_string(), logs.as_str()] {
+                assert!(!text.contains(SECRET_NAME), "caso {n}: {text}");
+                assert!(!text.contains("Secreto"), "caso {n}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_id_that_looks_like_a_name_never_reaches_the_error_or_the_log() {
+        let cases = [
+            // Repetido.
+            format!(
+                "[[people]]\nid = \"{SECRET_NAME}\"\nname = \"A\"\n\
+                 [[people]]\nid = \"{SECRET_NAME}\"\nname = \"B\"\n"
+            ),
+            // Con un error en otro campo de la misma entrada.
+            format!("[[operators]]\nid = \"{SECRET_NAME}\"\nname = \"\"\n"),
+            format!("[[people]]\nid = \"{SECRET_NAME}\"\nname = \"A\"\nbadge = 7\n"),
+        ];
+        for (n, contents) in cases.iter().enumerate() {
+            let path = temp_file(&format!("id_nombre_{n}.toml"), contents);
+            let ((status, _), logs) = capture_logs(|| operators_response(&path));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            let error = parse_roster(contents).expect_err("padron invalido");
+            for text in [error.as_str(), logs.as_str()] {
+                assert!(!text.contains(SECRET_NAME), "caso {n}: {text}");
+                assert!(!text.contains("Secreto"), "caso {n}: {text}");
+            }
         }
     }
 }

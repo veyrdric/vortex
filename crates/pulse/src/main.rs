@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use pulse::cameras::load_homography;
@@ -5,8 +6,57 @@ use pulse::personnel::{self, DEFAULT_PERSONNEL_PATH, PERSONNEL_FILE_ENV};
 use pulse::state::AppState;
 use pulse::zmq_receiver;
 
-/// Direccion HTTP donde PULSE expone su API REST + WebSocket.
-const HTTP_ADDR: &str = "0.0.0.0:8080";
+/// Direccion HTTP donde PULSE expone su API REST + WebSocket si
+/// `HTTP_ADDR_ENV` no esta definida: solo la propia MiniPC.
+///
+/// La API no tiene autenticacion: sirve el padron de personal (VORTEX-33) y
+/// deja cambiar reglas y zonas. El dashboard se abre en la misma MiniPC y le
+/// habla a PULSE a traves del proxy de Vite, asi que alcanza con loopback
+/// (ADR-13, punto 3). Es el mismo criterio que los sockets de ZeroMQ
+/// (VORTEX-47): solo local, salvo decision explicita.
+const DEFAULT_HTTP_ADDR: &str = "127.0.0.1:8080";
+
+/// Variable de entorno para escuchar en otra direccion, por ejemplo
+/// `0.0.0.0:8080` para atender a otros equipos de la red.
+const HTTP_ADDR_ENV: &str = "PULSE_HTTP_ADDR";
+
+/// Donde escucha la API HTTP, ya validado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HttpAddr {
+    addr: SocketAddr,
+    /// `true` si solo la propia maquina puede conectarse (loopback).
+    local_only: bool,
+}
+
+/// Interpreta el valor de `PULSE_HTTP_ADDR` (`None` si no esta definida).
+///
+/// Tiene que ser una IP con puerto (`127.0.0.1:8080`, `[::1]:8080`,
+/// `0.0.0.0:8080`). Un nombre como `localhost`, o un puerto solo, es un error:
+/// un nombre puede resolverse a mas de una direccion, y aca tiene que quedar
+/// claro en cual se escucha.
+fn http_addr(value: Option<&str>) -> Result<HttpAddr, String> {
+    let raw = value.unwrap_or(DEFAULT_HTTP_ADDR);
+    let addr: SocketAddr = raw.parse().map_err(|_| {
+        format!(
+            "{HTTP_ADDR_ENV}={raw:?} no es una direccion valida: tiene que ser una IP con \
+             puerto, por ejemplo {DEFAULT_HTTP_ADDR} (solo esta maquina) o 0.0.0.0:8080 \
+             (toda la red). Un nombre como localhost no sirve"
+        )
+    })?;
+    Ok(HttpAddr {
+        addr,
+        local_only: addr.ip().is_loopback(),
+    })
+}
+
+/// `http_addr` con el valor de la variable de entorno.
+fn http_addr_from_env() -> Result<HttpAddr, String> {
+    match std::env::var(HTTP_ADDR_ENV) {
+        Ok(value) => http_addr(Some(&value)),
+        Err(std::env::VarError::NotPresent) => http_addr(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{HTTP_ADDR_ENV} no es texto")),
+    }
+}
 
 /// Debe coincidir con `camera_id` en `config/cameras.toml`.
 const CAMERA_ID: &str = "cam_industrial_01";
@@ -33,6 +83,25 @@ fn allowed_origins_from_env() -> Vec<String> {
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt::init();
+
+    // Antes que nada: con una direccion invalida, PULSE no arranca ni ocupa
+    // los puertos de ZeroMQ.
+    let http = match http_addr_from_env() {
+        Ok(http) => http,
+        Err(err) => {
+            tracing::error!(error = %err, "PULSE no arranca");
+            std::process::exit(1);
+        }
+    };
+    if !http.local_only {
+        tracing::warn!(
+            addr = %http.addr,
+            "la API de PULSE queda abierta a la red sin autenticacion: cualquier equipo \
+             que llegue a esta direccion puede leer el padron de personal y cambiar \
+             reglas y zonas (ADR-13). Para atender solo a esta maquina, sacar \
+             PULSE_HTTP_ADDR o usar 127.0.0.1"
+        );
+    }
 
     let config_dir = Path::new("config");
     let zones_path = config_dir.join("zones.toml");
@@ -118,16 +187,66 @@ async fn main() {
         }
     };
 
-    let listener = match tokio::net::TcpListener::bind(HTTP_ADDR).await {
+    let listener = match tokio::net::TcpListener::bind(http.addr).await {
         Ok(listener) => listener,
         Err(err) => {
-            tracing::error!(error = %err, addr = HTTP_ADDR, "no se pudo bindear el servidor HTTP de PULSE");
+            tracing::error!(error = %err, addr = %http.addr, "no se pudo bindear el servidor HTTP de PULSE");
             std::process::exit(1);
         }
     };
 
-    tracing::info!(addr = HTTP_ADDR, "PULSE iniciado");
+    tracing::info!(addr = %http.addr, solo_local = http.local_only, "PULSE iniciado");
     if let Err(err) = axum::serve(listener, app).await {
         tracing::error!(error = %err, "error en el servidor HTTP de PULSE");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_is_loopback_port_8080() {
+        let http = http_addr(None).expect("el valor por defecto es valido");
+        assert_eq!(
+            http.addr,
+            "127.0.0.1:8080".parse::<SocketAddr>().expect("addr")
+        );
+        assert!(http.local_only);
+    }
+
+    #[test]
+    fn addresses_other_machines_can_reach_are_not_local() {
+        for value in ["0.0.0.0:8080", "192.168.1.10:8080", "[::]:8080"] {
+            let http = http_addr(Some(value)).expect("direccion valida");
+            assert!(!http.local_only, "{value}");
+        }
+    }
+
+    #[test]
+    fn loopback_addresses_are_local() {
+        for value in ["127.0.0.1:9000", "[::1]:8080", "127.0.0.2:8080"] {
+            let http = http_addr(Some(value)).expect("direccion valida");
+            assert!(http.local_only, "{value}");
+        }
+    }
+
+    #[test]
+    fn names_bare_ports_and_empty_values_are_invalid() {
+        for value in [
+            "localhost",
+            "localhost:8080",
+            "8080",
+            "",
+            "127.0.0.1",
+            "0.0.0.0:http",
+        ] {
+            let err = http_addr(Some(value)).expect_err("tiene que ser invalido");
+            assert!(err.contains(HTTP_ADDR_ENV), "{value}: {err}");
+            assert!(
+                err.contains("127.0.0.1:8080"),
+                "{value}: dice como arreglarlo: {err}"
+            );
+        }
     }
 }
