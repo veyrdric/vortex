@@ -424,3 +424,43 @@ fn a_password_with_an_encoded_hash_records_and_never_shows_it() {
     }
     clean_up(&dir);
 }
+
+/// Las formas de `Cl#ave2024x` que no pueden aparecer en ningun log.
+const OTHER_SCHEME_PASSWORD_PIECES: &[&str] = &["Cl#", "ave2024x", "%23ave", "l#a"];
+
+/// Arranca el grabador con `input` y comprueba que no arranca, que nombra la
+/// fuente por su posicion y que la clave no aparece en el log.
+fn assert_rejected_without_password(name: &str, input: &str, reason: &str) {
+    let dir = work_dir(name);
+    configure(&dir, input, 0o600);
+
+    let output = wait_with_limit(spawn_recorder(&dir), Duration::from_secs(10));
+    let logs = text(&output);
+
+    assert_eq!(output.status.code(), Some(1), "{logs}");
+    assert!(logs.contains("sources, entrada 1"), "{logs}");
+    assert!(logs.contains(reason), "dice que esta mal: {logs}");
+    for piece in OTHER_SCHEME_PASSWORD_PIECES {
+        assert!(!logs.contains(piece), "aparece '{piece}':\n{logs}");
+    }
+    assert!(!dir.join("segments").exists(), "no lanza nada");
+    clean_up(&dir);
+}
+
+#[test]
+fn a_source_with_a_leading_space_stops_the_recorder_without_showing_the_password() {
+    assert_rejected_without_password(
+        "espacio_delante",
+        " rtsp://admin:Cl#ave2024x@127.0.0.1:1/cam",
+        "espacios al principio o al final",
+    );
+}
+
+#[test]
+fn an_http_source_stops_the_recorder_without_showing_the_password() {
+    assert_rejected_without_password(
+        "esquema_http",
+        "http://admin:Cl#ave2024x@127.0.0.1:1/cam",
+        "esquema que el grabador no usa",
+    );
+}

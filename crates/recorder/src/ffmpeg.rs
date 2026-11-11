@@ -57,18 +57,28 @@ pub fn ffmpeg_args(input: &str, segments_dir: &Path) -> Vec<OsString> {
     args
 }
 
-/// La parte de usuario y contrasena de una fuente RTSP: todo lo que esta
-/// entre `://` y la **ultima** `@` de la `input`, sin interpretar la URL.
-/// `None` si la fuente no es de red o no lleva credenciales.
+/// `true` si la `input` es una URL (tiene `://`) de un esquema que no es
+/// `rtsp` ni `rtsps`. El grabador la trataria como archivo: no la puede
+/// grabar, y `ffmpeg` imprimiria la URL entera en cada relanzamiento.
+pub fn has_unsupported_scheme(input: &str) -> bool {
+    input.split_once("://").is_some_and(|(scheme, _)| {
+        !scheme.eq_ignore_ascii_case("rtsp") && !scheme.eq_ignore_ascii_case("rtsps")
+    })
+}
+
+/// La parte de usuario y contrasena de una URL: todo lo que esta entre la
+/// primera `://` y la **ultima** `@` de la `input`, sin interpretar la URL.
+/// `None` si la `input` no tiene `://` o no lleva credenciales.
 ///
 /// Se toma la ultima `@` y no se busca donde termina la "autoridad" de la URL
 /// porque una contrasena puede tener `@`, `/`, `?` o `#` sin codificar, y
 /// cualquier interpretacion de la URL la cortaria antes y dejaria la
 /// contrasena a la vista.
+///
+/// Se buscan en cualquier esquema, no solo en `rtsp` y `rtsps`: la
+/// validacion del archivo de fuentes rechaza los demas, pero si una URL asi
+/// llegara a `ffmpeg` por otro camino, la contrasena igual se tapa.
 pub fn credentials(input: &str) -> Option<&str> {
-    if !is_network_source(input) {
-        return None;
-    }
     let start = input.find("://")? + 3;
     let at = input.rfind('@')?;
     (at > start).then(|| &input[start..at])
@@ -447,6 +457,57 @@ mod tests {
             "sin credenciales"
         );
         assert!(!has_unusable_credentials("/videos/a#b?.mp4"), "un archivo");
+    }
+
+    // ── Correccion 3 del 11-11: otros esquemas y espacios ─────────────────
+
+    #[test]
+    fn only_urls_of_other_schemes_are_unsupported() {
+        for input in [
+            "http://admin:Cl#ave2024x@127.0.0.1:1/cam",
+            "HTTPS://h/x",
+            "file:///videos/9.mp4",
+            " rtsp://h/x",
+            "rtmp://h/x",
+        ] {
+            assert!(has_unsupported_scheme(input), "{input:?}");
+        }
+        for input in [
+            "rtsp://h/x",
+            "RTSP://h/x",
+            "rtsps://h/x",
+            "RtSpS://h/x",
+            "/videos/9.mp4",
+            "videos/rtsp.mp4",
+        ] {
+            assert!(!has_unsupported_scheme(input), "{input:?}");
+        }
+    }
+
+    #[test]
+    fn credentials_of_any_scheme_are_hidden() {
+        for input in [
+            "http://admin:Cl#ave2024x@127.0.0.1:1/cam",
+            " rtsp://admin:Cl#ave2024x@127.0.0.1:1/cam",
+            "rtmp://admin:Cl%23ave2024x@127.0.0.1:1/cam",
+        ] {
+            assert!(credentials(input).is_some(), "{input:?}");
+            let secrets = secrets_of(input);
+            for line in [
+                format!("Error opening input file {input}."),
+                format!("{input}: Invalid data found when processing input"),
+                "auth failed for Cl#ave2024x / Cl%23ave2024x".to_string(),
+            ] {
+                let masked = redact(&line, &secrets);
+                for piece in ["Cl#", "ave2024x", "%23ave", "admin"] {
+                    assert!(
+                        !masked.contains(piece),
+                        "{input:?}: queda '{piece}' en {masked:?}"
+                    );
+                }
+                assert!(masked.contains("***"), "{masked}");
+            }
+        }
     }
 
     #[test]

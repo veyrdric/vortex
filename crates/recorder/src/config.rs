@@ -22,7 +22,7 @@ use std::str::FromStr;
 
 use common::private_file::{PrivateFileError, read_private_file};
 
-use crate::ffmpeg::has_unusable_credentials;
+use crate::ffmpeg::{has_unsupported_scheme, has_unusable_credentials};
 
 /// Ruta de `cameras.toml`, relativa al directorio de trabajo.
 pub const CAMERAS_PATH: &str = "config/cameras.toml";
@@ -128,6 +128,21 @@ pub fn parse_sources(contents: &str) -> Result<Vec<Source>, String> {
             Some(toml::Value::String(input)) => input.clone(),
             Some(_) => return Err(format!("{position}: 'input' tiene que ser texto")),
         };
+        // No se recortan los espacios: un archivo mal escrito se corrige, no
+        // se adivina. Con un espacio delante, la URL no empieza con `rtsp://`
+        // y se trataria como archivo.
+        if input.starts_with(char::is_whitespace) || input.ends_with(char::is_whitespace) {
+            return Err(format!(
+                "{position}: 'input' tiene espacios al principio o al final. Sacalos del \
+                 archivo: el grabador no los recorta"
+            ));
+        }
+        if has_unsupported_scheme(&input) {
+            return Err(format!(
+                "{position}: 'input' es una URL de un esquema que el grabador no usa. Tiene \
+                 que ser una URL rtsp:// o rtsps://, o la ruta de un archivo de video"
+            ));
+        }
         if has_unusable_credentials(&input) {
             return Err(format!(
                 "{position}: la parte de usuario y contrasena de la URL tiene '/', '?' o '#' \
@@ -497,6 +512,54 @@ mod tests {
             let sources =
                 parse_sources(&contents).unwrap_or_else(|err| panic!("{password}: {err}"));
             assert_eq!(sources.len(), 1, "{password}");
+        }
+    }
+
+    #[test]
+    fn an_input_with_surrounding_spaces_or_another_scheme_stops_the_recorder() {
+        let spaces = "sources, entrada 2: 'input' tiene espacios al principio o al final. \
+                      Sacalos del archivo: el grabador no los recorta";
+        let scheme = "sources, entrada 2: 'input' es una URL de un esquema que el grabador \
+                      no usa. Tiene que ser una URL rtsp:// o rtsps://, o la ruta de un \
+                      archivo de video";
+        let cases = [
+            (" rtsp://admin:Cl#ave2024x@127.0.0.1:1/cam", spaces),
+            ("rtsp://admin:Cl#ave2024x@127.0.0.1:1/cam ", spaces),
+            ("\\trtsp://admin:Cl%23ave2024x@127.0.0.1:1/cam", spaces),
+            (" /videos/9.mp4", spaces),
+            ("http://admin:Cl#ave2024x@127.0.0.1:1/cam", scheme),
+            ("HTTP://admin:Cl%23ave2024x@127.0.0.1:1/cam", scheme),
+            ("file:///videos/9.mp4", scheme),
+            ("rtmp://127.0.0.1:1/cam", scheme),
+        ];
+        for (n, (input, expected)) in cases.into_iter().enumerate() {
+            let contents = format!(
+                "[[sources]]\ncamera_id = \"cam_a\"\ninput = \"/a.mp4\"\n\
+                 [[sources]]\ncamera_id = \"cam_b\"\ninput = \"{input}\"\n"
+            );
+            let err = parse_sources(&contents).expect_err("no arranca");
+            assert_eq!(err, expected, "{input:?}");
+            let path = sources_file(&format!("esquema_o_espacios_{n}.toml"), &contents, 0o600);
+            let err = read_sources(&path).expect_err("no arranca");
+            for piece in ["Cl#", "ave2024x", "%23ave", "admin", "127.0.0.1", "9.mp4"] {
+                assert!(!err.contains(piece), "{input:?}: {err}");
+            }
+        }
+    }
+
+    #[test]
+    fn rtsp_and_rtsps_in_any_case_and_file_paths_are_accepted() {
+        for input in [
+            "rtsp://admin:Cl%23ave2024x@127.0.0.1:1/cam",
+            "RTSP://127.0.0.1:1/cam",
+            "rtsps://admin:Cl%23ave2024x@127.0.0.1:1/cam",
+            "RtSpS://127.0.0.1:1/cam",
+            "/videos/9.mp4",
+            "videos/con espacio.mp4",
+        ] {
+            let contents = format!("[[sources]]\ncamera_id = \"cam_a\"\ninput = \"{input}\"\n");
+            let sources = parse_sources(&contents).unwrap_or_else(|err| panic!("{input:?}: {err}"));
+            assert_eq!(sources[0].input, input);
         }
     }
 
