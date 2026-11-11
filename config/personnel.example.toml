@@ -16,7 +16,12 @@
 #   - `id` y `name` son obligatorios y no pueden estar vacios.
 #   - `id` no se repite dentro de [[operators]] ni dentro de [[people]].
 #   - `role`, `badge` (legajo) y `area` son opcionales, siempre entre comillas.
+#     Un operador no lleva `badge` ni `area`.
+#   - No se aceptan otras claves, ni en la raiz ni en una entrada: un
+#     [[personas]] o un `legajo` invalidan el archivo.
 #   - Un error en cualquier entrada invalida el archivo entero.
+#   - Si falta [[operators]] o [[people]], o esta vacia, ese recurso responde
+#     503: /operators o /people.
 
 # Quienes operan el tablero y firman la atencion de una alerta.
 [[operators]]

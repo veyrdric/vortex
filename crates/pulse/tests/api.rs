@@ -487,20 +487,51 @@ async fn a_missing_or_invalid_roster_is_503_and_never_an_empty_list() {
         "[[people]]\nid = \"p-1\"\nname = \"A\"\n[[people]]\nid = \"p-1\"\nname = \"B\"\n",
     );
     let empty_name = personnel_file("[[operators]]\nid = \"op-1\"\nname = \"\"\n");
+    let empty_file = personnel_file("");
+    let misspelled = personnel_file(
+        "[[operators]]\nid = \"op-1\"\nname = \"Uno\"\n[[personas]]\nid = \"p-1\"\nname = \"A\"\n",
+    );
 
     for (case, path) in [
         ("sin archivo", missing),
         ("id repetido", duplicated),
         ("name vacio", empty_name),
+        ("archivo vacio", empty_file),
+        ("[[personas]] en vez de [[people]]", misspelled),
     ] {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("nombre de archivo")
+            .to_string();
         let addr = spawn_with_personnel(path).await;
         for resource in ["operators", "people", "people?q=x"] {
             let (status, body) = get_json(format!("http://{addr}/{resource}")).await;
             assert_eq!(status, 503, "{case}, /{resource}: {body}");
             assert!(!body.is_array(), "{case}, /{resource}: {body}");
-            assert!(body["error"].is_string(), "{case}, /{resource}: {body}");
+            assert_eq!(
+                body,
+                serde_json::json!({ "error": pulse::personnel::UNAVAILABLE_MESSAGE }),
+                "{case}, /{resource}: el cuerpo no dice la ruta ni el motivo"
+            );
+            assert!(!body.to_string().contains(&file_name), "{case}: {body}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_roster_with_operators_and_no_people_serves_only_operators() {
+    let addr = spawn_with_personnel(personnel_file(
+        "[[operators]]\nid = \"op-1\"\nname = \"Operador Uno\"\n",
+    ))
+    .await;
+
+    let (status, operators) = get_json(format!("http://{addr}/operators")).await;
+    assert_eq!(status, 200);
+    assert_eq!(operators.as_array().expect("lista").len(), 1);
+
+    let (status, body) = get_json(format!("http://{addr}/people?q=uno")).await;
+    assert_eq!(status, 503, "sin [[people]] no hay a quien buscar: {body}");
 }
 
 #[tokio::test]

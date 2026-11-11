@@ -52,6 +52,20 @@ async fn main() {
     let personnel_path = std::env::var_os(PERSONNEL_FILE_ENV)
         .map_or_else(|| PathBuf::from(DEFAULT_PERSONNEL_PATH), PathBuf::from);
     match personnel::load_roster(&personnel_path) {
+        Ok(roster) if roster.operators.is_empty() || roster.people.is_empty() => {
+            for (list, resource, count) in [
+                ("operators", "/operators", roster.operators.len()),
+                ("people", "/people", roster.people.len()),
+            ] {
+                if count == 0 {
+                    tracing::warn!(
+                        padron = %personnel_path.display(),
+                        "el padron no tiene [[{list}]], o la tiene vacia: {resource} \
+                         responde 503 hasta que se complete"
+                    );
+                }
+            }
+        }
         Ok(roster) => tracing::info!(
             padron = %personnel_path.display(),
             operadores = roster.operators.len(),

@@ -16,7 +16,12 @@
 //! Sin archivo, o con un archivo invalido, la respuesta es `503` con
 //! `{"error": ...}` y no una lista vacia: para el dashboard, "nadie coincide"
 //! y "no hay padron" son cosas distintas. Un archivo invalido se rechaza
-//! entero.
+//! entero, y una clave que no es del padron, en la raiz o en una entrada, lo
+//! invalida: asi `[[personas]]` en lugar de `[[people]]` no pasa por un padron
+//! vacio. Cada recurso responde `503` tambien si su lista falta o esta vacia.
+//!
+//! El cuerpo del `503` solo dice que el padron no esta disponible. La ruta del
+//! archivo y el motivo van al `warn!` del servidor, que lee quien instala.
 //!
 //! **Ningun nombre, legajo ni rol del archivo va a un log ni a un mensaje de
 //! error.** Los errores nombran la entrada por su posicion o por su `id`. Por
@@ -50,6 +55,15 @@ pub const PERSONNEL_FILE_ENV: &str = "PULSE_PERSONNEL_FILE";
 /// numero, y cuantas como mucho.
 pub const DEFAULT_LIMIT: usize = 5;
 pub const MAX_LIMIT: usize = 50;
+
+/// Las claves que puede tener el padron, en la raiz y en cada entrada.
+const ROOT_KEYS: &[&str] = &["operators", "people"];
+const OPERATOR_KEYS: &[&str] = &["id", "name", "role"];
+const PERSON_KEYS: &[&str] = &["id", "name", "badge", "role", "area"];
+
+/// Lo unico que dice el cuerpo de un `503`.
+pub const UNAVAILABLE_MESSAGE: &str =
+    "el padron no esta disponible; el motivo esta en el registro de PULSE";
 
 /// Quien opera el tablero y puede firmar la atencion de una alerta.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -157,12 +171,14 @@ pub fn parse_roster(contents: &str) -> Result<Roster, String> {
     let root = root
         .as_table()
         .ok_or_else(|| "no es una tabla TOML".to_string())?;
+    known_keys(root, ROOT_KEYS, "en la raiz")?;
 
     let mut roster = Roster::default();
     for (n, entry) in entries(root, "operators")?.into_iter().enumerate() {
         let position = format!("operators, entrada {}", n + 1);
         let id = required(entry, &position, "id")?;
         let position = format!("{position} (id '{id}')");
+        known_keys(entry, OPERATOR_KEYS, &position)?;
         roster.operators.push(Operator {
             name: required(entry, &position, "name")?,
             role: optional(entry, &position, "role")?,
@@ -173,6 +189,7 @@ pub fn parse_roster(contents: &str) -> Result<Roster, String> {
         let position = format!("people, entrada {}", n + 1);
         let id = required(entry, &position, "id")?;
         let position = format!("{position} (id '{id}')");
+        known_keys(entry, PERSON_KEYS, &position)?;
         roster.people.push(Person {
             name: required(entry, &position, "name")?,
             badge: optional(entry, &position, "badge")?,
@@ -185,6 +202,18 @@ pub fn parse_roster(contents: &str) -> Result<Roster, String> {
     unique_ids("operators", roster.operators.iter().map(|o| o.id.as_str()))?;
     unique_ids("people", roster.people.iter().map(|p| p.id.as_str()))?;
     Ok(roster)
+}
+
+/// Una clave que no esta en `allowed` invalida el padron. El error nombra la
+/// clave, que no es un dato personal, y no su valor.
+fn known_keys(table: &toml::Table, allowed: &[&str], position: &str) -> Result<(), String> {
+    match table.keys().find(|key| !allowed.contains(&key.as_str())) {
+        Some(key) => Err(format!(
+            "{position}: la clave '{key}' no es del padron (se esperaba una de: {})",
+            allowed.join(", ")
+        )),
+        None => Ok(()),
+    }
 }
 
 /// Numero de linea (desde 1) del byte `offset` de `contents`.
@@ -255,9 +284,15 @@ fn unique_ids<'a>(list: &str, ids: impl Iterator<Item = &'a str>) -> Result<(), 
 }
 
 /// Minusculas y sin tildes, para comparar: "Núñez" queda "nunez".
+///
+/// Cubre las dos formas en que puede venir una letra con tilde: precompuesta
+/// (NFC, "ú" es un solo caracter) o descompuesta (NFD, "u" seguida de la
+/// tilde como marca combinable, U+0300 a U+036F). Las marcas se descartan, y
+/// las letras precompuestas se cambian por su base.
 fn fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)
+        .filter(|c| !('\u{0300}'..='\u{036F}').contains(c))
         .map(|c| match c {
             'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
             'é' | 'è' | 'ë' | 'ê' => 'e',
@@ -318,16 +353,29 @@ fn person_json(p: &Person) -> Value {
     })
 }
 
-/// `503` con el motivo. El motivo no lleva datos personales, asi que tambien
-/// va al log.
-fn unavailable(err: String) -> (StatusCode, Value) {
-    tracing::warn!(error = %err, "padron no disponible");
-    (StatusCode::SERVICE_UNAVAILABLE, json!({ "error": err }))
+/// `503` con `UNAVAILABLE_MESSAGE`. El motivo, que puede llevar la ruta del
+/// archivo, va solo al log: no lleva datos personales, y el dashboard no
+/// tiene por que saber donde esta el padron en el servidor.
+fn unavailable(reason: String) -> (StatusCode, Value) {
+    tracing::warn!(motivo = %reason, "padron no disponible");
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        json!({ "error": UNAVAILABLE_MESSAGE }),
+    )
+}
+
+/// Motivo de un padron valido al que le falta la lista de un recurso.
+fn missing_list(path: &Path, list: &str) -> String {
+    format!(
+        "el padron {} no tiene [[{list}]], o la tiene vacia",
+        path.display()
+    )
 }
 
 /// La respuesta de `GET /operators`, sin el envoltorio de axum.
 pub fn operators_response(path: &Path) -> (StatusCode, Value) {
     match load_roster(path) {
+        Ok(roster) if roster.operators.is_empty() => unavailable(missing_list(path, "operators")),
         Ok(roster) => (
             StatusCode::OK,
             Value::Array(roster.operators.iter().map(operator_json).collect()),
@@ -339,6 +387,7 @@ pub fn operators_response(path: &Path) -> (StatusCode, Value) {
 /// La respuesta de `GET /people?q=&limit=`, sin el envoltorio de axum.
 pub fn people_response(path: &Path, query: &str, limit: usize) -> (StatusCode, Value) {
     match load_roster(path) {
+        Ok(roster) if roster.people.is_empty() => unavailable(missing_list(path, "people")),
         Ok(roster) => (
             StatusCode::OK,
             Value::Array(
@@ -550,8 +599,18 @@ mod tests {
         path
     }
 
+    /// Los tests que pasan por un `tracing::warn!` de este modulo corren de a
+    /// uno, cada uno con su subscriber (`capture_logs`). `tracing` guarda por
+    /// cada punto de log, una vez y para todo el proceso, si a algun
+    /// subscriber le interesa. Si un test en paralelo llega primero sin
+    /// subscriber, el de al lado puede capturar un log vacio.
+    static TRACING: Mutex<()> = Mutex::new(());
+
     /// Lo que se escribe con `tracing` mientras corre `f`, en este hilo.
     fn capture_logs<T>(f: impl FnOnce() -> T) -> (T, String) {
+        let _turn = TRACING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         #[derive(Clone, Default)]
         struct Buffer(Arc<Mutex<Vec<u8>>>);
 
@@ -651,5 +710,142 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("permisos");
         let (_, logs) = capture_logs(|| load_roster_with(&path, &warning));
         assert!(!logs.contains("WARN"), "con 600 no avisa: {logs}");
+    }
+
+    // ── Correcciones del 11-11 ───────────────────────────────────────────
+
+    #[test]
+    fn an_unknown_key_at_the_root_or_in_an_entry_invalidates_the_roster() {
+        assert_eq!(
+            parse_roster("[[personas]]\nid = \"p-1\"\nname = \"A\"\n"),
+            Err(
+                "en la raiz: la clave 'personas' no es del padron (se esperaba una de: \
+                 operators, people)"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_roster("[[people]]\nid = \"p-1\"\nname = \"A\"\nlegajo = \"1\"\n"),
+            Err(
+                "people, entrada 1 (id 'p-1'): la clave 'legajo' no es del padron (se \
+                 esperaba una de: id, name, badge, role, area)"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            parse_roster("[[operators]]\nid = \"op-1\"\nname = \"A\"\narea = \"x\"\n"),
+            Err(
+                "operators, entrada 1 (id 'op-1'): la clave 'area' no es del padron (se \
+                 esperaba una de: id, name, role)"
+                    .to_string()
+            ),
+            "un operador no tiene area"
+        );
+    }
+
+    #[test]
+    fn an_empty_roster_answers_503_on_both_resources() {
+        for (name, contents) in [
+            ("vacio.toml", ""),
+            ("listas_vacias.toml", "operators = []\npeople = []\n"),
+        ] {
+            let path = temp_file(name, contents);
+            let ((operators, people), logs) = capture_logs(|| {
+                (
+                    operators_response(&path).0,
+                    people_response(&path, "", DEFAULT_LIMIT).0,
+                )
+            });
+            assert_eq!(operators, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert_eq!(people, StatusCode::SERVICE_UNAVAILABLE, "{name}");
+            assert!(logs.contains("no tiene [[operators]]"), "{name}: {logs}");
+            assert!(logs.contains("no tiene [[people]]"), "{name}: {logs}");
+        }
+    }
+
+    #[test]
+    fn each_resource_is_503_only_when_its_own_list_is_missing() {
+        let only_operators = temp_file(
+            "solo_operadores.toml",
+            "[[operators]]\nid = \"op-1\"\nname = \"Operador Uno\"\n",
+        );
+        let only_people = temp_file(
+            "solo_personas.toml",
+            "[[people]]\nid = \"p-1\"\nname = \"Persona Uno\"\n",
+        );
+        let (statuses, _) = capture_logs(|| {
+            [
+                operators_response(&only_operators).0,
+                people_response(&only_operators, "", DEFAULT_LIMIT).0,
+                operators_response(&only_people).0,
+                people_response(&only_people, "", DEFAULT_LIMIT).0,
+            ]
+        });
+        assert_eq!(
+            statuses,
+            [
+                StatusCode::OK,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::SERVICE_UNAVAILABLE,
+                StatusCode::OK,
+            ]
+        );
+    }
+
+    #[test]
+    fn search_ignores_accents_written_as_combining_marks() {
+        // "Núñez" en NFD: cada tilde es un caracter aparte despues de la letra.
+        let nfd = person("p-nfd", "Nu\u{301}n\u{303}ez", "", "");
+        let nfc = person("p-nfc", "Núñez", "", "");
+        let people = vec![nfd, nfc];
+
+        let mut found = ids(&search_people(&people, "nunez", 5));
+        found.sort();
+        assert_eq!(
+            found,
+            vec!["p-nfc", "p-nfd"],
+            "q=nunez encuentra las dos formas"
+        );
+        assert_eq!(
+            ids(&search_people(&people, "Nu\u{301}n\u{303}ez", 5)).len(),
+            2,
+            "y una q en NFD tambien"
+        );
+    }
+
+    #[test]
+    fn people_are_sorted_by_name_ignoring_case_and_accents() {
+        let people = vec![
+            person("p-z", "zapata", "", ""),
+            person("p-zr", "Zapata Ruiz", "", ""),
+            person("p-b", "Báez", "", ""),
+            person("p-a", "Álvarez", "", ""),
+        ];
+        let names: Vec<&str> = search_people(&people, "", 10)
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["Álvarez", "Báez", "zapata", "Zapata Ruiz"]);
+    }
+
+    #[test]
+    fn the_503_body_never_says_where_the_roster_is() {
+        let dir = std::env::temp_dir().join(format!("pulse_personnel_test_{}", std::process::id()));
+        let missing = dir.join("padron-que-no-existe.toml");
+        let invalid = temp_file("ruta_invalido.toml", "[[personas]]\n");
+
+        for path in [&missing, &invalid] {
+            let ((status, body), logs) = capture_logs(|| operators_response(path));
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(body, json!({ "error": UNAVAILABLE_MESSAGE }));
+            let file_name = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .expect("nombre de archivo");
+            assert!(
+                logs.contains(file_name),
+                "la ruta va al log del servidor: {logs}"
+            );
+        }
     }
 }
