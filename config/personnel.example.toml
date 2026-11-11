@@ -1,0 +1,59 @@
+# Ejemplo de padron de personal y de operadores para PULSE (VORTEX-33).
+#
+# Este archivo es solo un ejemplo y todos los nombres son ficticios. El padron
+# real tiene datos personales de gente real (ADR-13): va en
+# data/personnel.toml, que no se versiona, o en la ruta que diga
+# PULSE_PERSONNEL_FILE. Nunca en config/.
+#
+#   cp config/personnel.example.toml data/personnel.toml
+#   chmod 600 data/personnel.toml
+#
+# PULSE lo relee en cada pedido: no hace falta reiniciarlo despues de
+# cambiarlo. Si el archivo falta o es invalido, /operators y /people
+# responden 503 y el dashboard deja escribir el nombre a mano.
+#
+# Reglas:
+#   - `id` y `name` son obligatorios y no pueden estar vacios.
+#   - `id` no se repite dentro de [[operators]] ni dentro de [[people]].
+#   - `role`, `badge` (legajo) y `area` son opcionales, siempre entre comillas.
+#   - Un error en cualquier entrada invalida el archivo entero.
+
+# Quienes operan el tablero y firman la atencion de una alerta.
+[[operators]]
+id = "op-01"
+name = "Operadora Ficticia Uno"
+role = "Supervisora de seguridad"
+
+[[operators]]
+id = "op-02"
+name = "Operador Ficticio Dos"
+role = "Jefe de turno"
+
+# Personal al que se le puede atribuir un incumplimiento. `badge` es el legajo.
+[[people]]
+id = "p-0001"
+name = "Lucía Ejemplo Núñez"
+badge = "0001"
+role = "Operaria"
+area = "Taller de ejemplo"
+
+[[people]]
+id = "p-0002"
+name = "Martín Ficticio Martínez"
+badge = "0002"
+role = "Soldador"
+area = "Taller de ejemplo"
+
+[[people]]
+id = "p-0003"
+name = "Ana Inventada Álvarez"
+badge = "0003"
+role = "Supervisora de turno"
+area = "Depósito de ejemplo"
+
+[[people]]
+id = "p-0004"
+name = "Bruno Supuesto Díaz"
+badge = "0004"
+role = "Operario"
+area = "Depósito de ejemplo"
