@@ -16,6 +16,24 @@ use vortex::{network, pipeline};
 async fn main() {
     tracing_subscriber::fmt::init();
 
+    // Se lee antes que todo lo demas: un valor mal escrito tiene que frenar el
+    // arranque, no dejar un motor corriendo con un modo que nadie eligio.
+    let zone_test = match pipeline::ZoneTest::from_env(std::env::var(pipeline::ZONE_TEST_ENV)) {
+        Ok(zone_test) => zone_test,
+        Err(err) => {
+            tracing::error!(error = %err, "modo de prueba de zona invalido");
+            std::process::exit(1);
+        }
+    };
+    tracing::info!(
+        modo = zone_test.as_str(),
+        "prueba de zona: {}",
+        match zone_test {
+            pipeline::ZoneTest::Box => "la caja entera de la deteccion",
+            pipeline::ZoneTest::Footprint => "la huella de los pies sobre el piso",
+        }
+    );
+
     let config_dir = Path::new("config");
     let rules_path = config_dir.join("rules.toml");
     let zones_path = config_dir.join("zones.toml");
@@ -45,6 +63,23 @@ async fn main() {
             tracing::error!(error = %err, "calibracion de camara invalida");
             std::process::exit(1);
         }
+    };
+
+    // `box` proyecta tambien las esquinas de arriba de la caja, que con
+    // perspectiva caen metros mas alla de la persona (el defecto que corrigio
+    // VORTEX-22). Con la escala fija de hoy no pasa; el aviso es para cuando
+    // VORTEX-24 cargue una calibracion real y nadie cambie el modo.
+    if zone_test == pipeline::ZoneTest::Box && pipeline::has_perspective(&homography) {
+        tracing::warn!(
+            "la calibracion de camara tiene perspectiva y el modo de zona es box: \
+             la cabeza de una persona puede tocar zonas lejanas; con una camara \
+             calibrada contra el piso corresponde {}=footprint",
+            pipeline::ZONE_TEST_ENV
+        );
+    }
+    let projection = pipeline::FloorProjection {
+        homography,
+        zone_test,
     };
 
     let hysteresis_rules = HysteresisRules {
@@ -93,9 +128,9 @@ async fn main() {
         };
 
         let inicio = Instant::now();
-        let result = pipeline::process_frame(
+        let result = pipeline::process_frame_with(
             &frame,
-            &homography,
+            &projection,
             &mut entities,
             &mut last_seen_ms,
             &shared,
