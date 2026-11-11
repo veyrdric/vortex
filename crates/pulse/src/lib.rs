@@ -2,6 +2,7 @@ pub mod atomic_fs;
 pub mod cameras;
 pub mod incidents;
 pub mod mock_proxy;
+pub mod personnel;
 pub mod rules;
 pub mod state;
 pub mod toml_util;
@@ -66,6 +67,8 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Result<Route
         .route("/rules/:name", put(rules::put_rule))
         .route("/incidents", get(incidents::get_incidents))
         .route("/cameras", get(cameras::get_cameras))
+        .route("/operators", get(personnel::get_operators))
+        .route("/people", get(personnel::get_people))
         .route("/stream", get(stream_not_implemented))
         .route(
             "/mock/scenario",

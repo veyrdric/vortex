@@ -40,6 +40,11 @@ pub struct AppState {
     /// Cliente HTTP para el proxy hacia el servidor de control de vision-mock.
     pub http_client: reqwest::Client,
     pub mock_base_url: String,
+
+    /// Padron de personal y de operadores (ver `personnel.rs`). Se relee en
+    /// cada pedido. Por defecto `data/personnel.toml`; se cambia con
+    /// `with_personnel_path`.
+    pub personnel_path: PathBuf,
 }
 
 impl AppState {
@@ -66,7 +71,15 @@ impl AppState {
             incidents: Arc::new(Mutex::new(VecDeque::with_capacity(INCIDENTS_MAX))),
             http_client: reqwest::Client::new(),
             mock_base_url,
+            personnel_path: PathBuf::from(crate::personnel::DEFAULT_PERSONNEL_PATH),
         })
+    }
+
+    /// Usa el padron de `path` en lugar de `data/personnel.toml`. Es un metodo
+    /// aparte, y no un parametro mas de `new`, para no cambiar su firma.
+    pub fn with_personnel_path(mut self, path: PathBuf) -> Self {
+        self.personnel_path = path;
+        self
     }
 
     /// Registra un incidente en el ring buffer, descartando el mas viejo si

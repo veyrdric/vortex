@@ -1,6 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use pulse::cameras::load_homography;
+use pulse::personnel::{self, DEFAULT_PERSONNEL_PATH, PERSONNEL_FILE_ENV};
 use pulse::state::AppState;
 use pulse::zmq_receiver;
 
@@ -46,6 +47,37 @@ async fn main() {
         }
     };
 
+    // Padron de personal y de operadores. Sin padron, PULSE arranca igual:
+    // /operators y /people responden 503 hasta que el archivo exista.
+    let personnel_path = std::env::var_os(PERSONNEL_FILE_ENV)
+        .map_or_else(|| PathBuf::from(DEFAULT_PERSONNEL_PATH), PathBuf::from);
+    match personnel::load_roster(&personnel_path) {
+        Ok(roster) if roster.operators.is_empty() || roster.people.is_empty() => {
+            for (list, resource, count) in [
+                ("operators", "/operators", roster.operators.len()),
+                ("people", "/people", roster.people.len()),
+            ] {
+                if count == 0 {
+                    tracing::warn!(
+                        padron = %personnel_path.display(),
+                        "el padron no tiene [[{list}]], o la tiene vacia: {resource} \
+                         responde 503 hasta que se complete"
+                    );
+                }
+            }
+        }
+        Ok(roster) => tracing::info!(
+            padron = %personnel_path.display(),
+            operadores = roster.operators.len(),
+            personas = roster.people.len(),
+            "padron cargado"
+        ),
+        Err(err) => tracing::warn!(
+            error = %err,
+            "padron no disponible: /operators y /people responden 503 hasta que se arregle"
+        ),
+    }
+
     let state = match AppState::new(
         zones_path.clone(),
         rules_path,
@@ -53,7 +85,7 @@ async fn main() {
         homography,
         MOCK_BASE_URL.to_string(),
     ) {
-        Ok(state) => state,
+        Ok(state) => state.with_personnel_path(personnel_path),
         Err(err) => {
             tracing::error!(error = %err, "no se pudo inicializar el estado de PULSE");
             std::process::exit(1);

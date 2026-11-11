@@ -77,17 +77,27 @@ fn write_fixture_configs(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
 }
 
 async fn spawn_test_server() -> std::net::SocketAddr {
+    spawn_test_server_with(|state| state).await
+}
+
+/// Como `spawn_test_server`, con un ultimo ajuste del estado antes de armar
+/// el router (por ejemplo, la ruta del padron).
+async fn spawn_test_server_with(
+    configure: impl FnOnce(AppState) -> AppState,
+) -> std::net::SocketAddr {
     let dir = unique_test_dir("pulse_api_test");
     let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
-    let state = AppState::new(
-        zones_path,
-        rules_path,
-        cameras_path,
-        identity(),
-        "http://localhost:3001".to_string(),
-    )
-    .expect("estado valido");
+    let state = configure(
+        AppState::new(
+            zones_path,
+            rules_path,
+            cameras_path,
+            identity(),
+            "http://localhost:3001".to_string(),
+        )
+        .expect("estado valido"),
+    );
     let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()])
         .expect("router valido en test");
 
@@ -361,4 +371,204 @@ async fn cors_only_echoes_back_an_explicitly_allowed_origin() {
             .is_none(),
         "un origen no configurado no debe recibir el header de CORS"
     );
+}
+
+// ─── Padron: GET /operators y GET /people (VORTEX-33) ───────────────────
+
+/// Padron de test con permisos `0600`, en un directorio propio.
+fn personnel_file(contents: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let path = unique_test_dir("pulse_api_padron").join("personnel.toml");
+    std::fs::write(&path, contents).expect("escribir padron de test");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("permisos");
+    path
+}
+
+async fn spawn_with_personnel(path: PathBuf) -> std::net::SocketAddr {
+    spawn_test_server_with(move |state| state.with_personnel_path(path)).await
+}
+
+async fn get_json(url: String) -> (u16, serde_json::Value) {
+    let respuesta = reqwest::get(url).await.expect("request exitoso");
+    let status = respuesta.status().as_u16();
+    let body = respuesta.json().await.expect("JSON valido");
+    (status, body)
+}
+
+fn sorted_keys(value: &serde_json::Value) -> Vec<String> {
+    let mut keys: Vec<String> = value.as_object().expect("objeto").keys().cloned().collect();
+    keys.sort_unstable();
+    keys
+}
+
+const ROSTER: &str = r#"
+    [[operators]]
+    id = "op-01"
+    name = "Operadora Uno"
+    role = "Supervisora de seguridad"
+
+    [[operators]]
+    id = "op-02"
+    name = "Operador Dos"
+
+    [[people]]
+    id = "p-01"
+    name = "Lucía Núñez"
+    badge = "1234"
+    role = "Operaria"
+    area = "Taller"
+
+    [[people]]
+    id = "p-02"
+    name = "Bruno Díaz"
+"#;
+
+/// Es el contrato con `adaptOperator` y `adaptPerson` del front: ni una clave
+/// de mas ni una de menos, y las opcionales que faltan van como `""`.
+#[tokio::test]
+async fn operators_and_people_have_exactly_the_keys_the_dashboard_reads() {
+    let addr = spawn_with_personnel(personnel_file(ROSTER)).await;
+
+    let (status, operators) = get_json(format!("http://{addr}/operators")).await;
+    assert_eq!(status, 200);
+    let operators = operators.as_array().expect("lista");
+    assert_eq!(operators.len(), 2);
+    for operator in operators {
+        assert_eq!(sorted_keys(operator), vec!["id", "name", "role"]);
+    }
+    assert_eq!(operators[0]["name"], "Operadora Uno");
+    assert_eq!(operators[1]["role"], "", "rol que falta");
+
+    let (status, people) = get_json(format!("http://{addr}/people")).await;
+    assert_eq!(status, 200);
+    let people = people.as_array().expect("lista");
+    assert_eq!(people.len(), 2);
+    for person in people {
+        assert_eq!(
+            sorted_keys(person),
+            vec!["area", "badge", "id", "name", "role"]
+        );
+    }
+    // Ordenadas por nombre: Bruno antes que Lucia.
+    assert_eq!(people[0]["id"], "p-02");
+    assert_eq!(people[0]["badge"], "");
+    assert_eq!(people[0]["area"], "");
+    assert_eq!(people[1]["badge"], "1234");
+}
+
+#[tokio::test]
+async fn people_search_by_query_and_limit() {
+    let addr = spawn_with_personnel(personnel_file(ROSTER)).await;
+
+    let (status, found) = get_json(format!("http://{addr}/people?q=nunez&limit=3")).await;
+    assert_eq!(status, 200);
+    let found = found.as_array().expect("lista");
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0]["name"], "Lucía Núñez");
+
+    let (status, none) = get_json(format!("http://{addr}/people?q=nadie")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        none,
+        serde_json::json!([]),
+        "nadie coincide: 200 y lista vacia"
+    );
+
+    let (_, one) = get_json(format!("http://{addr}/people?limit=1")).await;
+    assert_eq!(one.as_array().expect("lista").len(), 1);
+}
+
+/// Sin padron o con uno invalido, `503` con `error`, nunca una lista vacia:
+/// para el dashboard, "nadie coincide" y "no hay padron" son distintos.
+#[tokio::test]
+async fn a_missing_or_invalid_roster_is_503_and_never_an_empty_list() {
+    let missing = unique_test_dir("pulse_api_padron").join("no-existe.toml");
+    let duplicated = personnel_file(
+        "[[people]]\nid = \"p-1\"\nname = \"A\"\n[[people]]\nid = \"p-1\"\nname = \"B\"\n",
+    );
+    let empty_name = personnel_file("[[operators]]\nid = \"op-1\"\nname = \"\"\n");
+    let empty_file = personnel_file("");
+    let misspelled = personnel_file(
+        "[[operators]]\nid = \"op-1\"\nname = \"Uno\"\n[[personas]]\nid = \"p-1\"\nname = \"A\"\n",
+    );
+
+    for (case, path) in [
+        ("sin archivo", missing),
+        ("id repetido", duplicated),
+        ("name vacio", empty_name),
+        ("archivo vacio", empty_file),
+        ("[[personas]] en vez de [[people]]", misspelled),
+    ] {
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("nombre de archivo")
+            .to_string();
+        let addr = spawn_with_personnel(path).await;
+        for resource in ["operators", "people", "people?q=x"] {
+            let (status, body) = get_json(format!("http://{addr}/{resource}")).await;
+            assert_eq!(status, 503, "{case}, /{resource}: {body}");
+            assert!(!body.is_array(), "{case}, /{resource}: {body}");
+            assert_eq!(
+                body,
+                serde_json::json!({ "error": pulse::personnel::UNAVAILABLE_MESSAGE }),
+                "{case}, /{resource}: el cuerpo no dice la ruta ni el motivo"
+            );
+            assert!(!body.to_string().contains(&file_name), "{case}: {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_roster_with_operators_and_no_people_serves_only_operators() {
+    let addr = spawn_with_personnel(personnel_file(
+        "[[operators]]\nid = \"op-1\"\nname = \"Operador Uno\"\n",
+    ))
+    .await;
+
+    let (status, operators) = get_json(format!("http://{addr}/operators")).await;
+    assert_eq!(status, 200);
+    assert_eq!(operators.as_array().expect("lista").len(), 1);
+
+    let (status, body) = get_json(format!("http://{addr}/people?q=uno")).await;
+    assert_eq!(status, 503, "sin [[people]] no hay a quien buscar: {body}");
+}
+
+#[tokio::test]
+async fn changing_the_file_between_two_requests_changes_the_answer() {
+    let path = personnel_file("[[operators]]\nid = \"op-1\"\nname = \"Primera\"\n");
+    let addr = spawn_with_personnel(path.clone()).await;
+
+    let (_, before) = get_json(format!("http://{addr}/operators")).await;
+    assert_eq!(before[0]["name"], "Primera");
+
+    std::fs::write(
+        &path,
+        "[[operators]]\nid = \"op-1\"\nname = \"Segunda\"\n[[operators]]\nid = \"op-2\"\nname = \"Tercera\"\n",
+    )
+    .expect("reescribir padron");
+    let (_, after) = get_json(format!("http://{addr}/operators")).await;
+    assert_eq!(after.as_array().expect("lista").len(), 2);
+    assert_eq!(after[0]["name"], "Segunda");
+
+    std::fs::remove_file(&path).expect("borrar padron");
+    let (status, _) = get_json(format!("http://{addr}/operators")).await;
+    assert_eq!(status, 503, "sin el archivo deja de servirlo");
+}
+
+/// El ejemplo versionado tiene que ser un padron valido: es lo que se copia
+/// a `data/personnel.toml` al instalar.
+#[tokio::test]
+async fn the_versioned_example_is_a_valid_roster() {
+    let example =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../config/personnel.example.toml");
+    let addr = spawn_with_personnel(example).await;
+
+    let (status, operators) = get_json(format!("http://{addr}/operators")).await;
+    assert_eq!(status, 200, "{operators}");
+    assert!(!operators.as_array().expect("lista").is_empty());
+
+    let (status, found) = get_json(format!("http://{addr}/people?q=nunez")).await;
+    assert_eq!(status, 200);
+    assert_eq!(found.as_array().expect("lista").len(), 1);
 }
