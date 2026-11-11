@@ -8,15 +8,15 @@
 //! conjunto.
 //!
 //! Por ese socket llegan los mensajes de evidencia de
-//! `common::messages::EvidenceEvent` (ADR-14): `incident_opened` e
-//! `incident_closed`. Se leen con los mismos structs con que VORTEX los
+//! `common::messages::EvidenceEvent` (ADR-14): `incident_opened`,
+//! `incident_closed` y `engine_started`. Se leen con los mismos structs con que VORTEX los
 //! escribe, asi un mensaje que no respeta el contrato se descarta con un
 //! aviso en lugar de mostrarse con campos vacios. PULSE es la vista: la
 //! evidencia la guarda BLACKBOX, que firma todo lo que recibe.
 
 use std::path::{Path, PathBuf};
 
-use common::messages::{EvidenceEvent, IncidentClosed, IncidentOpened};
+use common::messages::{CloseReason, EngineStarted, EvidenceEvent, IncidentClosed, IncidentOpened};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
@@ -48,11 +48,17 @@ pub const VORTEX_TELEMETRY_BIND_ADDR: &str = "tcp://127.0.0.1:5560";
 
 /// Lo que se hace con un mensaje de evidencia ya traducido.
 #[derive(Debug, PartialEq)]
-struct Routed {
-    /// Mensaje para todos los clientes del WebSocket.
-    ws_message: Value,
-    /// Que le pasa al ring buffer de `/incidents`.
-    buffer: BufferAction,
+enum Routed {
+    /// Una apertura o un cierre de VORTEX.
+    Incident {
+        /// Mensaje para todos los clientes del WebSocket.
+        ws_message: Value,
+        /// Que le pasa al ring buffer de `/incidents`.
+        buffer: BufferAction,
+    },
+    /// VORTEX arranco: se cierran los incidentes abiertos del buffer (ver
+    /// `handle_message`). El mensaje en si no va al WebSocket ni al buffer.
+    EngineStarted(EngineStarted),
 }
 
 /// Efecto de un mensaje de evidencia sobre el ring buffer de `/incidents`.
@@ -110,14 +116,15 @@ fn translate_closed(closed: &IncidentClosed) -> Value {
 /// apertura, para que el historial sepa cuales terminaron.
 fn route_message(raw_json: &str, zones_path: &Path) -> Option<Routed> {
     match serde_json::from_str::<EvidenceEvent>(raw_json) {
-        Ok(EvidenceEvent::IncidentOpened(opened)) => Some(Routed {
+        Ok(EvidenceEvent::IncidentOpened(opened)) => Some(Routed::Incident {
             ws_message: translate_opened(&opened, zones_path),
             buffer: BufferAction::Store,
         }),
-        Ok(EvidenceEvent::IncidentClosed(closed)) => Some(Routed {
+        Ok(EvidenceEvent::IncidentClosed(closed)) => Some(Routed::Incident {
             ws_message: translate_closed(&closed),
             buffer: BufferAction::Close(closed),
         }),
+        Ok(EvidenceEvent::EngineStarted(started)) => Some(Routed::EngineStarted(started)),
         Err(err) => {
             tracing::warn!(%err, "mensaje de VORTEX que no es un EvidenceEvent, se descarta");
             None
@@ -141,9 +148,15 @@ pub fn spawn(
 /// Traduce un mensaje de evidencia, lo publica al broadcast de WebSocket y
 /// aplica su efecto sobre el ring buffer de incidentes.
 ///
-/// El WebSocket se manda antes de tocar el buffer, y los metodos de
-/// `AppState` toman y sueltan el lock adentro: el lock nunca queda tomado
-/// mientras se publica.
+/// Una apertura o un cierre se mandan al WebSocket antes de tocar el buffer.
+/// Los metodos de `AppState` toman y sueltan el lock adentro: el lock nunca
+/// queda tomado mientras se publica.
+///
+/// Un `engine_started` va al reves: primero se cierran en el buffer los
+/// incidentes que seguian abiertos, con `engine_restarted` y la hora del
+/// arranque, y despues se manda al WebSocket un `incident_closed` por cada
+/// uno, con la misma forma que los de VORTEX. Asi el dashboard deja de
+/// mostrarlos abiertos, en vivo y al recargar.
 fn handle_message(
     raw_json: &str,
     zones_path: &Path,
@@ -157,10 +170,25 @@ fn handle_message(
     // Nadie conectado al WebSocket ahora: no es un error, solo "sin
     // suscriptores" (broadcast::Sender::send falla si el canal no
     // tiene receptores vivos).
-    let _ = ws_tx.send(routed.ws_message.to_string());
-    match routed.buffer {
-        BufferAction::Store => state.push_incident(routed.ws_message),
-        BufferAction::Close(closed) => state.close_incident(&closed),
+    match routed {
+        Routed::Incident { ws_message, buffer } => {
+            let _ = ws_tx.send(ws_message.to_string());
+            match buffer {
+                BufferAction::Store => state.push_incident(ws_message),
+                BufferAction::Close(closed) => state.close_incident(&closed),
+            }
+        }
+        Routed::EngineStarted(started) => {
+            let closes =
+                state.close_all_open_incidents(started.timestamp_ms, CloseReason::EngineRestarted);
+            tracing::info!(
+                cerrados = closes.len(),
+                "VORTEX arranco: se cerraron los incidentes que habian quedado abiertos"
+            );
+            for closed in &closes {
+                let _ = ws_tx.send(translate_closed(closed).to_string());
+            }
+        }
     }
 }
 
@@ -307,6 +335,15 @@ mod tests {
         .expect("estado valido")
     }
 
+    /// El mensaje para el WebSocket y la accion sobre el buffer de una
+    /// apertura o un cierre.
+    fn incident(routed: Option<Routed>) -> (Value, BufferAction) {
+        match routed {
+            Some(Routed::Incident { ws_message, buffer }) => (ws_message, buffer),
+            other => panic!("se esperaba una apertura o un cierre: {other:?}"),
+        }
+    }
+
     fn serialized(event: EvidenceEvent) -> String {
         serde_json::to_string(&event).expect("serializa")
     }
@@ -343,14 +380,10 @@ mod tests {
     #[test]
     fn an_incident_opened_becomes_the_alert_message_and_is_stored() {
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
-        let routed = route_message(&raw, &one_zone()).expect("es un EvidenceEvent");
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone()));
 
-        assert_eq!(
-            routed.buffer,
-            BufferAction::Store,
-            "la apertura va a /incidents"
-        );
-        let message = &routed.ws_message;
+        assert_eq!(buffer, BufferAction::Store, "la apertura va a /incidents");
+        let message = &ws_message;
         assert_eq!(message["type"], "alert");
         assert_eq!(message["track_id"], 7);
         assert_eq!(message["zone"], "Zona Paletizadora A");
@@ -389,15 +422,15 @@ mod tests {
     #[test]
     fn an_incident_closed_goes_to_the_websocket_and_closes_its_opening() {
         let raw = serialized(EvidenceEvent::IncidentClosed(closed()));
-        let routed = route_message(&raw, &one_zone()).expect("es un EvidenceEvent");
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone()));
 
         assert_eq!(
-            routed.buffer,
+            buffer,
             BufferAction::Close(closed()),
             "un cierre no es un incidente nuevo"
         );
         assert_eq!(
-            routed.ws_message,
+            ws_message,
             json!({
                 "type": "incident_closed",
                 "incident_id": "0192f0c4-7a3b-7c2d-9e1f-0123456789ab",
@@ -411,9 +444,9 @@ mod tests {
     fn an_unknown_zone_falls_back_to_a_placeholder_name() {
         let zones_path = zones_file("sin_zonas", "zones = []\n");
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(99)));
-        let routed = route_message(&raw, &zones_path).expect("es un EvidenceEvent");
+        let (ws_message, _) = incident(route_message(&raw, &zones_path));
 
-        assert_eq!(routed.ws_message["zone"], "zona_99");
+        assert_eq!(ws_message["zone"], "zona_99");
     }
 
     #[test]
@@ -468,5 +501,69 @@ mod tests {
             sorted_keys(&close),
             vec!["incident_id", "reason", "timestamp_ms", "type"]
         );
+    }
+
+    #[test]
+    fn engine_started_closes_the_open_incident_and_sends_one_close() {
+        let state = test_state();
+        let mut ws_rx = state.ws_tx.subscribe();
+        // En el buffer, una apertura que sigue abierta y otra que VORTEX ya
+        // cerro. Se cargan directo para no depender de `zones.toml`.
+        state.push_incident(json!({
+            "type": "alert",
+            "incident_id": "abierto",
+            "timestamp_ms": 1_234_560_000u64,
+        }));
+        state.push_incident(json!({
+            "type": "alert",
+            "incident_id": "cerrado",
+            "timestamp_ms": 1_234_561_000u64,
+        }));
+        state.close_incident(&IncidentClosed {
+            incident_id: "cerrado".to_string(),
+            timestamp_ms: 1_234_562_000,
+            reason: CloseReason::LeftZone,
+        });
+
+        let started = r#"{"type":"engine_started","timestamp_ms":1234599000}"#;
+        handle_message(started, Path::new("sin-zonas.toml"), &state.ws_tx, &state);
+
+        let incidents = state.recent_incidents(10);
+        assert_eq!(incidents.len(), 2, "engine_started no va al buffer");
+        let (closed_one, open_one) = (&incidents[0], &incidents[1]);
+        assert_eq!(open_one["incident_id"], "abierto");
+        assert_eq!(open_one["closed_timestamp_ms"], 1_234_599_000u64);
+        assert_eq!(open_one["close_reason"], "engine_restarted");
+        assert_eq!(closed_one["incident_id"], "cerrado");
+        assert_eq!(closed_one["closed_timestamp_ms"], 1_234_562_000u64);
+        assert_eq!(closed_one["close_reason"], "left_zone");
+
+        let close: Value =
+            serde_json::from_str(&ws_rx.try_recv().expect("un incident_closed")).expect("JSON");
+        assert_eq!(
+            close,
+            json!({
+                "type": "incident_closed",
+                "incident_id": "abierto",
+                "timestamp_ms": 1_234_599_000u64,
+                "reason": "engine_restarted",
+            })
+        );
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "un solo mensaje: ni el engine_started ni el incidente ya cerrado"
+        );
+    }
+
+    #[test]
+    fn engine_started_on_an_empty_buffer_sends_nothing() {
+        let state = test_state();
+        let mut ws_rx = state.ws_tx.subscribe();
+
+        let started = r#"{"type":"engine_started","timestamp_ms":1234599000}"#;
+        handle_message(started, Path::new("sin-zonas.toml"), &state.ws_tx, &state);
+
+        assert!(state.recent_incidents(10).is_empty());
+        assert!(ws_rx.try_recv().is_err());
     }
 }

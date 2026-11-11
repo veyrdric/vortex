@@ -26,7 +26,7 @@
 //! ## Que se firma
 //!
 //! Cada mensaje es un objeto JSON con un campo `type` (ADR-14, seccion 2):
-//! hoy `incident_opened` e `incident_closed`. BLACKBOX firma el objeto
+//! hoy `incident_opened`, `incident_closed` y `engine_started`. BLACKBOX firma el objeto
 //! completo tal como llega, sin interpretar sus campos (enmienda del 05-11 de
 //! ADR-12). Un mensaje que no es un `common::messages::EvidenceEvent` se firma
 //! igual, porque la evidencia se registra y no se descarta. Despues se avisa
@@ -46,6 +46,16 @@
 //! la linea firmada ya esta en disco cuando se toca la base, y un error de la
 //! base se registra y no corta la recepcion. Si la base no abre al arrancar,
 //! BLACKBOX sigue sin base (ver `open_database`).
+//!
+//! ## Cuando VORTEX vuelve a arrancar
+//!
+//! Los incidentes viven en la memoria de VORTEX: si se cae con uno abierto,
+//! su `incident_closed` no llega nunca. Al arrancar, VORTEX manda
+//! `engine_started` como primer mensaje. BLACKBOX lo firma y cierra cada
+//! incidente que sigue abierto en la base con un `incident_closed` propio,
+//! motivo `engine_restarted` y la hora del `engine_started`. Ese cierre se
+//! firma en el log antes de tocar la base, igual que uno de VORTEX (ver
+//! `close_orphans`).
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -61,7 +71,7 @@ use serde_json::Value;
 use blackbox::db::{CloseOutcome, IncidentDb, OpenOutcome, OtherSchemaVersion};
 use blackbox::integrity::read_secret_file;
 use blackbox::logger::{self, LastLine};
-use common::messages::EvidenceEvent;
+use common::messages::{CloseReason, EngineStarted, EvidenceEvent, IncidentClosed};
 
 /// Debe coincidir con `vortex::network::BLACKBOX_PUSH_ADDR` (puerto 5559).
 /// VORTEX conecta como PUSH a `tcp://localhost:5559`; este lado bindea.
@@ -257,6 +267,9 @@ fn process_event(
     logger::append_message(log_path, &message, secret)?;
 
     match classify(&message) {
+        Signed::Event(EvidenceEvent::EngineStarted(started)) => {
+            close_orphans(&started, log_path, secret, db, unknown_types);
+        }
         Signed::Event(event) => {
             // Sin base ya se aviso al arrancar; repetirlo en cada mensaje no
             // agrega nada.
@@ -375,10 +388,76 @@ impl serde::de::Error for TagProbe {
     }
 }
 
+/// VORTEX volvio a arrancar: los incidentes que siguen abiertos en la base
+/// quedaron huerfanos, porque el VORTEX que los abrio se cayo y sus cierres no
+/// van a llegar. Cada uno se cierra con `engine_restarted` y la hora del
+/// `engine_started` (ADR-14, seccion 4 bis).
+///
+/// El cierre va por `process_event`, el mismo camino que un `incident_closed`
+/// de VORTEX: primero se firma en el log y despues se guarda en la base. Asi
+/// el cierre queda en la evidencia, y no solo en la base. Un segundo
+/// `engine_started` ya no encuentra nada abierto y no escribe ningun cierre.
+///
+/// Sin base, BLACKBOX no tiene de donde saber cuales quedaron abiertos: el
+/// `engine_started` ya quedo firmado, y se avisa que no se cierra nada.
+fn close_orphans(
+    started: &EngineStarted,
+    log_path: &Path,
+    secret: &[u8],
+    db: Option<&IncidentDb>,
+    unknown_types: &UnknownTypeWarnings,
+) {
+    let Some(db) = db else {
+        tracing::warn!(
+            "VORTEX volvio a arrancar, pero BLACKBOX no tiene base: no puede saber que \
+             incidentes quedaron abiertos y no cierra ninguno"
+        );
+        return;
+    };
+    let open = match db.open_incident_ids() {
+        Ok(open) => open,
+        Err(err) => {
+            tracing::error!(
+                error = %format!("{err:#}"),
+                "VORTEX volvio a arrancar, pero no se pudieron buscar los incidentes \
+                 abiertos en la base: quedan sin cerrar"
+            );
+            return;
+        }
+    };
+
+    let mut closed_count: usize = 0;
+    for incident_id in open {
+        let closed = EvidenceEvent::IncidentClosed(IncidentClosed {
+            incident_id: incident_id.clone(),
+            timestamp_ms: started.timestamp_ms,
+            reason: CloseReason::EngineRestarted,
+        });
+        let result = serde_json::to_string(&closed)
+            .context("no se pudo serializar el cierre")
+            .and_then(|raw| process_event(&raw, log_path, secret, Some(db), unknown_types));
+        match result {
+            Ok(()) => closed_count += 1,
+            Err(err) => tracing::error!(
+                %incident_id,
+                error = %format!("{err:#}"),
+                "no se pudo firmar el cierre de un incidente que quedo abierto: sigue \
+                 abierto en la base"
+            ),
+        }
+    }
+    tracing::info!(
+        cerrados = closed_count,
+        "VORTEX arranco: se cerraron los incidentes que habian quedado abiertos"
+    );
+}
+
 /// Guarda un evento en la base. No devuelve el error: lo registra, porque la
 /// evidencia ya esta en el log y BLACKBOX tiene que seguir recibiendo.
 fn store(db: &IncidentDb, event: &EvidenceEvent) {
     match event {
+        // No tiene fila propia: cierra las de otros (ver `close_orphans`).
+        EvidenceEvent::EngineStarted(_) => {}
         EvidenceEvent::IncidentOpened(opened) => match db.record_opened(opened) {
             Ok(OpenOutcome::Inserted) => {}
             Ok(OpenOutcome::AlreadyExists) => tracing::warn!(
@@ -427,6 +506,8 @@ mod tests {
 
     const OPENED: &str = r#"{"type":"incident_opened","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","track_id":7,"zone_id":1,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000}"#;
     const CLOSED: &str = r#"{"type":"incident_closed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","timestamp_ms":1700000002000,"reason":"left_zone"}"#;
+    const STARTED: &str = r#"{"type":"engine_started","timestamp_ms":1700000100000}"#;
+    const STARTED_MS: i64 = 1_700_000_100_000;
 
     fn test_dir() -> PathBuf {
         let dir = std::env::temp_dir().join(format!("blackbox_main_test_{}", std::process::id()));
@@ -863,7 +944,7 @@ mod tests {
 
     #[test]
     fn the_evidence_types_are_the_ones_of_common_messages() {
-        let samples = [OPENED, CLOSED];
+        let samples = [OPENED, CLOSED, STARTED];
         for raw in samples {
             let event: EvidenceEvent = serde_json::from_str(raw).expect("EvidenceEvent");
             let tag = serde_json::to_value(&event).expect("serializa")["type"].clone();
@@ -905,5 +986,161 @@ mod tests {
             warnings.first_time("incident_opened") && warnings.first_time("incident_closed"),
             "un mensaje mal formado no gasta el aviso de los tipos desconocidos"
         );
+    }
+
+    /// Un `incident_opened` de `incident_id` y hora dados.
+    fn opened_message(incident_id: &str, timestamp_ms: u64) -> String {
+        format!(
+            r#"{{"type":"incident_opened","incident_id":"{incident_id}","track_id":7,"zone_id":3,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":{timestamp_ms}}}"#
+        )
+    }
+
+    /// Log y base con tres incidentes: `inc-a` e `inc-b` abiertos, e `inc-c`
+    /// cerrado por VORTEX con `left_zone`.
+    fn two_open_and_one_closed(name: &str) -> (PathBuf, IncidentDb, PathBuf) {
+        let log_path = fresh_log_path(&format!("{name}.jsonl"));
+        let (db, db_path) = fresh_db(&format!("{name}.db"));
+        let closed_c = r#"{"type":"incident_closed","incident_id":"inc-c","timestamp_ms":1700000003000,"reason":"left_zone"}"#;
+        for raw in [
+            opened_message("inc-a", 1_700_000_000_000),
+            opened_message("inc-b", 1_700_000_001_000),
+            opened_message("inc-c", 1_700_000_002_000),
+            closed_c.to_string(),
+        ] {
+            process_event(
+                &raw,
+                &log_path,
+                SECRET,
+                Some(&db),
+                &UnknownTypeWarnings::new(),
+            )
+            .expect("mensaje valido");
+        }
+        (log_path, db, db_path)
+    }
+
+    const SECRET: &[u8] = b"clave-de-test";
+
+    #[test]
+    fn engine_started_closes_the_open_incidents_in_the_database_with_its_time() {
+        let (log_path, db, db_path) = two_open_and_one_closed("arranque_cierra_base");
+
+        process_event(
+            STARTED,
+            &log_path,
+            SECRET,
+            Some(&db),
+            &UnknownTypeWarnings::new(),
+        )
+        .expect("engine_started valido");
+
+        assert_eq!(
+            db_rows(&db_path),
+            vec![
+                (
+                    "inc-a".to_string(),
+                    Some(STARTED_MS),
+                    Some("engine_restarted".to_string())
+                ),
+                (
+                    "inc-b".to_string(),
+                    Some(STARTED_MS),
+                    Some("engine_restarted".to_string())
+                ),
+                (
+                    "inc-c".to_string(),
+                    Some(1_700_000_003_000),
+                    Some("left_zone".to_string())
+                ),
+            ],
+            "los dos abiertos se cierran y el cerrado no cambia"
+        );
+    }
+
+    #[test]
+    fn engine_started_and_the_closes_it_causes_are_signed_in_order() {
+        let (log_path, db, _) = two_open_and_one_closed("arranque_cierra_log");
+
+        process_event(
+            STARTED,
+            &log_path,
+            SECRET,
+            Some(&db),
+            &UnknownTypeWarnings::new(),
+        )
+        .expect("engine_started valido");
+
+        let lines = written_lines(&log_path);
+        assert_eq!(lines.len(), 7, "cuatro de antes, el arranque y dos cierres");
+        assert_eq!(lines[4]["type"], "engine_started");
+        assert_eq!(lines[4]["timestamp_ms"], STARTED_MS);
+        for (line, incident_id) in lines[5..].iter().zip(["inc-a", "inc-b"]) {
+            assert_eq!(line["type"], "incident_closed");
+            assert_eq!(line["incident_id"], incident_id);
+            assert_eq!(line["timestamp_ms"], STARTED_MS);
+            assert_eq!(line["reason"], "engine_restarted");
+        }
+        let path = log_path.to_str().expect("ruta UTF-8");
+        assert!(
+            logger::verify_log_integrity(path, SECRET).expect("log legible"),
+            "todas las lineas verifican con el secreto"
+        );
+    }
+
+    #[test]
+    fn a_second_engine_started_writes_no_new_close() {
+        let (log_path, db, db_path) = two_open_and_one_closed("arranque_dos_veces");
+        process_event(
+            STARTED,
+            &log_path,
+            SECRET,
+            Some(&db),
+            &UnknownTypeWarnings::new(),
+        )
+        .expect("primer engine_started");
+        let rows_after_first = db_rows(&db_path);
+
+        let second = r#"{"type":"engine_started","timestamp_ms":1700000200000}"#;
+        process_event(
+            second,
+            &log_path,
+            SECRET,
+            Some(&db),
+            &UnknownTypeWarnings::new(),
+        )
+        .expect("segundo engine_started");
+
+        let lines = written_lines(&log_path);
+        assert_eq!(lines.len(), 8, "solo se agrega el segundo engine_started");
+        assert_eq!(lines[7]["type"], "engine_started");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|l| l["reason"] == "engine_restarted")
+                .count(),
+            2
+        );
+        assert_eq!(db_rows(&db_path), rows_after_first);
+    }
+
+    #[test]
+    fn without_a_database_engine_started_is_signed_and_warns_that_nothing_is_closed() {
+        let log_path = fresh_log_path("arranque_sin_base.jsonl");
+
+        let ((), logs) = capture_logs(|| {
+            process_event(
+                STARTED,
+                &log_path,
+                SECRET,
+                None,
+                &UnknownTypeWarnings::new(),
+            )
+            .expect("se firma igual");
+        });
+
+        let lines = written_lines(&log_path);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0]["type"], "engine_started");
+        assert_eq!(log_lines(&logs, "WARN", "no tiene base"), 1, "{logs}");
     }
 }

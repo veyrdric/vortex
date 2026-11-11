@@ -8,9 +8,10 @@
 //! que recibe, sea del tipo que sea (enmienda del 05-11 de ADR-12).
 //!
 //! Cada mensaje es un objeto JSON con un campo `type` que dice que es. Hoy
-//! existen `incident_opened` e `incident_closed`. ADR-14 suma mas adelante
-//! `heartbeat` (VORTEX-49) y `config_changed` (VORTEX-50), que se agregan
-//! como variantes nuevas de `EvidenceEvent`.
+//! existen `incident_opened`, `incident_closed` y `engine_started`. ADR-14
+//! suma mas adelante `heartbeat` y `engine_stopped` (VORTEX-49) y
+//! `config_changed` (VORTEX-50), que se agregan como variantes nuevas de
+//! `EvidenceEvent`.
 
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +22,7 @@ use serde::{Deserialize, Serialize};
 pub enum EvidenceEvent {
     IncidentOpened(IncidentOpened),
     IncidentClosed(IncidentClosed),
+    EngineStarted(EngineStarted),
 }
 
 /// Empezo un incidente: una persona, en una zona, incumpliendo una regla
@@ -55,11 +57,30 @@ pub struct IncidentClosed {
     pub reason: CloseReason,
 }
 
+/// VORTEX arranco. Es el primer mensaje de cada socket de evidencia, antes
+/// de procesar cualquier cuadro.
+///
+/// Los incidentes viven en la memoria de VORTEX: si se cae con uno abierto,
+/// su `incident_closed` no llega nunca. Al recibir este mensaje, BLACKBOX y
+/// PULSE cierran todos los incidentes que tenian abiertos con
+/// `CloseReason::EngineRestarted` y este `timestamp_ms` (ADR-14, seccion 4
+/// bis, tabla de motivos de cierre).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineStarted {
+    /// Reloj del sistema de VORTEX al arrancar, no el de los cuadros: todavia
+    /// no llego ninguno. VORTEX perdio la ultima autorizacion de los
+    /// incidentes que quedaron abiertos, asi que esta es la hora que llevan
+    /// sus cierres, y la duracion que resulta es un tope: el incidente duro
+    /// como mucho eso.
+    pub timestamp_ms: u64,
+}
+
 /// Por que se cerro un incidente.
 ///
-/// Hoy existen los dos que decide VORTEX con el reloj de los cuadros.
-/// ADR-14 agrega `config_changed` (VORTEX-50) y `engine_stopped` /
-/// `engine_restarted` (VORTEX-49).
+/// `left_zone` y `entity_lost` los decide VORTEX con el reloj de los
+/// cuadros. `engine_restarted` lo deciden BLACKBOX y PULSE al recibir un
+/// `engine_started`. ADR-14 agrega `config_changed` (VORTEX-50) y
+/// `engine_stopped` (VORTEX-49).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CloseReason {
@@ -67,6 +88,10 @@ pub enum CloseReason {
     LeftZone,
     /// La persona no se vio durante 2 s y el motor borro la entidad.
     EntityLost,
+    /// VORTEX volvio a arrancar con el incidente abierto. Lo cierran BLACKBOX
+    /// y PULSE, no VORTEX, que lo perdio al caerse. La hora es la del
+    /// `engine_started` (ver `EngineStarted::timestamp_ms`).
+    EngineRestarted,
 }
 
 #[cfg(test)]
@@ -94,11 +119,18 @@ mod tests {
         })
     }
 
+    fn started() -> EvidenceEvent {
+        EvidenceEvent::EngineStarted(EngineStarted {
+            timestamp_ms: 1_793_888_662_151,
+        })
+    }
+
     #[test]
     fn each_variant_serializes_with_its_type_tag_and_round_trips() {
         for (event, expected_type) in [
             (opened(), "incident_opened"),
             (closed(CloseReason::LeftZone), "incident_closed"),
+            (started(), "engine_started"),
         ] {
             let json = serde_json::to_string(&event).expect("serializa");
             let value: serde_json::Value = serde_json::from_str(&json).expect("JSON valido");
@@ -140,6 +172,7 @@ mod tests {
         for (reason, expected) in [
             (CloseReason::LeftZone, "left_zone"),
             (CloseReason::EntityLost, "entity_lost"),
+            (CloseReason::EngineRestarted, "engine_restarted"),
         ] {
             let event = closed(reason);
             let json = serde_json::to_string(&event).expect("serializa");
@@ -149,6 +182,20 @@ mod tests {
             let back: EvidenceEvent = serde_json::from_str(&json).expect("deserializa");
             assert_eq!(back, event);
         }
+    }
+
+    #[test]
+    fn engine_started_is_exactly_its_type_and_timestamp() {
+        let json = serde_json::to_string(&started()).expect("serializa");
+        assert_eq!(
+            json,
+            r#"{"type":"engine_started","timestamp_ms":1793888662151}"#
+        );
+
+        let back: EvidenceEvent =
+            serde_json::from_str(r#"{"type":"engine_started","timestamp_ms":1793888662151}"#)
+                .expect("deserializa");
+        assert_eq!(back, started());
     }
 
     #[test]

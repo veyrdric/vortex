@@ -58,6 +58,14 @@ async fn main() {
     let telemetry_socket =
         network::create_push_socket(&ctx, network::TELEMETRY_PUSH_ADDR, "PULSE_TELEMETRY");
 
+    // Primer mensaje de cada socket de evidencia, antes de recibir cuadros:
+    // BLACKBOX y PULSE cierran los incidentes que quedaron abiertos si este
+    // VORTEX reemplaza a uno que se cayo. La telemetria no lo recibe.
+    network::announce_engine_started(&[
+        (pulse_socket.as_ref(), "PULSE"),
+        (blackbox_socket.as_ref(), "BLACKBOX"),
+    ]);
+
     // De donde entran los frames. Por defecto, directo del pipeline Python
     // (una camara). Con SENTINEL en el medio se apunta a su salida:
     //   VORTEX_INGEST_ADDR=tcp://localhost:5561
