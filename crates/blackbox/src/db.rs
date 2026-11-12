@@ -30,15 +30,20 @@ use std::path::Path;
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::clips::ClipEvent;
 use common::messages::{IncidentClosed, IncidentOpened};
 
 /// Version del esquema, guardada en `PRAGMA user_version`. Una base recien
 /// creada por SQLite tiene 0. Si un ticket futuro cambia la tabla, sube este
 /// numero y agrega la migracion desde el anterior.
-pub const SCHEMA_VERSION: i64 = 1;
+///
+/// - 1: tabla `incidents`.
+/// - 2: suma la tabla `clips` (VORTEX-32a). Una base de version 1 se migra al
+///   abrirla.
+pub const SCHEMA_VERSION: i64 = 2;
 
-/// Las otras tablas (clips, padron, atencion) se crean con sus propios
-/// tickets: VORTEX-32, VORTEX-33 y VORTEX-34.
+/// Las otras tablas (padron, atencion) se crean con sus propios tickets:
+/// VORTEX-33 y VORTEX-34.
 const CREATE_INCIDENTS: &str = "
 CREATE TABLE IF NOT EXISTS incidents (
     incident_id   TEXT    PRIMARY KEY,
@@ -53,9 +58,34 @@ CREATE TABLE IF NOT EXISTS incidents (
     command       TEXT    NOT NULL   -- tipo: warning | emergency_stop
 );";
 
+/// Una fila por incidente con el resultado de su clip: o quedo sellado (con su
+/// ruta y su SHA-256) o no esta disponible (con el motivo). `path` y `sha256`
+/// solo son del primero; `reason`, del segundo. Los `CHECK` de `status` y el
+/// `ON CONFLICT DO NOTHING` de `record_clip` evitan que un incidente tenga dos
+/// resultados.
+const CREATE_CLIPS: &str = "
+CREATE TABLE IF NOT EXISTS clips (
+    incident_id    TEXT    PRIMARY KEY,
+    status         TEXT    NOT NULL CHECK (status IN ('sealed', 'unavailable')),
+    path           TEXT,              -- solo sealed
+    sha256         TEXT,              -- solo sealed
+    reason         TEXT,              -- solo unavailable
+    from_ms        INTEGER NOT NULL,
+    to_ms          INTEGER NOT NULL,
+    recorded_at_ms INTEGER NOT NULL
+);";
+
 /// Que paso al guardar una apertura.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenOutcome {
+    Inserted,
+    /// Ya habia una fila con ese `incident_id`; quedo como estaba.
+    AlreadyExists,
+}
+
+/// Que paso al guardar el clip de un incidente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipOutcome {
     Inserted,
     /// Ya habia una fila con ese `incident_id`; quedo como estaba.
     AlreadyExists,
@@ -118,7 +148,7 @@ impl IncidentDb {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .context("no se pudo leer PRAGMA user_version")?;
-        if version != 0 && version != SCHEMA_VERSION {
+        if !matches!(version, 0 | 1 | SCHEMA_VERSION) {
             return Err(OtherSchemaVersion { found: version }.into());
         }
 
@@ -137,13 +167,22 @@ impl IncidentDb {
         conn.pragma_update(None, "synchronous", "NORMAL")
             .context("no se pudo fijar PRAGMA synchronous = NORMAL")?;
 
-        if version == 0 {
-            // La tabla y la version van en la misma transaccion: una base no
-            // puede quedar con la tabla creada y la version en 0, ni al reves.
-            conn.execute_batch(&format!(
-                "BEGIN;\n{CREATE_INCIDENTS}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
-            ))
-            .context("no se pudo crear la tabla incidents")?;
+        // Las tablas y la version van en la misma transaccion: una base no
+        // puede quedar con la tabla creada y la version vieja, ni al reves. La
+        // base de version 1 solo necesita `clips`, y conserva sus filas.
+        match version {
+            0 => conn
+                .execute_batch(&format!(
+                    "BEGIN;\n{CREATE_INCIDENTS}\n{CREATE_CLIPS}\n\
+                     PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                ))
+                .context("no se pudieron crear las tablas")?,
+            1 => conn
+                .execute_batch(&format!(
+                    "BEGIN;\n{CREATE_CLIPS}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+                ))
+                .context("no se pudo migrar la base de la version 1 a la 2")?,
+            _ => {}
         }
         Ok(Self { conn })
     }
@@ -242,6 +281,116 @@ impl IncidentDb {
             .context("no se pudieron leer los incidentes abiertos")?;
         Ok(ids)
     }
+
+    /// Guarda el resultado del clip de un incidente. Si el incidente ya tiene
+    /// fila, no la cambia: el primer registro es el que vale (igual que
+    /// `record_opened`).
+    pub fn record_clip(&self, event: &ClipEvent, recorded_at_ms: u64) -> Result<ClipOutcome> {
+        let (incident_id, status, path, sha256, reason, from_ms, to_ms) = match event {
+            ClipEvent::ClipSealed(sealed) => (
+                &sealed.incident_id,
+                "sealed",
+                Some(sealed.path.as_str()),
+                Some(sealed.sha256.as_str()),
+                None,
+                sealed.from_ms,
+                sealed.to_ms,
+            ),
+            ClipEvent::ClipUnavailable(unavailable) => (
+                &unavailable.incident_id,
+                "unavailable",
+                None,
+                None,
+                Some(unavailable.reason.name()?),
+                unavailable.from_ms,
+                unavailable.to_ms,
+            ),
+        };
+        let inserted = self
+            .conn
+            .execute(
+                "INSERT INTO clips
+                    (incident_id, status, path, sha256, reason, from_ms, to_ms, recorded_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT (incident_id) DO NOTHING",
+                params![
+                    incident_id,
+                    status,
+                    path,
+                    sha256,
+                    reason,
+                    to_sql_integer(from_ms, "from_ms")?,
+                    to_sql_integer(to_ms, "to_ms")?,
+                    to_sql_integer(recorded_at_ms, "recorded_at_ms")?,
+                ],
+            )
+            .with_context(|| format!("no se pudo guardar el clip de {incident_id}"))?;
+        Ok(if inserted == 0 {
+            ClipOutcome::AlreadyExists
+        } else {
+            ClipOutcome::Inserted
+        })
+    }
+
+    /// Los incidentes sin fila en `clips` que se abrieron en `min_open_ms` o
+    /// despues, del mas viejo al mas nuevo. Son los cortes que quedaron
+    /// pendientes cuando BLACKBOX se cayo (ADR-10, Decision 6).
+    pub fn incidents_without_clip_since(&self, min_open_ms: u64) -> Result<Vec<UnclippedIncident>> {
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT i.incident_id, i.camera_id, i.opened_at_ms, i.closed_at_ms
+                 FROM incidents i
+                 WHERE i.opened_at_ms >= ?1
+                   AND NOT EXISTS (SELECT 1 FROM clips c WHERE c.incident_id = i.incident_id)
+                 ORDER BY i.opened_at_ms, i.incident_id",
+            )
+            .context("no se pudo preparar la busqueda de cortes pendientes")?;
+        let rows = stmt
+            .query_map(
+                params![to_sql_integer(min_open_ms, "min_open_ms")?],
+                |row| {
+                    let opened: i64 = row.get(2)?;
+                    let closed: Option<i64> = row.get(3)?;
+                    Ok(UnclippedIncident {
+                        incident_id: row.get(0)?,
+                        camera_id: row.get(1)?,
+                        opened_at_ms: u64::try_from(opened).unwrap_or(0),
+                        closed_at_ms: closed.map(|ms| u64::try_from(ms).unwrap_or(0)),
+                    })
+                },
+            )
+            .context("no se pudieron buscar los cortes pendientes")?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .context("no se pudieron leer los cortes pendientes")?;
+        Ok(rows)
+    }
+
+    /// Cuantos incidentes sin fila en `clips` se abrieron antes de
+    /// `min_open_ms`: sus segmentos ya no existen, no se cortan.
+    pub fn count_incidents_without_clip_before(&self, min_open_ms: u64) -> Result<u64> {
+        let count: i64 = self
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM incidents i
+                 WHERE i.opened_at_ms < ?1
+                   AND NOT EXISTS (SELECT 1 FROM clips c WHERE c.incident_id = i.incident_id)",
+                params![to_sql_integer(min_open_ms, "min_open_ms")?],
+                |row| row.get(0),
+            )
+            .context("no se pudieron contar los incidentes viejos sin clip")?;
+        Ok(u64::try_from(count).unwrap_or(0))
+    }
+}
+
+/// Un incidente que todavia no tiene fila en `clips`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnclippedIncident {
+    pub incident_id: String,
+    pub camera_id: String,
+    pub opened_at_ms: u64,
+    /// `None` mientras el incidente sigue abierto.
+    pub closed_at_ms: Option<u64>,
 }
 
 /// SQLite guarda enteros con signo de 64 bits. Un valor que no entra da
@@ -502,7 +651,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_gets_schema_version_1_wal_and_only_the_incidents_table() {
+    fn a_new_file_gets_schema_version_2_wal_and_the_incidents_and_clips_tables() {
         let db = IncidentDb::open(&fresh_db_path("esquema.db")).expect("abrir");
 
         let version: i64 = db
@@ -522,29 +671,232 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .expect("leer");
 
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         assert_eq!(journal_mode, "wal");
-        assert_eq!(tables, vec!["incidents".to_string()]);
+        assert_eq!(tables, vec!["clips".to_string(), "incidents".to_string()]);
+    }
+
+    /// Crea una base como la dejaba BLACKBOX antes de VORTEX-32a: version 1,
+    /// sin la tabla `clips`, con dos incidentes.
+    fn version_1_database(name: &str) -> PathBuf {
+        let path = fresh_db_path(name);
+        let conn = Connection::open(&path).expect("crear");
+        conn.execute_batch(CREATE_INCIDENTS).expect("tabla v1");
+        conn.execute_batch(
+            "INSERT INTO incidents VALUES ('inc-a', 1700000000000, 1700000002000, 'left_zone',
+                 'cam_industrial_01', 3, 7, 'no_helmet', 'r', 'emergency_stop');
+             INSERT INTO incidents VALUES ('inc-b', 1700000005000, NULL, NULL,
+                 'cam_industrial_01', 3, 8, 'no_vest', 'r', 'warning');",
+        )
+        .expect("filas v1");
+        conn.pragma_update(None, "user_version", 1)
+            .expect("version 1");
+        path
+    }
+
+    #[test]
+    fn a_version_1_database_is_migrated_to_2_and_keeps_its_rows() {
+        let path = version_1_database("migracion.db");
+
+        let db = IncidentDb::open(&path).expect("abrir y migrar");
+
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, 2);
+        let ids: Vec<String> = rows(&db).into_iter().map(|r| r.incident_id).collect();
+        assert_eq!(ids, vec!["inc-a".to_string(), "inc-b".to_string()]);
+        let clips: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM clips", [], |r| r.get(0))
+            .expect("la tabla clips existe");
+        assert_eq!(clips, 0);
+        // Y se puede usar: la migracion no deja la base a medias.
+        db.record_clip(&sealed_event("inc-a"), 1_700_000_100_000)
+            .expect("guardar clip");
+    }
+
+    #[test]
+    fn a_migrated_database_opens_again_without_changes() {
+        let path = version_1_database("migracion_dos_veces.db");
+        IncidentDb::open(&path).expect("migrar");
+        let db = IncidentDb::open(&path).expect("reabrir");
+        assert_eq!(rows(&db).len(), 2);
+    }
+
+    fn sealed_event(id: &str) -> ClipEvent {
+        ClipEvent::ClipSealed(crate::clips::ClipSealed {
+            incident_id: id.to_string(),
+            camera_id: "cam_industrial_01".to_string(),
+            path: format!("clips/{id}.mp4"),
+            sha256: "a".repeat(64),
+            from_ms: 1_699_999_990_000,
+            to_ms: 1_700_000_030_000,
+        })
+    }
+
+    fn unavailable_event(id: &str) -> ClipEvent {
+        ClipEvent::ClipUnavailable(crate::clips::ClipUnavailable {
+            incident_id: id.to_string(),
+            camera_id: "cam_industrial_01".to_string(),
+            reason: crate::clips::Reason::MissingSegments,
+            from_ms: 1_699_999_985_000,
+            to_ms: 1_700_000_017_000,
+        })
+    }
+
+    /// Las filas de `clips`: todo menos `recorded_at_ms`.
+    #[allow(clippy::type_complexity)]
+    fn clip_rows(
+        db: &IncidentDb,
+    ) -> Vec<(
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        i64,
+        i64,
+        i64,
+    )> {
+        db.conn
+            .prepare(
+                "SELECT incident_id, status, path, sha256, reason, from_ms, to_ms, recorded_at_ms
+                 FROM clips ORDER BY incident_id",
+            )
+            .expect("preparar")
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })
+            .expect("consultar")
+            .collect::<rusqlite::Result<_>>()
+            .expect("leer")
+    }
+
+    #[test]
+    fn a_sealed_and_an_unavailable_clip_fill_only_their_own_columns() {
+        let db = IncidentDb::open(&fresh_db_path("clips_filas.db")).expect("abrir");
+        db.record_clip(&sealed_event("inc-a"), 11).expect("sealed");
+        db.record_clip(&unavailable_event("inc-b"), 22)
+            .expect("unavailable");
+
+        assert_eq!(
+            clip_rows(&db),
+            vec![
+                (
+                    "inc-a".to_string(),
+                    "sealed".to_string(),
+                    Some("clips/inc-a.mp4".to_string()),
+                    Some("a".repeat(64)),
+                    None,
+                    1_699_999_990_000,
+                    1_700_000_030_000,
+                    11
+                ),
+                (
+                    "inc-b".to_string(),
+                    "unavailable".to_string(),
+                    None,
+                    None,
+                    Some("missing_segments".to_string()),
+                    1_699_999_985_000,
+                    1_700_000_017_000,
+                    22
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_second_clip_record_for_the_same_incident_does_not_change_the_row() {
+        let db = IncidentDb::open(&fresh_db_path("clips_doble.db")).expect("abrir");
+        assert_eq!(
+            db.record_clip(&sealed_event("inc-a"), 11).expect("primero"),
+            ClipOutcome::Inserted
+        );
+        let before = clip_rows(&db);
+
+        let again = db
+            .record_clip(&unavailable_event("inc-a"), 99)
+            .expect("segundo");
+
+        assert_eq!(again, ClipOutcome::AlreadyExists);
+        assert_eq!(clip_rows(&db), before);
+    }
+
+    #[test]
+    fn pending_clips_are_the_incidents_without_a_clip_opened_inside_the_window() {
+        let db = IncidentDb::open(&fresh_db_path("clips_pendientes.db")).expect("abrir");
+        let open_at = |id: &str, ms: u64| {
+            let mut o = opened(id);
+            o.timestamp_ms = ms;
+            db.record_opened(&o).expect("abrir");
+        };
+        open_at("inc-viejo", 1_000);
+        open_at("inc-limite", 5_000);
+        open_at("inc-con-clip", 6_000);
+        open_at("inc-reciente", 7_000);
+        db.record_closed(&closed("inc-reciente", 8_000, CloseReason::LeftZone))
+            .expect("cerrar");
+        db.record_clip(&sealed_event("inc-con-clip"), 1)
+            .expect("clip");
+        db.record_clip(&unavailable_event("inc-viejo"), 1)
+            .expect("clip");
+
+        let pending = db.incidents_without_clip_since(5_000).expect("consultar");
+
+        let summary: Vec<(String, u64, Option<u64>)> = pending
+            .into_iter()
+            .map(|p| (p.incident_id, p.opened_at_ms, p.closed_at_ms))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("inc-limite".to_string(), 5_000, None),
+                ("inc-reciente".to_string(), 7_000, Some(8_000)),
+            ]
+        );
+        // Los sin clip anteriores al limite solo se cuentan.
+        assert_eq!(
+            db.count_incidents_without_clip_before(5_000)
+                .expect("contar"),
+            0
+        );
+        assert_eq!(
+            db.count_incidents_without_clip_before(5_001)
+                .expect("contar"),
+            1
+        );
     }
 
     #[test]
     fn a_database_with_another_schema_version_is_rejected() {
-        let path = fresh_db_path("version_2.db");
+        let path = fresh_db_path("version_3.db");
         {
             let conn = Connection::open(&path).expect("crear");
-            conn.pragma_update(None, "user_version", 2)
+            conn.pragma_update(None, "user_version", 3)
                 .expect("fijar version");
         }
 
         let err = match IncidentDb::open(&path) {
-            Ok(_) => panic!("una base version 2 no se debe abrir"),
+            Ok(_) => panic!("una base version 3 no se debe abrir"),
             Err(err) => err,
         };
         assert_eq!(
             err.downcast_ref::<OtherSchemaVersion>(),
-            Some(&OtherSchemaVersion { found: 2 }),
+            Some(&OtherSchemaVersion { found: 3 }),
             "{err:#}"
         );
-        assert!(format!("{err:#}").contains("version 2"), "{err:#}");
+        assert!(format!("{err:#}").contains("version 3"), "{err:#}");
     }
 }

@@ -68,10 +68,14 @@ use serde::Deserialize;
 use serde::de::value::MapDeserializer;
 use serde_json::Value;
 
+use blackbox::clips::{
+    self, CLIPS_DIR_ENV, ClipQueue, Cutter, DEFAULT_CLIPS_DIR, Pending, is_own_type,
+};
 use blackbox::db::{CloseOutcome, IncidentDb, OpenOutcome, OtherSchemaVersion};
 use blackbox::integrity::read_secret_file;
 use blackbox::logger::{self, LastLine};
 use common::messages::{CloseReason, EngineStarted, EvidenceEvent, IncidentClosed};
+use common::segments::{DEFAULT_SEGMENTS_DIR, SEGMENTS_DIR_ENV};
 
 /// Debe coincidir con `vortex::network::BLACKBOX_PUSH_ADDR` (puerto 5559).
 /// VORTEX conecta como PUSH a `tcp://localhost:5559`; este lado bindea.
@@ -136,13 +140,32 @@ fn main() -> anyhow::Result<()> {
 
     let db = open_database(Path::new(DB_PATH))?;
 
+    let cutter = Cutter::new(
+        std::env::var_os(SEGMENTS_DIR_ENV)
+            .map_or_else(|| PathBuf::from(DEFAULT_SEGMENTS_DIR), PathBuf::from),
+        std::env::var_os(CLIPS_DIR_ENV)
+            .map_or_else(|| PathBuf::from(DEFAULT_CLIPS_DIR), PathBuf::from),
+    );
+    // Los cortes que quedaron pendientes cuando BLACKBOX se cayo. Sin base no
+    // hay de donde sacarlos y la cola arranca vacia.
+    let mut clip_queue = match db.as_ref() {
+        Some(db) => ClipQueue::from_database(db, clips::now_ms(), &log_path, &secret),
+        None => ClipQueue::new(),
+    };
+
     let ctx = zmq::Context::new();
     let socket = ctx.socket(zmq::PULL)?;
     socket.bind(VORTEX_BLACKBOX_BIND_ADDR)?;
+    // Sin timeout el `recv` se bloquearia hasta el proximo mensaje y un corte
+    // vencido esperaria a que VORTEX hable. Con 1 s, los cortes se revisan al
+    // menos una vez por segundo.
+    socket.set_rcvtimeo(RECV_TIMEOUT_MS)?;
     tracing::info!(
         addr = VORTEX_BLACKBOX_BIND_ADDR,
         log_path = LOG_PATH,
         db_path = DB_PATH,
+        segments_dir = %cutter.segments_dir.display(),
+        clips_dir = %cutter.clips_dir.display(),
         con_base = db.is_some(),
         "BLACKBOX escuchando"
     );
@@ -152,16 +175,21 @@ fn main() -> anyhow::Result<()> {
     // silencio mientras VORTEX sigue emitiendo evidencia es peor que uno que
     // tarda un poco en recuperarse. `consecutive_failures` solo cuenta
     // errores del socket, no mensajes invalidos (esos se descartan y se sigue
-    // leyendo).
+    // leyendo) ni el timeout de lectura (ver `on_socket_error`).
     let mut consecutive_failures: u32 = 0;
 
     loop {
         match socket.recv_string(0) {
             Ok(Ok(raw_json)) => {
                 consecutive_failures = 0;
-                if let Err(err) =
-                    process_event(&raw_json, &log_path, &secret, db.as_ref(), &TYPE_WARNINGS)
-                {
+                if let Err(err) = process_event(
+                    &raw_json,
+                    &log_path,
+                    &secret,
+                    db.as_ref(),
+                    &TYPE_WARNINGS,
+                    &mut clip_queue,
+                ) {
                     tracing::warn!(error = %format!("{err:#}"), "mensaje invalido, se descarta");
                 }
             }
@@ -170,13 +198,42 @@ fn main() -> anyhow::Result<()> {
                 tracing::warn!("mensaje de VORTEX no es UTF-8 valido, se descarta");
             }
             Err(err) => {
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                let wait = backoff(consecutive_failures);
-                tracing::error!(%err, intento = consecutive_failures, espera_ms = wait.as_millis() as u64, "error recibiendo del socket ZeroMQ, reintentando");
-                std::thread::sleep(wait);
+                if let Some(wait) = on_socket_error(err, &mut consecutive_failures) {
+                    std::thread::sleep(wait);
+                }
             }
         }
+        // Despues de cada mensaje y de cada timeout. El corte corre en este
+        // mismo hilo: mientras dura, ZeroMQ encola lo que mande VORTEX.
+        clips::process_due(
+            &mut clip_queue,
+            clips::now_ms(),
+            &cutter,
+            &log_path,
+            &secret,
+            db.as_ref(),
+        );
     }
+}
+
+/// Cuanto espera el `recv` antes de devolver el control al bucle.
+const RECV_TIMEOUT_MS: i32 = 1_000;
+
+/// Que hacer con un error de `recv`. Devuelve cuanto esperar antes de
+/// reintentar, o `None` si no hay que esperar.
+///
+/// El timeout de `RECV_TIMEOUT_MS` llega como `EAGAIN`: es el funcionamiento
+/// normal de un socket sin mensajes, no una falla. No suma al contador ni
+/// dispara la espera creciente, o un BLACKBOX en una instalacion tranquila
+/// terminaria esperando 5 s entre lecturas.
+fn on_socket_error(err: zmq::Error, consecutive_failures: &mut u32) -> Option<Duration> {
+    if err == zmq::Error::EAGAIN {
+        return None;
+    }
+    *consecutive_failures = consecutive_failures.saturating_add(1);
+    let wait = backoff(*consecutive_failures);
+    tracing::error!(%err, intento = *consecutive_failures, espera_ms = wait.as_millis() as u64, "error recibiendo del socket ZeroMQ, reintentando");
+    Some(wait)
 }
 
 /// La clave de firma, o `None` despues de registrar por que BLACKBOX no
@@ -252,7 +309,8 @@ fn open_database(path: &Path) -> anyhow::Result<Option<IncidentDb>> {
 }
 
 /// Parsea un mensaje crudo, lo agrega al log firmado y, si es un
-/// `EvidenceEvent` y hay base, lo guarda en la base. Devuelve `Err`, sin
+/// `EvidenceEvent` y hay base, lo guarda en la base. Una apertura entra en la
+/// cola de cortes y un cierre la completa (ver `blackbox::clips`). Devuelve `Err`, sin
 /// escribir nada, si no es JSON o no se puede firmar (ver
 /// `logger::append_message`). Un error de la base no es un `Err`: la linea ya
 /// quedo firmada y el mensaje no era invalido.
@@ -262,19 +320,48 @@ fn process_event(
     secret: &[u8],
     db: Option<&IncidentDb>,
     unknown_types: &UnknownTypeWarnings,
+    clip_queue: &mut ClipQueue,
 ) -> anyhow::Result<()> {
     let message: Value = serde_json::from_str(raw_json).context("el mensaje no es JSON valido")?;
+    // `clip_sealed` y `clip_unavailable` los escribe solo BLACKBOX (ver
+    // `blackbox::clips`). Si se firmaran viniendo del socket, un proceso local
+    // podria sellar un clip que no existe y la evidencia no lo distinguiria de
+    // uno cortado de verdad.
+    if let Some(kind) = message.get("type").and_then(Value::as_str)
+        && is_own_type(kind)
+    {
+        anyhow::bail!(
+            "el tipo {kind} lo escribe solo BLACKBOX: llego por el socket de VORTEX y no se firma"
+        );
+    }
     logger::append_message(log_path, &message, secret)?;
 
     match classify(&message) {
         Signed::Event(EvidenceEvent::EngineStarted(started)) => {
-            close_orphans(&started, log_path, secret, db, unknown_types);
+            close_orphans(&started, log_path, secret, db, unknown_types, clip_queue);
         }
         Signed::Event(event) => {
             // Sin base ya se aviso al arrancar; repetirlo en cada mensaje no
-            // agrega nada.
-            if let Some(db) = db {
-                store(db, &event);
+            // agrega nada. Una apertura repetida no agrega otro corte: el
+            // incidente ya tiene el suyo.
+            let first_time = db.is_none_or(|db| store(db, &event));
+            match event {
+                EvidenceEvent::IncidentOpened(opened) if first_time => clips::enqueue(
+                    clip_queue,
+                    Pending {
+                        incident_id: opened.incident_id,
+                        camera_id: opened.camera_id,
+                        open_ms: opened.timestamp_ms,
+                        close_ms: None,
+                    },
+                    log_path,
+                    secret,
+                    db,
+                ),
+                EvidenceEvent::IncidentClosed(closed) => {
+                    clip_queue.set_closed(&closed.incident_id, closed.timestamp_ms);
+                }
+                _ => {}
             }
         }
         Signed::UnknownType(kind) => {
@@ -406,6 +493,7 @@ fn close_orphans(
     secret: &[u8],
     db: Option<&IncidentDb>,
     unknown_types: &UnknownTypeWarnings,
+    clip_queue: &mut ClipQueue,
 ) {
     let Some(db) = db else {
         tracing::warn!(
@@ -435,7 +523,9 @@ fn close_orphans(
         });
         let result = serde_json::to_string(&closed)
             .context("no se pudo serializar el cierre")
-            .and_then(|raw| process_event(&raw, log_path, secret, Some(db), unknown_types));
+            .and_then(|raw| {
+                process_event(&raw, log_path, secret, Some(db), unknown_types, clip_queue)
+            });
         match result {
             Ok(()) => closed_count += 1,
             Err(err) => tracing::error!(
@@ -454,16 +544,22 @@ fn close_orphans(
 
 /// Guarda un evento en la base. No devuelve el error: lo registra, porque la
 /// evidencia ya esta en el log y BLACKBOX tiene que seguir recibiendo.
-fn store(db: &IncidentDb, event: &EvidenceEvent) {
+///
+/// Devuelve `false` solo para una apertura repetida (la fila ya existia): ese
+/// incidente ya tiene, o ya tuvo, su corte de clip.
+fn store(db: &IncidentDb, event: &EvidenceEvent) -> bool {
     match event {
         // No tiene fila propia: cierra las de otros (ver `close_orphans`).
         EvidenceEvent::EngineStarted(_) => {}
         EvidenceEvent::IncidentOpened(opened) => match db.record_opened(opened) {
             Ok(OpenOutcome::Inserted) => {}
-            Ok(OpenOutcome::AlreadyExists) => tracing::warn!(
-                incident_id = %opened.incident_id,
-                "apertura repetida: la fila del incidente ya existia y no se cambia"
-            ),
+            Ok(OpenOutcome::AlreadyExists) => {
+                tracing::warn!(
+                    incident_id = %opened.incident_id,
+                    "apertura repetida: la fila del incidente ya existia y no se cambia"
+                );
+                return false;
+            }
             Err(err) => tracing::error!(
                 incident_id = %opened.incident_id,
                 error = %format!("{err:#}"),
@@ -487,6 +583,7 @@ fn store(db: &IncidentDb, event: &EvidenceEvent) {
             ),
         },
     }
+    true
 }
 
 /// Backoff exponencial acotado: 100ms, 200ms, 400ms... hasta un techo de 5s.
@@ -713,6 +810,7 @@ mod tests {
             secret,
             Some(&db),
             &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
         )
         .expect("apertura valida");
         assert_eq!(
@@ -730,6 +828,7 @@ mod tests {
             secret,
             Some(&db),
             &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
         )
         .expect("cierre valido");
 
@@ -767,6 +866,7 @@ mod tests {
                 b"clave-de-test",
                 Some(&db),
                 &UnknownTypeWarnings::new(),
+                &mut ClipQueue::new(),
             );
             assert!(result.is_err(), "{raw}");
         }
@@ -791,6 +891,7 @@ mod tests {
                     b"clave-de-test",
                     Some(&db),
                     &warnings,
+                    &mut ClipQueue::new(),
                 )
                 .expect("se firma igual");
             }
@@ -817,8 +918,15 @@ mod tests {
         let closed =
             r#"{"type":"incident_closed","incident_id":"x","timestamp_ms":1,"reason":"left_zone"}"#;
 
-        process_event(closed, &log_path, b"clave-de-test", Some(&db), &warnings)
-            .expect("cierre valido");
+        process_event(
+            closed,
+            &log_path,
+            b"clave-de-test",
+            Some(&db),
+            &warnings,
+            &mut ClipQueue::new(),
+        )
+        .expect("cierre valido");
         assert!(warnings.first_time("incident_closed"));
     }
 
@@ -843,10 +951,24 @@ mod tests {
             .expect("crear triggers");
 
         let warnings = UnknownTypeWarnings::new();
-        process_event(OPENED, &log_path, secret, Some(&db), &warnings)
-            .expect("un error de la base no es un mensaje invalido");
-        process_event(CLOSED, &log_path, secret, Some(&db), &warnings)
-            .expect("y el siguiente mensaje tambien se procesa");
+        process_event(
+            OPENED,
+            &log_path,
+            secret,
+            Some(&db),
+            &warnings,
+            &mut ClipQueue::new(),
+        )
+        .expect("un error de la base no es un mensaje invalido");
+        process_event(
+            CLOSED,
+            &log_path,
+            secret,
+            Some(&db),
+            &warnings,
+            &mut ClipQueue::new(),
+        )
+        .expect("y el siguiente mensaje tambien se procesa");
 
         let lines = written_lines(&log_path);
         assert_eq!(lines.len(), 2, "las dos lineas firmadas quedaron en el log");
@@ -879,6 +1001,7 @@ mod tests {
             b"clave-de-test",
             Some(&db),
             &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
         );
 
         assert!(result.is_err(), "el log rechaza un mensaje con hmac");
@@ -914,8 +1037,24 @@ mod tests {
         let log_path = fresh_log_path("sin_base.jsonl");
         let secret = b"clave-de-test";
         let warnings = UnknownTypeWarnings::new();
-        process_event(OPENED, &log_path, secret, db.as_ref(), &warnings).expect("apertura");
-        process_event(CLOSED, &log_path, secret, db.as_ref(), &warnings).expect("cierre");
+        process_event(
+            OPENED,
+            &log_path,
+            secret,
+            db.as_ref(),
+            &warnings,
+            &mut ClipQueue::new(),
+        )
+        .expect("apertura");
+        process_event(
+            CLOSED,
+            &log_path,
+            secret,
+            db.as_ref(),
+            &warnings,
+            &mut ClipQueue::new(),
+        )
+        .expect("cierre");
         let lines = written_lines(&log_path);
         assert_eq!(lines.len(), 2);
         for line in &lines {
@@ -931,15 +1070,15 @@ mod tests {
         }
         rusqlite::Connection::open(&db_path)
             .expect("crear")
-            .pragma_update(None, "user_version", 2)
+            .pragma_update(None, "user_version", 3)
             .expect("fijar version");
 
         let err = match open_database(&db_path) {
-            Ok(_) => panic!("una base version 2 tiene que impedir arrancar"),
+            Ok(_) => panic!("una base version 3 tiene que impedir arrancar"),
             Err(err) => format!("{err:#}"),
         };
         assert!(err.contains("no arranca"), "{err}");
-        assert!(err.contains("version 2"), "{err}");
+        assert!(err.contains("version 3"), "{err}");
     }
 
     #[test]
@@ -968,8 +1107,15 @@ mod tests {
 
         let ((), logs) = capture_logs(|| {
             for raw in [opened, opened, opened, closed, closed] {
-                process_event(raw, &log_path, b"clave-de-test", Some(&db), &warnings)
-                    .expect("se firma igual");
+                process_event(
+                    raw,
+                    &log_path,
+                    b"clave-de-test",
+                    Some(&db),
+                    &warnings,
+                    &mut ClipQueue::new(),
+                )
+                .expect("se firma igual");
             }
         });
 
@@ -1013,6 +1159,7 @@ mod tests {
                 SECRET,
                 Some(&db),
                 &UnknownTypeWarnings::new(),
+                &mut ClipQueue::new(),
             )
             .expect("mensaje valido");
         }
@@ -1031,6 +1178,7 @@ mod tests {
             SECRET,
             Some(&db),
             &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
         )
         .expect("engine_started valido");
 
@@ -1067,6 +1215,7 @@ mod tests {
             SECRET,
             Some(&db),
             &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
         )
         .expect("engine_started valido");
 
@@ -1096,6 +1245,7 @@ mod tests {
             SECRET,
             Some(&db),
             &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
         )
         .expect("primer engine_started");
         let rows_after_first = db_rows(&db_path);
@@ -1107,6 +1257,7 @@ mod tests {
             SECRET,
             Some(&db),
             &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
         )
         .expect("segundo engine_started");
 
@@ -1134,6 +1285,7 @@ mod tests {
                 SECRET,
                 None,
                 &UnknownTypeWarnings::new(),
+                &mut ClipQueue::new(),
             )
             .expect("se firma igual");
         });
@@ -1142,5 +1294,588 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0]["type"], "engine_started");
         assert_eq!(log_lines(&logs, "WARN", "no tiene base"), 1, "{logs}");
+    }
+
+    // --- Clips --------------------------------------------------------------
+
+    use blackbox::clips::{self, ClipQueue, Cutter, Pending};
+
+    /// La apertura de los tests de clips. La ventana de un cierre a +2 s es
+    /// de `T - 15 s` a `T + 17 s`.
+    const T: u64 = 1_700_000_000_000;
+    const CLIP_INCIDENT: &str = "0192f0c4-7a3b-7c2d-9e1f-0123456789ab";
+
+    /// `AAAAMMDDTHHMMSS.ts` de una hora en milisegundos desde 1970 (UTC).
+    fn segment_name(ms: u64) -> String {
+        let secs = ms / 1_000;
+        let days = i64::try_from(secs / 86_400).expect("dias");
+        let rest = secs % 86_400;
+        // `civil_from_days` de Howard Hinnant.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        format!(
+            "{year:04}{month:02}{day:02}T{:02}{:02}{:02}.ts",
+            rest / 3_600,
+            (rest / 60) % 60,
+            rest % 60
+        )
+    }
+
+    #[test]
+    fn segment_name_matches_the_recorder_pattern() {
+        let ms = 1_794_410_859_000;
+        assert_eq!(segment_name(ms), "20261111T152739.ts");
+        assert_eq!(common::segments::segment_time_ms(&segment_name(T)), Some(T));
+    }
+
+    /// Directorio propio de un test, vacio.
+    fn fresh_dir(name: &str) -> PathBuf {
+        let dir = test_dir().join(name);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("crear directorio");
+        dir
+    }
+
+    /// Segmentos de 4 s de `camera`, de `from_ms` a `to_ms`, con contenido
+    /// falso: los tests de este grupo cortan con `fake_ffmpeg`.
+    fn write_segments(root: &Path, camera: &str, from_ms: u64, to_ms: u64) {
+        let dir = root.join(camera);
+        std::fs::create_dir_all(&dir).expect("crear segmentos");
+        let mut ms = from_ms;
+        while ms <= to_ms {
+            std::fs::write(dir.join(segment_name(ms)), b"segmento").expect("segmento");
+            ms += 4_000;
+        }
+    }
+
+    /// Un `ffmpeg` falso: escribe "clip falso" en el ultimo argumento, que es
+    /// la salida. Se escribe una sola vez para todo el proceso de test.
+    fn fake_ffmpeg() -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        static PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        PATH.get_or_init(|| {
+            let path = test_dir().join("ffmpeg_falso.sh");
+            std::fs::write(
+                &path,
+                "#!/bin/sh\nfor last; do :; done\nprintf 'clip falso' > \"$last\"\n",
+            )
+            .expect("script");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("permisos");
+            path
+        })
+        .clone()
+    }
+
+    /// Un cutter que usa `fake_ffmpeg`, con segmentos y clips en `root`.
+    fn fake_cutter(root: &Path) -> Cutter {
+        let mut cutter = Cutter::new(root.join("segments"), root.join("clips"));
+        cutter.ffmpeg = fake_ffmpeg();
+        cutter
+    }
+
+    fn closed_message(incident_id: &str, timestamp_ms: u64) -> String {
+        format!(
+            r#"{{"type":"incident_closed","incident_id":"{incident_id}","timestamp_ms":{timestamp_ms},"reason":"left_zone"}}"#
+        )
+    }
+
+    fn opened_in(incident_id: &str, camera_id: &str, timestamp_ms: u64) -> String {
+        format!(
+            r#"{{"type":"incident_opened","incident_id":"{incident_id}","track_id":7,"zone_id":3,"camera_id":"{camera_id}","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":{timestamp_ms}}}"#
+        )
+    }
+
+    fn send(
+        raw: &str,
+        log: &Path,
+        db: Option<&IncidentDb>,
+        queue: &mut ClipQueue,
+    ) -> anyhow::Result<()> {
+        process_event(raw, log, SECRET, db, &UnknownTypeWarnings::new(), queue)
+    }
+
+    fn line_types(log: &Path) -> Vec<String> {
+        written_lines(log)
+            .iter()
+            .map(|l| l["type"].as_str().expect("type").to_string())
+            .collect()
+    }
+
+    /// `(status, path, reason)` de las filas de `clips`.
+    fn clip_db_rows(path: &Path) -> Vec<(String, String, Option<String>, Option<String>)> {
+        let conn = rusqlite::Connection::open(path).expect("abrir para leer");
+        let mut stmt = conn
+            .prepare("SELECT incident_id, status, sha256, reason FROM clips ORDER BY incident_id")
+            .expect("preparar");
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .expect("consultar")
+            .collect::<rusqlite::Result<_>>()
+            .expect("leer filas")
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .map(|e| {
+                        e.expect("entrada")
+                            .file_name()
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn an_incident_with_its_segments_ends_with_open_close_and_clip_sealed_in_that_order() {
+        let root = fresh_dir("clip_completo");
+        let log = fresh_log_path("clip_completo.jsonl");
+        let (db, db_path) = fresh_db("clip_completo.db");
+        write_segments(
+            &root.join("segments"),
+            "cam_industrial_01",
+            T - 20_000,
+            T + 40_000,
+        );
+        let cutter = fake_cutter(&root);
+        let mut queue = ClipQueue::new();
+
+        send(
+            &opened_in(CLIP_INCIDENT, "cam_industrial_01", T),
+            &log,
+            Some(&db),
+            &mut queue,
+        )
+        .expect("apertura");
+        send(
+            &closed_message(CLIP_INCIDENT, T + 2_000),
+            &log,
+            Some(&db),
+            &mut queue,
+        )
+        .expect("cierre");
+        // Antes de vencer (T + 27 s) no se corta nada.
+        assert_eq!(
+            clips::process_due(&mut queue, T + 26_999, &cutter, &log, SECRET, Some(&db)),
+            0
+        );
+        assert_eq!(line_types(&log), vec!["incident_opened", "incident_closed"]);
+
+        assert_eq!(
+            clips::process_due(&mut queue, T + 27_000, &cutter, &log, SECRET, Some(&db)),
+            1
+        );
+
+        assert_eq!(
+            line_types(&log),
+            vec!["incident_opened", "incident_closed", "clip_sealed"]
+        );
+        let sealed = written_lines(&log).pop().expect("ultima linea");
+        assert_eq!(sealed["incident_id"], CLIP_INCIDENT);
+        assert_eq!(sealed["camera_id"], "cam_industrial_01");
+        assert_eq!(sealed["path"], format!("clips/{CLIP_INCIDENT}.mp4"));
+        // Hash de "clip falso", calculado aparte con sha256sum.
+        assert_eq!(
+            sealed["sha256"],
+            "a87b4612c30454d241736a75570d7cca7c2d7b1aad22a00a9b88f11a2ba656cd"
+        );
+        // Cubre lo que pidio: del segmento anterior a `from` al posterior a `to`.
+        assert_eq!(sealed["from_ms"], T - 16_000);
+        assert_eq!(sealed["to_ms"], T + 20_000);
+        assert!(blackbox::integrity::verify_entry(&sealed, SECRET).expect("bien formada"));
+        assert_eq!(
+            clip_db_rows(&db_path),
+            vec![(
+                CLIP_INCIDENT.to_string(),
+                "sealed".to_string(),
+                Some(sealed["sha256"].as_str().expect("hash").to_string()),
+                None
+            )]
+        );
+        assert_eq!(
+            files_in(&root.join("clips")),
+            vec![format!("{CLIP_INCIDENT}.mp4")]
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn without_segments_the_incident_gets_clip_unavailable_and_no_file() {
+        let root = fresh_dir("clip_sin_segmentos");
+        let log = fresh_log_path("clip_sin_segmentos.jsonl");
+        let (db, db_path) = fresh_db("clip_sin_segmentos.db");
+        let cutter = fake_cutter(&root);
+        let mut queue = ClipQueue::new();
+
+        send(
+            &opened_in(CLIP_INCIDENT, "cam_industrial_01", T),
+            &log,
+            Some(&db),
+            &mut queue,
+        )
+        .expect("apertura");
+        send(
+            &closed_message(CLIP_INCIDENT, T + 2_000),
+            &log,
+            Some(&db),
+            &mut queue,
+        )
+        .expect("cierre");
+        clips::process_due(&mut queue, T + 27_000, &cutter, &log, SECRET, Some(&db));
+
+        let last = written_lines(&log).pop().expect("ultima linea");
+        assert_eq!(last["type"], "clip_unavailable");
+        assert_eq!(last["reason"], "missing_segments");
+        assert_eq!(last["from_ms"], T - 15_000);
+        assert_eq!(last["to_ms"], T + 17_000);
+        assert_eq!(
+            clip_db_rows(&db_path),
+            vec![(
+                CLIP_INCIDENT.to_string(),
+                "unavailable".to_string(),
+                None,
+                Some("missing_segments".to_string())
+            )]
+        );
+        assert!(files_in(&root.join("clips")).is_empty());
+    }
+
+    #[test]
+    fn a_camera_id_that_leaves_the_directory_is_invalid_and_touches_nothing() {
+        let root = fresh_dir("clip_id_invalido");
+        let log = fresh_log_path("clip_id_invalido.jsonl");
+        let (db, _) = fresh_db("clip_id_invalido.db");
+        let cutter = fake_cutter(&root);
+        let mut queue = ClipQueue::new();
+
+        for (n, (incident, camera)) in [
+            (CLIP_INCIDENT, "../x"),
+            (CLIP_INCIDENT, "../../etc"),
+            ("../escapa", "cam_industrial_01"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let log_n = fresh_log_path(&format!("clip_id_invalido_{n}.jsonl"));
+            let mut queue_n = ClipQueue::new();
+            send(&opened_in(incident, camera, T), &log_n, None, &mut queue_n).expect("apertura");
+            clips::process_due(&mut queue_n, T + 200_000, &cutter, &log_n, SECRET, None);
+            let last = written_lines(&log_n).pop().expect("ultima linea");
+            assert_eq!(last["type"], "clip_unavailable", "{camera}");
+            assert_eq!(last["reason"], "invalid_id", "{camera}");
+        }
+        // Y con base, una vez.
+        send(
+            &opened_in(CLIP_INCIDENT, "../x", T),
+            &log,
+            Some(&db),
+            &mut queue,
+        )
+        .expect("apertura");
+        clips::process_due(&mut queue, T + 200_000, &cutter, &log, SECRET, Some(&db));
+
+        // Ni `segments/` ni `clips/` se crearon, ni nada fuera de ellos.
+        assert_eq!(files_in(&root), Vec::<String>::new());
+    }
+
+    #[test]
+    fn clip_messages_that_arrive_by_the_socket_are_rejected_without_signing() {
+        let log = fresh_log_path("clip_por_el_socket.jsonl");
+        let (db, db_path) = fresh_db("clip_por_el_socket.db");
+        let mut queue = ClipQueue::new();
+        send(OPENED, &log, Some(&db), &mut queue).expect("apertura");
+        let before = std::fs::read_to_string(&log).expect("log");
+
+        for raw in [
+            format!(
+                r#"{{"type":"clip_sealed","incident_id":"{CLIP_INCIDENT}","camera_id":"cam_industrial_01","path":"clips/x.mp4","sha256":"{HEX_64}","from_ms":1,"to_ms":2}}"#
+            ),
+            format!(
+                r#"{{"type":"clip_unavailable","incident_id":"{CLIP_INCIDENT}","camera_id":"cam_industrial_01","reason":"missing_segments","from_ms":1,"to_ms":2}}"#
+            ),
+        ] {
+            let err = send(&raw, &log, Some(&db), &mut queue).expect_err("se rechaza");
+            assert!(format!("{err:#}").contains("solo BLACKBOX"), "{err:#}");
+        }
+
+        assert_eq!(std::fs::read_to_string(&log).expect("log"), before);
+        assert!(clip_db_rows(&db_path).is_empty());
+    }
+
+    #[test]
+    fn an_opening_with_500_pending_is_recorded_as_queue_full() {
+        let log = fresh_log_path("clip_cola_llena.jsonl");
+        let (db, db_path) = fresh_db("clip_cola_llena.db");
+        let mut queue = ClipQueue::new();
+        for n in 0..500 {
+            send(
+                &opened_in(&format!("inc-{n}"), "cam", T),
+                &log,
+                Some(&db),
+                &mut queue,
+            )
+            .expect("apertura");
+        }
+        assert_eq!(queue.len(), 500);
+        assert!(!line_types(&log).iter().any(|t| t.starts_with("clip_")));
+
+        send(&opened_in("inc-501", "cam", T), &log, Some(&db), &mut queue).expect("apertura");
+
+        let last = written_lines(&log).pop().expect("ultima linea");
+        assert_eq!(last["type"], "clip_unavailable");
+        assert_eq!(last["reason"], "queue_full");
+        assert_eq!(last["incident_id"], "inc-501");
+        assert_eq!(queue.len(), 500);
+        assert_eq!(
+            clip_db_rows(&db_path),
+            vec![(
+                "inc-501".to_string(),
+                "unavailable".to_string(),
+                None,
+                Some("queue_full".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn a_pending_incident_in_the_database_is_cut_after_a_restart() {
+        let root = fresh_dir("clip_reinicio");
+        let log = fresh_log_path("clip_reinicio.jsonl");
+        let (db, db_path) = fresh_db("clip_reinicio.db");
+        write_segments(
+            &root.join("segments"),
+            "cam_industrial_01",
+            T - 20_000,
+            T + 140_000,
+        );
+        // El "arranque anterior": firma la apertura y se cae sin cortar.
+        {
+            let mut queue = ClipQueue::new();
+            send(
+                &opened_in(CLIP_INCIDENT, "cam_industrial_01", T),
+                &log,
+                Some(&db),
+                &mut queue,
+            )
+            .expect("apertura");
+        }
+        // Un incidente viejo sin clip: no se corta ni se registra.
+        send(
+            &opened_in("inc-viejo", "cam_industrial_01", T - 3_600_000),
+            &log,
+            Some(&db),
+            &mut ClipQueue::new(),
+        )
+        .expect("apertura vieja");
+        drop(db);
+
+        // El "arranque nuevo": abre la base y llena la cola desde ella.
+        let db = IncidentDb::open(&db_path).expect("reabrir");
+        let now = T + 200_000;
+        let (mut queue, logs) = capture_logs(|| ClipQueue::from_database(&db, now, &log, SECRET));
+        assert_eq!(queue.len(), 1);
+        assert!(
+            log_lines(&logs, "INFO", "demasiado_viejos=1") == 1,
+            "{logs}"
+        );
+        clips::process_due(
+            &mut queue,
+            now,
+            &fake_cutter(&root),
+            &log,
+            SECRET,
+            Some(&db),
+        );
+
+        let types = line_types(&log);
+        assert_eq!(types.iter().filter(|t| *t == "clip_sealed").count(), 1);
+        assert_eq!(types.iter().filter(|t| *t == "clip_unavailable").count(), 0);
+        assert_eq!(
+            written_lines(&log).pop().expect("ultima")["incident_id"],
+            CLIP_INCIDENT
+        );
+        assert_eq!(clip_db_rows(&db_path).len(), 1);
+    }
+
+    #[test]
+    fn an_orphan_closed_by_engine_restarted_completes_its_pending_cut() {
+        let log = fresh_log_path("clip_huerfano.jsonl");
+        let (db, _) = fresh_db("clip_huerfano.db");
+        let mut queue = ClipQueue::new();
+        send(OPENED, &log, Some(&db), &mut queue).expect("apertura");
+        // Abierto, vence en el tope: from + 120 s + 10 s = T + 115 s.
+        let open_ms = 1_700_000_000_000;
+        assert!(queue.due(open_ms + 114_999).is_empty());
+        assert_eq!(queue.due(open_ms + 115_000).len(), 1);
+
+        // VORTEX arranca de nuevo 10 s despues: el cierre `engine_restarted`
+        // lleva esa hora, to = T + 25 s y vence en T + 35 s.
+        let restarted = format!(
+            r#"{{"type":"engine_started","timestamp_ms":{}}}"#,
+            open_ms + 10_000
+        );
+        send(&restarted, &log, Some(&db), &mut queue).expect("engine_started");
+
+        assert!(queue.due(open_ms + 34_999).is_empty());
+        assert_eq!(queue.due(open_ms + 35_000).len(), 1);
+    }
+
+    #[test]
+    fn a_repeated_opening_never_gives_a_second_result() {
+        for with_db in [true, false] {
+            let name = format!("clip_apertura_repetida_{with_db}");
+            let root = fresh_dir(&name);
+            let log = fresh_log_path(&format!("{name}.jsonl"));
+            let (db, _) = fresh_db(&format!("{name}.db"));
+            let db = with_db.then_some(&db);
+            write_segments(
+                &root.join("segments"),
+                "cam_industrial_01",
+                T - 20_000,
+                T + 40_000,
+            );
+            let cutter = fake_cutter(&root);
+            let mut queue = ClipQueue::new();
+            let opening = opened_in(CLIP_INCIDENT, "cam_industrial_01", T);
+
+            send(&opening, &log, db, &mut queue).expect("apertura");
+            send(&opening, &log, db, &mut queue).expect("apertura repetida");
+            clips::process_due(&mut queue, T + 200_000, &cutter, &log, SECRET, db);
+            // Despues de resuelto: otra apertura repetida y otra vuelta.
+            send(&opening, &log, db, &mut queue).expect("apertura repetida");
+            clips::process_due(&mut queue, T + 300_000, &cutter, &log, SECRET, db);
+
+            let types = line_types(&log);
+            let results = types.iter().filter(|t| t.starts_with("clip_")).count();
+            assert_eq!(results, 1, "con_base={with_db}: {types:?}");
+        }
+    }
+
+    #[test]
+    fn a_socket_timeout_is_not_a_failure_and_does_not_wait() {
+        let mut failures = 0;
+        for _ in 0..10 {
+            assert_eq!(on_socket_error(zmq::Error::EAGAIN, &mut failures), None);
+        }
+        assert_eq!(failures, 0);
+
+        // Un error de verdad si cuenta y espera, y crece.
+        assert_eq!(
+            on_socket_error(zmq::Error::EINTR, &mut failures),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            on_socket_error(zmq::Error::EINTR, &mut failures),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(failures, 2);
+        // Un timeout en el medio no la reinicia ni la sube.
+        assert_eq!(on_socket_error(zmq::Error::EAGAIN, &mut failures), None);
+        assert_eq!(failures, 2);
+    }
+
+    // --- El corte ---------------------------------------------------------------
+
+    fn pending_for(camera: &str) -> Pending {
+        Pending {
+            incident_id: CLIP_INCIDENT.to_string(),
+            camera_id: camera.to_string(),
+            open_ms: T,
+            close_ms: Some(T + 2_000),
+        }
+    }
+
+    #[test]
+    fn an_existing_clip_is_sealed_as_it_is_and_never_overwritten() {
+        let root = fresh_dir("clip_existente");
+        write_segments(
+            &root.join("segments"),
+            "cam_industrial_01",
+            T - 20_000,
+            T + 40_000,
+        );
+        std::fs::create_dir_all(root.join("clips")).expect("clips");
+        let existing = root.join("clips").join(format!("{CLIP_INCIDENT}.mp4"));
+        std::fs::write(&existing, b"otro contenido").expect("clip previo");
+
+        let (event, logs) =
+            capture_logs(|| fake_cutter(&root).resolve(&pending_for("cam_industrial_01")));
+
+        let clips::ClipEvent::ClipSealed(sealed) = event else {
+            panic!("tenia que sellarse: {event:?}");
+        };
+        // sha256 de "otro contenido", calculado aparte.
+        assert_eq!(sealed.sha256.len(), 64);
+        assert_eq!(std::fs::read(&existing).expect("leer"), b"otro contenido");
+        assert_eq!(
+            log_lines(&logs, "WARN", "se sella el archivo que esta"),
+            1,
+            "{logs}"
+        );
+        assert_eq!(
+            files_in(&root.join("clips")),
+            vec![format!("{CLIP_INCIDENT}.mp4")]
+        );
+    }
+
+    #[test]
+    fn a_missing_ffmpeg_gives_cut_failed_and_leaves_no_temporary_files() {
+        let root = fresh_dir("clip_sin_ffmpeg");
+        write_segments(
+            &root.join("segments"),
+            "cam_industrial_01",
+            T - 20_000,
+            T + 40_000,
+        );
+        let mut cutter = fake_cutter(&root);
+        cutter.ffmpeg = root.join("no-existe");
+
+        let event = cutter.resolve(&pending_for("cam_industrial_01"));
+
+        let clips::ClipEvent::ClipUnavailable(unavailable) = event else {
+            panic!("tenia que fallar");
+        };
+        assert_eq!(unavailable.reason, clips::Reason::CutFailed);
+        assert!(files_in(&root.join("clips")).is_empty());
+    }
+
+    #[test]
+    fn an_ffmpeg_that_takes_too_long_is_killed_and_gives_cut_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fresh_dir("clip_ffmpeg_lento");
+        write_segments(
+            &root.join("segments"),
+            "cam_industrial_01",
+            T - 20_000,
+            T + 40_000,
+        );
+        let slow = root.join("lento.sh");
+        std::fs::write(&slow, "#!/bin/sh\nexec sleep 30\n").expect("script");
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+        let mut cutter = fake_cutter(&root);
+        cutter.ffmpeg = slow;
+        cutter.timeout = Duration::from_millis(300);
+
+        let started = std::time::Instant::now();
+        let event = cutter.resolve(&pending_for("cam_industrial_01"));
+
+        assert!(started.elapsed() < Duration::from_secs(10));
+        let clips::ClipEvent::ClipUnavailable(unavailable) = event else {
+            panic!("tenia que fallar");
+        };
+        assert_eq!(unavailable.reason, clips::Reason::CutFailed);
+        assert!(files_in(&root.join("clips")).is_empty());
     }
 }
