@@ -8,8 +8,8 @@
 //! que recibe, sea del tipo que sea (enmienda del 05-11 de ADR-12).
 //!
 //! Cada mensaje es un objeto JSON con un campo `type` que dice que es. Hoy
-//! existen `incident_opened`, `incident_closed` y `engine_started`. ADR-14
-//! suma mas adelante `heartbeat` y `engine_stopped` (VORTEX-49) y
+//! existen `incident_opened`, `incident_closed`, `engine_started` y
+//! `attention_signed`. ADR-14 suma mas adelante `heartbeat` y `engine_stopped` (VORTEX-49) y
 //! `config_changed` (VORTEX-50), que se agregan como variantes nuevas de
 //! `EvidenceEvent`.
 
@@ -23,6 +23,7 @@ pub enum EvidenceEvent {
     IncidentOpened(IncidentOpened),
     IncidentClosed(IncidentClosed),
     EngineStarted(EngineStarted),
+    AttentionSigned(AttentionSigned),
 }
 
 /// Empezo un incidente: una persona, en una zona, incumpliendo una regla
@@ -72,6 +73,26 @@ pub struct EngineStarted {
     /// incidentes que quedaron abiertos, asi que esta es la hora que llevan
     /// sus cierres, y la duracion que resulta es un tope: el incidente duro
     /// como mucho eso.
+    pub timestamp_ms: u64,
+}
+
+/// El operador atendio un incidente (VORTEX-34, ADR-14). Lo origina PULSE, a
+/// pedido del dashboard, y BLACKBOX lo firma como cualquier otro mensaje.
+///
+/// Lleva solo los `id` del padron, nunca los nombres: el nombre se resuelve al
+/// mostrar, con el padron de ese momento (ADR-13).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttentionSigned {
+    pub incident_id: String,
+    /// `id` del operador que firma, en `[[operators]]` del padron.
+    pub operator_id: String,
+    /// `id` de la persona a quien se le atribuye el incidente, en
+    /// `[[people]]`. `null` si el operador atendio sin saber quien fue.
+    pub person_id: Option<String>,
+    /// Texto libre del operador. Queda firmado para siempre: lo que se
+    /// escriba aca no se puede borrar de la evidencia. `null` si no hay nota.
+    pub note: Option<String>,
+    /// Hora de la firma, con el reloj del sistema de PULSE.
     pub timestamp_ms: u64,
 }
 
@@ -131,6 +152,7 @@ mod tests {
             (opened(), "incident_opened"),
             (closed(CloseReason::LeftZone), "incident_closed"),
             (started(), "engine_started"),
+            (attention(None, None), "attention_signed"),
         ] {
             let json = serde_json::to_string(&event).expect("serializa");
             let value: serde_json::Value = serde_json::from_str(&json).expect("JSON valido");
@@ -196,6 +218,41 @@ mod tests {
             serde_json::from_str(r#"{"type":"engine_started","timestamp_ms":1793888662151}"#)
                 .expect("deserializa");
         assert_eq!(back, started());
+    }
+
+    fn attention(person_id: Option<&str>, note: Option<&str>) -> EvidenceEvent {
+        EvidenceEvent::AttentionSigned(AttentionSigned {
+            incident_id: "0192f0c4-7a3b-7c2d-9e1f-0123456789ab".to_string(),
+            operator_id: "op-01".to_string(),
+            person_id: person_id.map(str::to_string),
+            note: note.map(str::to_string),
+            timestamp_ms: 1_794_500_000_000,
+        })
+    }
+
+    #[test]
+    fn attention_signed_is_exactly_the_keys_of_the_contract() {
+        let json = serde_json::to_string(&attention(Some("p-17"), Some("Se le entrego casco")))
+            .expect("serializa");
+        assert_eq!(
+            json,
+            r#"{"type":"attention_signed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","operator_id":"op-01","person_id":"p-17","note":"Se le entrego casco","timestamp_ms":1794500000000}"#
+        );
+        let back: EvidenceEvent = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back, attention(Some("p-17"), Some("Se le entrego casco")));
+    }
+
+    #[test]
+    fn attention_signed_without_person_or_note_serializes_them_as_null() {
+        let value = serde_json::to_value(attention(None, None)).expect("serializa");
+        assert_eq!(value["person_id"], serde_json::Value::Null);
+        assert_eq!(value["note"], serde_json::Value::Null);
+        let keys: Vec<&String> = value.as_object().expect("objeto").keys().collect();
+        assert!(keys.contains(&&"person_id".to_string()), "la clave esta");
+        assert!(keys.contains(&&"note".to_string()), "la clave esta");
+
+        let back: EvidenceEvent = serde_json::from_value(value).expect("el null se lee como None");
+        assert_eq!(back, attention(None, None));
     }
 
     #[test]
