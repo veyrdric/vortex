@@ -11,9 +11,12 @@
 //! **Ningun valor del archivo de fuentes va a un mensaje**, ni la URL ni el
 //! `camera_id`: alguien puede cruzar los campos y poner la URL donde va el
 //! `camera_id`. Los errores y avisos nombran la fuente solo por su posicion
-//! ("sources, entrada 2"), y un error de sintaxis TOML se informa solo con su
-//! linea, porque el mensaje de `toml` cita la linea del archivo. `Source` tiene
-//! un `Debug` propio que no muestra la URL.
+//! ("sources, entrada 2"), y un error de sintaxis TOML, en este archivo y en
+//! `cameras.toml`, se informa solo con su linea y su columna, porque el mensaje
+//! de `toml` cita la linea del archivo. `Source` tiene un `Debug` propio que no
+//! muestra la URL.
+//!
+//! Una `input` es una de dos formas o impide arrancar (ver `check_input`).
 
 use std::collections::HashMap;
 use std::fmt;
@@ -22,7 +25,7 @@ use std::str::FromStr;
 
 use common::private_file::{PrivateFileError, read_private_file};
 
-use crate::ffmpeg::{has_unsupported_scheme, has_unusable_credentials};
+use crate::ffmpeg::{has_unusable_credentials, is_network_source};
 
 /// Ruta de `cameras.toml`, relativa al directorio de trabajo.
 pub const CAMERAS_PATH: &str = "config/cameras.toml";
@@ -47,7 +50,8 @@ pub struct Source {
     /// fuente en los avisos.
     pub entry: usize,
     pub camera_id: String,
-    /// URL RTSP, con usuario y contrasena, o ruta de un archivo de video.
+    /// URL `rtsp://` o `rtsps://`, con usuario y contrasena, o ruta absoluta
+    /// de un archivo de video (ver `check_input`).
     /// Es un secreto: no se muestra en `Debug` ni en ningun mensaje.
     pub input: String,
 }
@@ -64,7 +68,7 @@ impl fmt::Debug for Source {
 
 /// Los `camera_id` de `cameras.toml`, en su orden.
 pub fn camera_ids(contents: &str) -> Result<Vec<String>, String> {
-    let root = toml::Value::from_str(contents).map_err(|err| format!("TOML invalido: {err}"))?;
+    let root = toml::Value::from_str(contents).map_err(|err| toml_error(contents, &err))?;
     let cameras = root
         .get("cameras")
         .and_then(toml::Value::as_array)
@@ -85,13 +89,7 @@ pub fn camera_ids(contents: &str) -> Result<Vec<String>, String> {
 /// Valida el contenido del archivo de fuentes. Los errores no citan ninguna
 /// `input`.
 pub fn parse_sources(contents: &str) -> Result<Vec<Source>, String> {
-    let root = toml::Value::from_str(contents).map_err(|err| match err.span() {
-        Some(span) => format!(
-            "no es TOML valido (linea {})",
-            line_of(contents, span.start)
-        ),
-        None => "no es TOML valido".to_string(),
-    })?;
+    let root = toml::Value::from_str(contents).map_err(|err| toml_error(contents, &err))?;
     let Some(list) = root.get("sources") else {
         return Err("falta la lista [[sources]]".to_string());
     };
@@ -128,26 +126,8 @@ pub fn parse_sources(contents: &str) -> Result<Vec<Source>, String> {
             Some(toml::Value::String(input)) => input.clone(),
             Some(_) => return Err(format!("{position}: 'input' tiene que ser texto")),
         };
-        // No se recortan los espacios: un archivo mal escrito se corrige, no
-        // se adivina. Con un espacio delante, la URL no empieza con `rtsp://`
-        // y se trataria como archivo.
-        if input.starts_with(char::is_whitespace) || input.ends_with(char::is_whitespace) {
-            return Err(format!(
-                "{position}: 'input' tiene espacios al principio o al final. Sacalos del \
-                 archivo: el grabador no los recorta"
-            ));
-        }
-        if has_unsupported_scheme(&input) {
-            return Err(format!(
-                "{position}: 'input' es una URL de un esquema que el grabador no usa. Tiene \
-                 que ser una URL rtsp:// o rtsps://, o la ruta de un archivo de video"
-            ));
-        }
-        if has_unusable_credentials(&input) {
-            return Err(format!(
-                "{position}: la parte de usuario y contrasena de la URL tiene '/', '?' o '#' \
-                 sin codificar, y ffmpeg no puede usarla. Codificalos como %2F, %3F y %23"
-            ));
+        if let Err(reason) = check_input(&input) {
+            return Err(format!("{position}: {}", reason.message()));
         }
         if let Some(first) = seen.insert(camera_id.clone(), n + 1) {
             return Err(format!(
@@ -241,14 +221,143 @@ fn is_safe_dir_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
 }
 
-/// Numero de linea (desde 1) del byte `offset` de `contents`.
-fn line_of(contents: &str, offset: usize) -> usize {
-    let end = offset.min(contents.len());
-    contents.as_bytes()[..end]
-        .iter()
-        .filter(|&&b| b == b'\n')
-        .count()
-        + 1
+/// Por que una `input` no sirve. Ningun mensaje cita el valor: la `input` es
+/// un secreto (ADR-13), y quien la escribio mal es justo quien puede haber
+/// pegado la clave donde no iba.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub enum InputError {
+    /// Un caracter de control (salto de linea, retorno, tabulacion) o uno
+    /// invisible (BOM, espacio no separable, ancho cero).
+    Control,
+    /// Espacios al principio o al final.
+    Spaces,
+    /// No es ninguna de las dos formas aceptadas.
+    Form,
+    /// Es una ruta de archivo, pero no hay un archivo ahi.
+    MissingFile,
+    /// La URL lleva `/`, `?` o `#` sin codificar en el usuario o la clave.
+    Credentials,
+}
+
+impl InputError {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Control => {
+                "'input' tiene un caracter de control (salto de linea, retorno, tabulacion) o \
+                 invisible (BOM, espacio no separable). Sacalo del archivo"
+            }
+            Self::Spaces => {
+                "'input' tiene espacios al principio o al final. Sacalos del archivo: el \
+                 grabador no los recorta"
+            }
+            Self::Form => {
+                "'input' no es una fuente valida. Tiene que ser una URL que empiece con \
+                 rtsp:// o rtsps:// (en minusculas) y tenga un host, o la ruta absoluta de un \
+                 archivo de video (empieza con un solo '/' y no tiene ':')"
+            }
+            Self::MissingFile => {
+                "'input' es una ruta de archivo, pero ese archivo no existe. Tiene que existir \
+                 al arrancar el grabador"
+            }
+            Self::Credentials => {
+                "la parte de usuario y contrasena de la URL tiene '/', '?' o '#' sin \
+                 codificar, y ffmpeg no puede usarla. Codificalos como %2F, %3F y %23"
+            }
+        }
+    }
+}
+
+/// Una `input` se acepta solo si es una de dos formas, y todo lo demas se
+/// rechaza (ADR-10, VORTEX-69):
+///
+/// - **Red:** empieza con `rtsp://` o `rtsps://` en minusculas, que es lo unico
+///   que `ffmpeg` reconoce, y despues tiene un host.
+/// - **Archivo:** empieza con un solo `/`, no tiene `:` y existe.
+///
+/// No se decide que es secreto mirando como esta escrita la URL: la forma que
+/// no se previo seria una fuga. Por eso lo que no encaja se rechaza entero, y
+/// ningun valor mal escrito llega a `ffmpeg` ni a un log.
+pub fn check_input(input: &str) -> Result<(), InputError> {
+    if input.chars().any(|c| c.is_control() || is_invisible(c)) {
+        return Err(InputError::Control);
+    }
+    if input.starts_with(char::is_whitespace) || input.ends_with(char::is_whitespace) {
+        return Err(InputError::Spaces);
+    }
+    if is_network_source(input) {
+        if !has_host(input) {
+            return Err(InputError::Form);
+        }
+        if has_unusable_credentials(input) {
+            return Err(InputError::Credentials);
+        }
+        return Ok(());
+    }
+    if input.starts_with('/') && !input.starts_with("//") && !input.contains(':') {
+        return if Path::new(input).is_file() {
+            Ok(())
+        } else {
+            Err(InputError::MissingFile)
+        };
+    }
+    Err(InputError::Form)
+}
+
+/// Espacios que no son el ' ' comun y caracteres de formato que no se ven:
+/// con ellos, una URL parece bien escrita y no lo es.
+fn is_invisible(c: char) -> bool {
+    (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{FEFF}'
+        )
+}
+
+/// `true` si la URL de red tiene un host: lo que va despues de la ultima `@`
+/// (o despues del `://` si no hay credenciales) hasta `/`, `?` o `#`.
+fn has_host(input: &str) -> bool {
+    let rest = input
+        .strip_prefix("rtsps://")
+        .or_else(|| input.strip_prefix("rtsp://"))
+        .unwrap_or("");
+    let authority = rest.rsplit_once('@').map_or(rest, |(_, after)| after);
+    authority
+        .split(['/', '?', '#'])
+        .next()
+        .is_some_and(|host| !host.is_empty())
+}
+
+/// El error de sintaxis de un TOML, sin citar el archivo: el mensaje de `toml`
+/// transcribe la linea, y la linea puede tener una URL con la contrasena.
+/// Se informa solo donde esta el error.
+fn toml_error(contents: &str, err: &toml::de::Error) -> String {
+    match err.span() {
+        Some(span) => {
+            let (line, column) = line_and_column(contents, span.start);
+            format!("no es TOML valido (linea {line}, columna {column})")
+        }
+        None => "no es TOML valido".to_string(),
+    }
+}
+
+/// Linea y columna (desde 1, la columna en caracteres) del byte `offset`.
+fn line_and_column(contents: &str, offset: usize) -> (usize, usize) {
+    let mut end = offset.min(contents.len());
+    while !contents.is_char_boundary(end) {
+        end -= 1;
+    }
+    let before = &contents[..end];
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .map_or(0, |last| last.chars().count())
+        + 1;
+    (line, column)
 }
 
 #[cfg(test)]
@@ -259,6 +368,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     const PASSWORD: &str = "SuperSecreta123";
+    /// Dos archivos que existen, para las fuentes de tipo archivo.
+    const FILE_A: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+    const FILE_B: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs");
+
+    /// Cambia `/a.mp4` y `/b.mp4` por los archivos que existen: una fuente de
+    /// tipo archivo que no existe no arranca.
+    fn real(contents: &str) -> String {
+        contents.replace("/a.mp4", FILE_A).replace("/b.mp4", FILE_B)
+    }
     const URL: &str = "rtsp://admin:SuperSecreta123@192.168.1.108:554/cam/realmonitor?channel=1";
 
     fn sources_file(name: &str, contents: &str, mode: u32) -> PathBuf {
@@ -331,15 +449,15 @@ mod tests {
         let repeated = "[[sources]]\ncamera_id = \"cam_1\"\ninput = \"/a.mp4\"\n\
                         [[sources]]\ncamera_id = \"cam_1\"\ninput = \"/b.mp4\"\n";
         assert_eq!(
-            parse_sources(repeated),
+            parse_sources(&real(repeated)),
             Err("sources: las entradas 1 y 2 tienen el mismo camera_id".to_string())
         );
         assert_eq!(
-            parse_sources("[[sources]]\ncamera_id = \"\"\ninput = \"/a.mp4\"\n"),
+            parse_sources(&real("[[sources]]\ncamera_id = \"\"\ninput = \"/a.mp4\"\n")),
             Err("sources, entrada 1: 'camera_id' esta vacio".to_string())
         );
         assert_eq!(
-            parse_sources("[[sources]]\ninput = \"/a.mp4\"\n"),
+            parse_sources(&real("[[sources]]\ninput = \"/a.mp4\"\n")),
             Err("sources, entrada 1: falta 'camera_id'".to_string())
         );
     }
@@ -362,7 +480,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                parse_sources(contents),
+                parse_sources(&real(contents)),
                 Err(expected.to_string()),
                 "{contents:?}"
             );
@@ -431,9 +549,10 @@ mod tests {
             let err = read_sources(&path).expect_err("invalido");
             assert!(!err.contains(PASSWORD), "caso {n}: {err}");
         }
-        assert_eq!(
-            parse_sources(&cases[0]),
-            Err("no es TOML valido (linea 3)".to_string())
+        let err = parse_sources(&cases[0]).expect_err("invalido");
+        assert!(
+            err.starts_with("no es TOML valido (linea 3, columna "),
+            "{err}"
         );
 
         let open = sources_file("abierto_con_url.toml", &one_source(), 0o640);
@@ -472,10 +591,10 @@ mod tests {
     fn credentials_with_unencoded_slash_question_mark_or_hash_stop_the_recorder() {
         for (n, symbol) in ['#', '/', '?'].into_iter().enumerate() {
             let input = format!("rtsp://admin:Zq{symbol}8Wm4r@192.168.1.108:554/cam");
-            let contents = format!(
+            let contents = real(&format!(
                 "[[sources]]\ncamera_id = \"cam_a\"\ninput = \"/a.mp4\"\n\
                  [[sources]]\ncamera_id = \"cam_b\"\ninput = \"{input}\"\n"
-            );
+            ));
             let err = parse_sources(&contents).expect_err("ffmpeg no la puede usar");
             assert_eq!(
                 err,
@@ -515,31 +634,60 @@ mod tests {
         }
     }
 
+    /// Un archivo de dos fuentes: la primera es valida, la segunda lleva `input`.
+    fn second_source(input: &str) -> String {
+        real(&format!(
+            "[[sources]]\ncamera_id = \"cam_a\"\ninput = \"/a.mp4\"\n\
+             [[sources]]\ncamera_id = \"cam_b\"\ninput = \"{input}\"\n"
+        ))
+    }
+
     #[test]
-    fn an_input_with_surrounding_spaces_or_another_scheme_stops_the_recorder() {
-        let spaces = "sources, entrada 2: 'input' tiene espacios al principio o al final. \
-                      Sacalos del archivo: el grabador no los recorta";
-        let scheme = "sources, entrada 2: 'input' es una URL de un esquema que el grabador \
-                      no usa. Tiene que ser una URL rtsp:// o rtsps://, o la ruta de un \
-                      archivo de video";
+    fn only_two_forms_of_input_are_accepted_and_everything_else_stops_the_recorder() {
+        let spaces = InputError::Spaces.message();
+        let control = InputError::Control.message();
+        let form = InputError::Form.message();
+        let missing = InputError::MissingFile.message();
+        // Los textos TOML son basicos: `\\t` es una tabulacion de verdad.
         let cases = [
             (" rtsp://admin:Cl#ave2024x@127.0.0.1:1/cam", spaces),
             ("rtsp://admin:Cl#ave2024x@127.0.0.1:1/cam ", spaces),
-            ("\\trtsp://admin:Cl%23ave2024x@127.0.0.1:1/cam", spaces),
+            ("\\trtsp://admin:Cl%23ave2024x@127.0.0.1:1/cam", control),
+            ("rtsp://admin:Cl%23ave\\n2024x@127.0.0.1:1/cam", control),
+            ("rtsp://admin:Cl%23ave\\r2024x@127.0.0.1:1/cam", control),
+            ("\\uFEFFrtsp://admin:Cl%23ave2024x@127.0.0.1:1/cam", control),
+            ("\\u00A0rtsp://admin:Cl%23ave2024x@127.0.0.1:1/cam", control),
+            ("rtsp://admin:Cl%23ave\\u200B2024x@127.0.0.1:1/cam", control),
+            ("http://admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("HTTP://admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("RTSP://admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("Rtsps://admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("rtsp:/admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("rtsp:admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("rtsp//admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("//admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            ("rtsp:\\\\admin:Cl%23ave2024x@127.0.0.1:1/cam", form),
+            (
+                "rtsp:///admin:Cl%23ave2024x@127.0.0.1:1/cam",
+                InputError::Credentials.message(),
+            ),
+            ("rtsp:///cam", form),
+            ("rtsp://", form),
+            ("rtsp://admin:Cl%23ave2024x@/cam", form),
+            ("file:///videos/9.mp4", form),
+            ("rtmp://127.0.0.1:1/cam", form),
+            ("videos/9.mp4", form),
+            ("//videos/9.mp4", form),
+            ("/videos:9.mp4", form),
             (" /videos/9.mp4", spaces),
-            ("http://admin:Cl#ave2024x@127.0.0.1:1/cam", scheme),
-            ("HTTP://admin:Cl%23ave2024x@127.0.0.1:1/cam", scheme),
-            ("file:///videos/9.mp4", scheme),
-            ("rtmp://127.0.0.1:1/cam", scheme),
+            ("/videos/nunca-existio.mp4", missing),
         ];
         for (n, (input, expected)) in cases.into_iter().enumerate() {
-            let contents = format!(
-                "[[sources]]\ncamera_id = \"cam_a\"\ninput = \"/a.mp4\"\n\
-                 [[sources]]\ncamera_id = \"cam_b\"\ninput = \"{input}\"\n"
-            );
+            let contents = second_source(input);
             let err = parse_sources(&contents).expect_err("no arranca");
-            assert_eq!(err, expected, "{input:?}");
-            let path = sources_file(&format!("esquema_o_espacios_{n}.toml"), &contents, 0o600);
+            assert_eq!(err, format!("sources, entrada 2: {expected}"), "{input:?}");
+            let path = sources_file(&format!("dos_formas_{n}.toml"), &contents, 0o600);
             let err = read_sources(&path).expect_err("no arranca");
             for piece in ["Cl#", "ave2024x", "%23ave", "admin", "127.0.0.1", "9.mp4"] {
                 assert!(!err.contains(piece), "{input:?}: {err}");
@@ -548,18 +696,39 @@ mod tests {
     }
 
     #[test]
-    fn rtsp_and_rtsps_in_any_case_and_file_paths_are_accepted() {
+    fn rtsp_and_rtsps_in_lowercase_and_existing_file_paths_are_accepted() {
         for input in [
             "rtsp://admin:Cl%23ave2024x@127.0.0.1:1/cam",
-            "RTSP://127.0.0.1:1/cam",
+            "rtsp://127.0.0.1:1/cam",
             "rtsps://admin:Cl%23ave2024x@127.0.0.1:1/cam",
-            "RtSpS://127.0.0.1:1/cam",
-            "/videos/9.mp4",
-            "videos/con espacio.mp4",
+            "rtsp://:Cl%23ave2024x@127.0.0.1:1",
+            "rtsp://admin:Cl@ave2024x@127.0.0.1:1/cam",
+            "rtsp://admin:Cl ave2024x@127.0.0.1:1/cam",
+            FILE_A,
+            FILE_B,
         ] {
             let contents = format!("[[sources]]\ncamera_id = \"cam_a\"\ninput = \"{input}\"\n");
             let sources = parse_sources(&contents).unwrap_or_else(|err| panic!("{input:?}: {err}"));
             assert_eq!(sources[0].input, input);
+        }
+    }
+
+    #[test]
+    fn a_syntax_error_reports_only_line_and_column() {
+        // Un error de sintaxis sobre una linea con una URL con credenciales,
+        // en cameras.toml y en el archivo de fuentes.
+        let broken = format!("[[cameras]]\ncamera_id = \"cam_1\"\nname = {URL} oops\n");
+        for err in [
+            camera_ids(&broken).expect_err("invalido"),
+            parse_sources(&broken).expect_err("invalido"),
+        ] {
+            assert!(
+                err.starts_with("no es TOML valido (linea 3, columna "),
+                "{err}"
+            );
+            for piece in [PASSWORD, "admin", "192.168.1.108", "rtsp"] {
+                assert!(!err.contains(piece), "cita '{piece}': {err}");
+            }
         }
     }
 
@@ -578,13 +747,14 @@ mod tests {
             format!("[[sources]]\ncamera_id = [\"{URL}\"]\ninput = \"/a.mp4\"\n"),
         ];
         for (n, contents) in cases.iter().enumerate() {
-            let err = parse_sources(contents).expect_err("invalido");
+            let err = parse_sources(&real(contents)).expect_err("invalido");
             for value in [
                 PASSWORD,
                 "admin",
                 "192.168.1.108",
                 "cam_valor_unico",
-                "/a.mp4",
+                FILE_A,
+                FILE_B,
             ] {
                 assert!(!err.contains(value), "caso {n} cita '{value}': {err}");
             }
