@@ -53,7 +53,7 @@ use std::time::Duration;
 use axum::Json;
 use axum::body::to_bytes;
 use axum::extract::{Path as UrlPath, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
@@ -96,6 +96,7 @@ const DB_BUSY_TIMEOUT: Duration = Duration::from_secs(2);
 const ERR_NOT_FOUND: &str = "incidente no encontrado";
 const ERR_BAD_BODY: &str = "el cuerpo tiene que ser un objeto JSON con operator_id (texto) y, \
                             opcionales, person_id y note (texto o null), sin otras claves";
+const ERR_NOT_JSON: &str = "el Content-Type tiene que ser application/json";
 const ERR_EMPTY_ID: &str =
     "operator_id y person_id no pueden ser texto vacio (sin persona va null)";
 const ERR_BAD_NOTE: &str = "la nota tiene mas de 500 caracteres o un caracter de control";
@@ -272,6 +273,30 @@ enum Known {
     Attended,
 }
 
+/// Si el pedido declara un cuerpo JSON (`application/json` o `application/*+json`,
+/// con o sin parametros, sin distinguir mayusculas). Un `Content-Type` ausente
+/// o de otro tipo (`text/plain`, formulario) es una peticion CORS "simple": el
+/// navegador la manda desde cualquier pagina sin preflight. Exigir JSON obliga
+/// a ese preflight, que `CorsLayer` solo concede a los origenes permitidos. Es
+/// el mismo criterio que aplica el extractor `Json` en los otros endpoints.
+fn declares_json(headers: &HeaderMap) -> bool {
+    let Some(value) = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    let essence = value.split(';').next().unwrap_or("").trim();
+    let Some((main, sub)) = essence.split_once('/') else {
+        return false;
+    };
+    main.eq_ignore_ascii_case("application")
+        && (sub.eq_ignore_ascii_case("json")
+            || sub
+                .rsplit_once('+')
+                .is_some_and(|(_, suffix)| suffix.eq_ignore_ascii_case("json")))
+}
+
 /// `POST /incidents/:incident_id/attention`. La tabla de respuestas esta en
 /// `VORTEX-34.md`.
 pub async fn post_attention(
@@ -279,6 +304,10 @@ pub async fn post_attention(
     UrlPath(incident_id): UrlPath<String>,
     request: Request,
 ) -> Response {
+    // Antes que nada: sin JSON declarado no se lee el cuerpo ni se toca nada.
+    if !declares_json(request.headers()) {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, ERR_NOT_JSON);
+    }
     // Antes de tocar el cuerpo, el buffer o la base.
     if !is_valid_name(&incident_id) {
         return error(StatusCode::NOT_FOUND, ERR_NOT_FOUND);

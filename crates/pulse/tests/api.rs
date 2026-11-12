@@ -1242,6 +1242,62 @@ async fn an_unavailable_roster_is_503_and_marks_nothing() {
     }
 }
 
+/// POST con un Content-Type dado (o ninguno) y un Origin de otra pagina.
+async fn post_with_content_type(rig: &AttentionRig, content_type: Option<&str>) -> (u16, String) {
+    let mut request = reqwest::Client::new()
+        .post(rig.url(&format!("/incidents/{ATTENTION_INCIDENT}/attention")))
+        .header("origin", "https://evil.example")
+        .body(r#"{"operator_id":"op-01","person_id":"p-01","note":"CSRF_MARCA"}"#);
+    if let Some(content_type) = content_type {
+        request = request.header("content-type", content_type);
+    }
+    let response = request.send().await.expect("request exitoso");
+    let status = response.status().as_u16();
+    (status, response.text().await.expect("cuerpo"))
+}
+
+#[tokio::test]
+async fn a_post_that_is_not_declared_json_is_415_and_changes_nothing() {
+    let rig = default_rig().await;
+    for content_type in [
+        None,
+        Some("text/plain"),
+        Some("application/x-www-form-urlencoded"),
+        Some("multipart/form-data; boundary=x"),
+        Some("application/jsonx"),
+        Some("text/json"),
+        Some("json"),
+    ] {
+        let (status, text) = post_with_content_type(&rig, content_type).await;
+        assert_eq!(status, 415, "{content_type:?}: {text}");
+        assert!(!text.contains("CSRF_MARCA"), "{text}");
+    }
+    assert!(!buffer_has_attention(&rig.state), "el buffer no se marco");
+    assert!(rig.queue.try_recv().is_err(), "no se envio nada a BLACKBOX");
+    // Y el pedido legitimo sigue siendo el primero.
+    let (status, text) = post_attention(
+        &rig,
+        ATTENTION_INCIDENT,
+        r#"{"operator_id":"op-01","person_id":"p-01"}"#,
+    )
+    .await;
+    assert_eq!(status, 202, "{text}");
+}
+
+#[tokio::test]
+async fn a_post_with_a_json_content_type_variant_is_accepted() {
+    for content_type in [
+        "application/json",
+        "Application/JSON",
+        "application/json; charset=utf-8",
+        "application/vnd.api+json",
+    ] {
+        let rig = default_rig().await;
+        let (status, text) = post_with_content_type(&rig, Some(content_type)).await;
+        assert_eq!(status, 202, "{content_type}: {text}");
+    }
+}
+
 #[tokio::test]
 async fn a_valid_post_is_202_with_the_signed_message_and_shows_in_incidents() {
     let rig = default_rig().await;
