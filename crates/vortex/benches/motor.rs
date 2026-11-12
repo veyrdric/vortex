@@ -33,7 +33,7 @@ use vortex::geometry::rtree::ZoneIndex;
 use vortex::geometry::sat::polygons_intersect;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
-    self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS,
+    self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, EXIT_GRACE_MS,
 };
 use vortex::rules::engine::RuleEngine;
 
@@ -246,6 +246,7 @@ fn bench_evaluate_frame_nominal(c: &mut Criterion) {
         .expect("la calibracion por defecto de vortex::pipeline es valida");
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let shared = SharedConfig {
         rules: RwLock::new(
@@ -309,6 +310,7 @@ fn bench_evaluate_frame_stress(c: &mut Criterion) {
         .expect("la calibracion por defecto de vortex::pipeline es valida");
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let shared = SharedConfig {
         rules: RwLock::new(

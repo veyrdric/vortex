@@ -69,6 +69,16 @@ const POSITION_HISTORY_MAX_LEN: usize = 30;
 /// `fsm::transitions::RulesEngine`).
 pub const CRITICAL_TIMEOUT_MS: u64 = 500;
 
+/// Tiempo seguido que una entidad tiene que estar afuera de su zona (o en una
+/// de menor riesgo) para que la FSM baje su estado. La caja de YOLO oscila
+/// varios pixeles por cuadro: con el borde de la caja sobre el borde de la
+/// zona, la persona esta adentro la mitad de los cuadros, y sin tolerancia el
+/// reloj de permanencia se reinicia en cada cuadro de afuera y nunca madura.
+/// Una persona que sale de verdad tarda mas que esto; equivocarse hacia
+/// arriba solo mantiene el estado escalado un segundo mas, que es el lado
+/// seguro. No aplica a la ausencia (`ABSENT_GRACE_MS`).
+pub const EXIT_GRACE_MS: u64 = 1000;
+
 /// Calibracion de camara por defecto: mapea el frame completo (1920x1080,
 /// resolucion usada por `tools/vision-mock`) a un rectangulo de 10m x 5.625m
 /// del piso de planta (mismo factor de escala que homography::tests).
@@ -592,10 +602,10 @@ pub fn process_frame_with(
 
     // El reloj de histeresis de una entidad NUNCA debe congelarse por un
     // frame sin detecciones (oclusion, falso negativo momentaneo del
-    // modelo). Toda entidad viva que no aparecio en este frame igual
-    // avanza su FSM con zone=None, para que su estado pueda madurar
-    // (o des-escalar) respecto al timestamp_ms real, en vez de quedar
-    // pausada indefinidamente hasta el barrido de limpieza de 2s.
+    // modelo). Toda entidad viva que dejo de verse (pasada la gracia de
+    // ausencia) vuelve a Safe, en vez de quedar pausada indefinidamente hasta
+    // el barrido de limpieza de 2s. No usa la tolerancia de salida de
+    // `update_state`: "no se la ve" no es "se la ve afuera".
     for (track_id, entity) in entities.iter_mut() {
         if detected_ids.contains(track_id) {
             continue;
@@ -610,7 +620,7 @@ pub fn process_frame_with(
             continue;
         }
         release_orphaned_latch(entity, &zones);
-        entity.update_state(None, hysteresis_rules, frame.timestamp_ms);
+        entity.mark_absent();
     }
 
     let stale: Vec<u64> = last_seen_ms
@@ -833,6 +843,7 @@ mod tests {
         let shared = config_con_zona_modo();
         let reglas = HysteresisRules {
             critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+            exit_grace_ms: EXIT_GRACE_MS,
         };
         let mut entities = HashMap::new();
         let mut last_seen_ms = HashMap::new();
@@ -930,6 +941,7 @@ mod tests {
         let shared = config_con_zona_modo();
         let reglas = HysteresisRules {
             critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+            exit_grace_ms: EXIT_GRACE_MS,
         };
         let mut entities = HashMap::new();
         let mut last_seen_ms = HashMap::new();
