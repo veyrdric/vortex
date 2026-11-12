@@ -10,6 +10,23 @@ use super::states::{RiskState, TrackedEntity};
 #[derive(Debug, Clone, Copy)]
 pub struct RulesEngine {
     pub critical_timeout_ms: u64,
+    /// Cuanto tiempo seguido tiene que bajar el riesgo de una entidad (ver
+    /// `lowers_risk`) para que el estado baje de verdad. Absorbe la
+    /// oscilacion del borde de la caja sobre el borde de la zona.
+    pub exit_grace_ms: u64,
+}
+
+/// `true` si el cuadro deja a la entidad en una situacion de menos riesgo que
+/// la de su estado actual. `Safe` y `EmergencyStop` nunca bajan.
+fn lowers_risk(state: RiskState, zone: Option<&RiskZone>) -> bool {
+    let risk = zone.map(|z| z.risk);
+    match state {
+        RiskState::Approaching { .. } | RiskState::Warning { .. } => {
+            !matches!(risk, Some(RiskLevel::Yellow | RiskLevel::Red))
+        }
+        RiskState::Critical { .. } => risk != Some(RiskLevel::Red),
+        RiskState::Safe | RiskState::EmergencyStop { .. } => false,
+    }
 }
 
 impl TrackedEntity {
@@ -19,7 +36,22 @@ impl TrackedEntity {
     /// (ya resuelta por el caller via R-Tree + SAT), o `None` si no esta
     /// dentro de ninguna zona. `now_ms` es el `timestamp_ms` del frame
     /// sensado, no el reloj de la CPU receptora (ver modulo `states`).
+    ///
+    /// Un cuadro que baja el riesgo no cambia el estado hasta que la bajada
+    /// lleva `exit_grace_ms` seguidos: un cuadro suelto afuera de la zona (la
+    /// caja de YOLO oscila varios pixeles) no puede reiniciar la permanencia.
+    /// `since_ms` y `zone_id` no se tocan durante la tolerancia, asi que el
+    /// tiempo pasado afuera cuenta como permanencia, igual que al cruzar entre
+    /// zonas contiguas del mismo color.
     pub fn update_state(&mut self, zone: Option<&RiskZone>, rules: &RulesEngine, now_ms: u64) {
+        if lowers_risk(self.state, zone) {
+            let since_ms = *self.downgrading_since_ms.get_or_insert(now_ms);
+            if now_ms.saturating_sub(since_ms) < rules.exit_grace_ms {
+                return;
+            }
+        }
+        self.downgrading_since_ms = None;
+
         let current = self.state;
 
         self.state = match current {
@@ -154,9 +186,14 @@ mod tests {
         }
     }
 
+    /// Tolerancia de salida de los tests; el mismo valor que `EXIT_GRACE_MS`
+    /// del pipeline, fijo aca para que los tiempos de los casos se lean solos.
+    const EXIT_GRACE: u64 = 1000;
+
     fn rules(critical_timeout_ms: u64) -> RulesEngine {
         RulesEngine {
             critical_timeout_ms,
+            exit_grace_ms: EXIT_GRACE,
         }
     }
 
@@ -185,7 +222,7 @@ mod tests {
     }
 
     #[test]
-    fn brief_detection_returns_to_safe_after_disappearing() {
+    fn brief_detection_returns_to_safe_when_it_stops_being_seen() {
         let zone = yellow_zone(500);
         let engine = rules(2000);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
@@ -197,13 +234,12 @@ mod tests {
         }
         assert!(matches!(entity.state, RiskState::Approaching { .. }));
 
-        // La entidad desaparece del frame (ya no hay deteccion en ninguna zona).
-        // Se verifica en 2 frames consecutivos para descartar un estado
-        // fantasma transitorio de 1 frame.
-        entity.update_state(None, &engine, 8 * frame_ms);
+        // La entidad deja de verse: el pipeline llama a `mark_absent`, que
+        // baja en el acto y de forma estable (verificado en 2 llamadas).
+        entity.mark_absent();
         assert_eq!(entity.state, RiskState::Safe);
 
-        entity.update_state(None, &engine, 9 * frame_ms);
+        entity.mark_absent();
         assert_eq!(entity.state, RiskState::Safe);
     }
 
@@ -238,7 +274,7 @@ mod tests {
     }
 
     #[test]
-    fn critical_downgrades_to_safe_and_stays_stable_after_leaving_all_zones() {
+    fn critical_downgrades_to_safe_and_stays_stable_after_the_grace_outside_all_zones() {
         let engine = rules(2000);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
         entity.state = RiskState::Critical {
@@ -246,17 +282,20 @@ mod tests {
             zone_id: 2,
         };
 
-        // 2 frames consecutivos en None: el downgrade debe ser directo y
-        // estable, sin pasar por un Warning fantasma de 1 frame.
+        // Afuera de toda zona: durante la tolerancia sigue Critical; cumplida,
+        // el downgrade es directo y estable, sin un Warning fantasma.
         entity.update_state(None, &engine, 100);
+        assert!(matches!(entity.state, RiskState::Critical { .. }));
+
+        entity.update_state(None, &engine, 100 + EXIT_GRACE);
         assert_eq!(entity.state, RiskState::Safe);
 
-        entity.update_state(None, &engine, 133);
+        entity.update_state(None, &engine, 100 + EXIT_GRACE + 33);
         assert_eq!(entity.state, RiskState::Safe);
     }
 
     #[test]
-    fn critical_downgrades_to_approaching_when_landing_in_yellow_zone() {
+    fn critical_downgrades_to_approaching_after_the_grace_in_yellow_zone() {
         let engine = rules(2000);
         let mut entity = TrackedEntity::new(1, EntityClass::Person);
         entity.state = RiskState::Critical {
@@ -266,10 +305,20 @@ mod tests {
 
         let yellow = zone_with(3, RiskLevel::Yellow, 500);
         entity.update_state(Some(&yellow), &engine, 100);
-        assert!(matches!(entity.state, RiskState::Approaching { .. }));
+        assert!(matches!(entity.state, RiskState::Critical { .. }));
+
+        let landed_at = 100 + EXIT_GRACE;
+        entity.update_state(Some(&yellow), &engine, landed_at);
+        assert_eq!(
+            entity.state,
+            RiskState::Approaching {
+                since_ms: landed_at,
+                zone_id: 3,
+            }
+        );
 
         // Estable en el siguiente frame, sigue en la misma zona amarilla.
-        entity.update_state(Some(&yellow), &engine, 133);
+        entity.update_state(Some(&yellow), &engine, landed_at + 33);
         assert!(matches!(entity.state, RiskState::Approaching { .. }));
     }
 
@@ -336,5 +385,257 @@ mod tests {
         // (en t=33), esto seguiria en Critical en vez de disparar el paro.
         entity.update_state(Some(&zone_c), &engine, 2500);
         assert!(matches!(entity.state, RiskState::EmergencyStop { .. }));
+    }
+
+    // --- Tolerancia de salida (VORTEX-73) ---
+
+    fn entity_in(state: RiskState) -> TrackedEntity {
+        let mut entity = TrackedEntity::new(1, EntityClass::Person);
+        entity.state = state;
+        entity
+    }
+
+    #[test]
+    fn approaching_and_warning_survive_a_gap_shorter_than_the_grace() {
+        let zone = yellow_zone(5000);
+        let engine = rules(2000);
+        for state in [
+            RiskState::Approaching {
+                since_ms: 100,
+                zone_id: 1,
+            },
+            RiskState::Warning {
+                since_ms: 100,
+                zone_id: 1,
+            },
+        ] {
+            let mut entity = entity_in(state);
+
+            entity.update_state(None, &engine, 1000);
+            entity.update_state(None, &engine, 1000 + EXIT_GRACE - 1);
+            assert_eq!(entity.state, state, "durante la tolerancia no cambia nada");
+
+            entity.update_state(Some(&zone), &engine, 1000 + EXIT_GRACE);
+            assert_eq!(entity.state, state, "vuelve a la zona: mismo estado");
+        }
+    }
+
+    #[test]
+    fn approaching_and_warning_go_safe_after_exactly_the_grace() {
+        let engine = rules(2000);
+        for state in [
+            RiskState::Approaching {
+                since_ms: 100,
+                zone_id: 1,
+            },
+            RiskState::Warning {
+                since_ms: 100,
+                zone_id: 1,
+            },
+        ] {
+            // Un milisegundo antes del borde: todavia tolera.
+            let mut entity = entity_in(state);
+            entity.update_state(None, &engine, 1000);
+            entity.update_state(None, &engine, 1000 + EXIT_GRACE - 1);
+            assert_eq!(entity.state, state);
+
+            // En el borde exacto: baja.
+            entity.update_state(None, &engine, 1000 + EXIT_GRACE);
+            assert_eq!(entity.state, RiskState::Safe);
+        }
+    }
+
+    #[test]
+    fn approaching_that_flickers_every_other_frame_still_reaches_warning() {
+        let zone = yellow_zone(1000);
+        let engine = rules(2000);
+        let mut entity = TrackedEntity::new(1, EntityClass::Person);
+
+        for frame in 0..60u64 {
+            let now = frame * 33;
+            let inside = frame.is_multiple_of(2);
+            entity.update_state(inside.then_some(&zone), &engine, now);
+            if now >= 1000 + 33 {
+                break;
+            }
+        }
+
+        // Entro en t=0 (since_ms de la primera entrada) y el ultimo cuadro
+        // adentro cumplio el dwell: madura aunque la mitad de los cuadros
+        // estuvieran afuera.
+        assert!(
+            matches!(
+                entity.state,
+                RiskState::Warning {
+                    since_ms: 0,
+                    zone_id: 1
+                }
+            ),
+            "estado: {:?}",
+            entity.state
+        );
+    }
+
+    #[test]
+    fn critical_that_flickers_between_red_and_outside_reaches_emergency_stop() {
+        let red = red_zone(500);
+        let engine = rules(500);
+        let mut entity = TrackedEntity::new(1, EntityClass::Person);
+
+        entity.update_state(Some(&red), &engine, 0);
+        for frame in 1..=40u64 {
+            let now = frame * 33;
+            let inside = frame.is_multiple_of(2);
+            entity.update_state(inside.then_some(&red), &engine, now);
+        }
+
+        assert!(
+            matches!(entity.state, RiskState::EmergencyStop { .. }),
+            "estado: {:?}",
+            entity.state
+        );
+    }
+
+    #[test]
+    fn critical_that_flickers_between_red_and_yellow_reaches_emergency_stop() {
+        let red = red_zone(500);
+        let yellow = zone_with(3, RiskLevel::Yellow, 500);
+        let engine = rules(500);
+        let mut entity = TrackedEntity::new(1, EntityClass::Person);
+
+        entity.update_state(Some(&red), &engine, 0);
+        for frame in 1..=40u64 {
+            let zone = if frame.is_multiple_of(2) {
+                &red
+            } else {
+                &yellow
+            };
+            entity.update_state(Some(zone), &engine, frame * 33);
+        }
+
+        assert!(
+            matches!(entity.state, RiskState::EmergencyStop { .. }),
+            "estado: {:?}",
+            entity.state
+        );
+    }
+
+    #[test]
+    fn critical_keeps_its_timer_through_a_gap_and_stops_at_the_first_entry_time() {
+        let red = red_zone(500);
+        let engine = rules(1000);
+        let mut entity = entity_in(RiskState::Critical {
+            since_ms: 0,
+            zone_id: red.id,
+        });
+
+        entity.update_state(None, &engine, 400);
+        entity.update_state(Some(&red), &engine, 1000);
+
+        assert_eq!(
+            entity.state,
+            RiskState::EmergencyStop {
+                zone_id: red.id,
+                triggered_at_ms: 1000,
+            }
+        );
+    }
+
+    #[test]
+    fn an_interrupted_downgrade_restarts_its_count() {
+        let zone = yellow_zone(5000);
+        let engine = rules(2000);
+        let state = RiskState::Warning {
+            since_ms: 0,
+            zone_id: 1,
+        };
+        let mut entity = entity_in(state);
+
+        entity.update_state(None, &engine, 0);
+        entity.update_state(None, &engine, 900);
+        entity.update_state(Some(&zone), &engine, 933);
+        entity.update_state(None, &engine, 966);
+        entity.update_state(None, &engine, 966 + 900);
+
+        assert_eq!(entity.state, state, "900 ms + 900 ms no suman 1000 ms");
+    }
+
+    #[test]
+    fn a_downgrade_that_lands_in_a_lower_zone_keeps_counting_across_zones() {
+        let red = red_zone(500);
+        let yellow_a = zone_with(3, RiskLevel::Yellow, 500);
+        let yellow_b = zone_with(4, RiskLevel::Yellow, 500);
+        let engine = rules(5000);
+        let mut entity = entity_in(RiskState::Critical {
+            since_ms: 0,
+            zone_id: red.id,
+        });
+
+        entity.update_state(Some(&yellow_a), &engine, 100);
+        entity.update_state(Some(&yellow_b), &engine, 100 + EXIT_GRACE);
+
+        assert_eq!(
+            entity.state,
+            RiskState::Approaching {
+                since_ms: 100 + EXIT_GRACE,
+                zone_id: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn mark_absent_goes_safe_at_once_and_clears_the_count() {
+        let engine = rules(2000);
+        for state in [
+            RiskState::Approaching {
+                since_ms: 0,
+                zone_id: 1,
+            },
+            RiskState::Warning {
+                since_ms: 0,
+                zone_id: 1,
+            },
+            RiskState::Critical {
+                since_ms: 0,
+                zone_id: 2,
+            },
+        ] {
+            let mut entity = entity_in(state);
+            entity.update_state(None, &engine, 100);
+            assert!(entity.downgrading_since_ms.is_some());
+
+            entity.mark_absent();
+
+            assert_eq!(entity.state, RiskState::Safe);
+            assert_eq!(entity.downgrading_since_ms, None);
+        }
+    }
+
+    #[test]
+    fn mark_absent_leaves_emergency_stop_untouched() {
+        let state = RiskState::EmergencyStop {
+            zone_id: 2,
+            triggered_at_ms: 10,
+        };
+        let mut entity = entity_in(state);
+
+        entity.mark_absent();
+
+        assert_eq!(entity.state, state);
+    }
+
+    #[test]
+    fn safe_and_emergency_stop_never_start_a_downgrade() {
+        let engine = rules(2000);
+        let stop = RiskState::EmergencyStop {
+            zone_id: 2,
+            triggered_at_ms: 10,
+        };
+        for state in [RiskState::Safe, stop] {
+            let mut entity = entity_in(state);
+            entity.update_state(None, &engine, 5000);
+            assert_eq!(entity.state, state);
+            assert_eq!(entity.downgrading_since_ms, None);
+        }
     }
 }

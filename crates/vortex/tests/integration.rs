@@ -16,7 +16,7 @@ use vortex::fsm::transitions::RulesEngine as HysteresisRules;
 use vortex::geometry::rtree::ZoneIndex;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
-    self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS,
+    self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, EXIT_GRACE_MS,
     STALE_ENTITY_TIMEOUT_MS,
 };
 use vortex::rules::engine::RuleEngine;
@@ -104,6 +104,7 @@ fn intruder_without_helmet_triggers_emergency_stop_end_to_end() {
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -144,6 +145,7 @@ fn first_emergency_stop_event(shared: &SharedConfig, camera_id: &str) -> serde_j
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -191,6 +193,7 @@ impl Motor {
             homography: test_homography(),
             hysteresis_rules: HysteresisRules {
                 critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+                exit_grace_ms: EXIT_GRACE_MS,
             },
             entities: HashMap::new(),
             last_seen_ms: HashMap::new(),
@@ -494,6 +497,7 @@ fn compliant_worker_with_helmet_never_triggers_a_command() {
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -528,6 +532,7 @@ fn stale_entity_is_removed_after_2_seconds_of_silence() {
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -570,6 +575,7 @@ fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -644,6 +650,7 @@ fn frame_messages_from_two_cameras_carry_their_own_camera_id() {
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -720,6 +727,7 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -785,6 +793,7 @@ fn frame_message_reflects_emergency_stop_state_and_is_still_distinct_from_eviden
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities = HashMap::new();
     let mut last_seen_ms = HashMap::new();
@@ -822,6 +831,7 @@ fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
     let homography = test_homography();
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: EXIT_GRACE_MS,
     };
     let mut entities = HashMap::new();
     let mut last_seen_ms = HashMap::new();

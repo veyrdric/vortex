@@ -56,6 +56,10 @@ pub struct TrackedEntity {
     pub track_id: u64,
     pub class: EntityClass,
     pub state: RiskState,
+    /// Timestamp del primer cuadro de la bajada de riesgo en curso (ver
+    /// `update_state`), o `None` si la entidad no esta bajando. Es privado: lo
+    /// manejan solo `update_state` y `mark_absent`.
+    pub(super) downgrading_since_ms: Option<u64>,
     position_history: VecDeque<(f64, f64, u64)>,
 }
 
@@ -66,6 +70,7 @@ impl TrackedEntity {
             track_id,
             class,
             state: RiskState::Safe,
+            downgrading_since_ms: None,
             position_history: VecDeque::with_capacity(POSITION_HISTORY_INITIAL_CAPACITY),
         }
     }
@@ -84,6 +89,18 @@ impl TrackedEntity {
             self.position_history.pop_front();
         }
         self.position_history.push_back((x, y, timestamp_ms));
+    }
+
+    /// La entidad dejo de verse (pasada la gracia de ausencia del pipeline):
+    /// vuelve a `Safe` en el acto y olvida la bajada en curso. No pasa por la
+    /// tolerancia de salida de `update_state`: "no se la ve" y "se la ve
+    /// afuera" son cosas distintas, y la ausencia ya tiene su propia gracia.
+    /// `EmergencyStop` es terminal y no cambia.
+    pub fn mark_absent(&mut self) {
+        self.downgrading_since_ms = None;
+        if !matches!(self.state, RiskState::EmergencyStop { .. }) {
+            self.state = RiskState::Safe;
+        }
     }
 
     /// Acceso de solo lectura al historial de posicion, para evaluacion de

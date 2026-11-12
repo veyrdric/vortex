@@ -84,6 +84,7 @@ async fn main() {
 
     let hysteresis_rules = HysteresisRules {
         critical_timeout_ms: pipeline::CRITICAL_TIMEOUT_MS,
+        exit_grace_ms: pipeline::EXIT_GRACE_MS,
     };
 
     let ctx = zmq::Context::new();
