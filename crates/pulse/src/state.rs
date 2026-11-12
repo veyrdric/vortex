@@ -45,6 +45,10 @@ pub struct AppState {
     /// cada pedido. Por defecto `data/personnel.toml`; se cambia con
     /// `with_personnel_path`.
     pub personnel_path: PathBuf,
+
+    /// Directorio donde BLACKBOX deja `<incident_id>.mp4` (ver `clips.rs`).
+    /// Por defecto `clips`; se cambia con `with_clips_dir`.
+    pub clips_dir: PathBuf,
 }
 
 impl AppState {
@@ -72,6 +76,7 @@ impl AppState {
             http_client: reqwest::Client::new(),
             mock_base_url,
             personnel_path: PathBuf::from(crate::personnel::DEFAULT_PERSONNEL_PATH),
+            clips_dir: PathBuf::from(common::clips::DEFAULT_CLIPS_DIR),
         })
     }
 
@@ -80,6 +85,55 @@ impl AppState {
     pub fn with_personnel_path(mut self, path: PathBuf) -> Self {
         self.personnel_path = path;
         self
+    }
+
+    /// Busca los clips en `path` en lugar de `clips`.
+    pub fn with_clips_dir(mut self, path: PathBuf) -> Self {
+        self.clips_dir = path;
+        self
+    }
+
+    /// Los incidentes del buffer cuyo clip hay que buscar a `now_ms` (ver
+    /// `clips::pending_clip_ids`). El lock se suelta al volver: el llamador
+    /// mira el disco sin tenerlo.
+    pub fn clip_candidates(&self, now_ms: u64) -> Vec<String> {
+        let guard = match self.incidents.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        crate::clips::pending_clip_ids(now_ms, guard.iter())
+    }
+
+    /// Le agrega `clip_url` a las aperturas de `incident_ids` que todavia no la
+    /// tienen. Devuelve las que marco, para avisar solo de esas: un incidente
+    /// que ya la tenia no vuelve a anunciarse. Si el incidente ya no esta en
+    /// el buffer (`INCIDENTS_MAX`), no hace nada.
+    pub fn mark_clips_ready(&self, incident_ids: &[String]) -> Vec<String> {
+        let mut guard = match self.incidents.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let mut marked = Vec::new();
+        for incident_id in incident_ids {
+            let opened =
+                guard
+                    .iter_mut()
+                    .rev()
+                    .find_map(|incident| match incident.get("incident_id") {
+                        Some(id) if id == incident_id.as_str() => incident.as_object_mut(),
+                        _ => None,
+                    });
+            if let Some(opened) = opened
+                && !opened.contains_key("clip_url")
+            {
+                opened.insert(
+                    "clip_url".to_string(),
+                    json!(crate::clips::clip_url(incident_id)),
+                );
+                marked.push(incident_id.clone());
+            }
+        }
+        marked
     }
 
     /// Registra un incidente en el ring buffer, descartando el mas viejo si
@@ -310,5 +364,33 @@ mod tests {
                 .is_empty(),
             "una segunda vez no queda nada abierto"
         );
+    }
+
+    #[test]
+    fn marking_a_clip_adds_the_url_once_and_reports_only_new_marks() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+        state.push_incident(opened("otro-incidente"));
+        let ids = vec![INCIDENT_ID.to_string(), "no-esta-en-el-buffer".to_string()];
+
+        assert_eq!(state.mark_clips_ready(&ids), vec![INCIDENT_ID.to_string()]);
+        assert!(state.mark_clips_ready(&ids).is_empty(), "una sola vez");
+
+        let incidents = state.recent_incidents(10);
+        assert_eq!(incidents[1]["clip_url"], format!("/clips/{INCIDENT_ID}"));
+        assert!(incidents[0].get("clip_url").is_none());
+    }
+
+    #[test]
+    fn a_closed_incident_keeps_its_clip_url() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+        state.mark_clips_ready(&[INCIDENT_ID.to_string()]);
+
+        state.close_incident(&closed(INCIDENT_ID));
+
+        let incident = &state.recent_incidents(10)[0];
+        assert_eq!(incident["clip_url"], format!("/clips/{INCIDENT_ID}"));
+        assert_eq!(incident["close_reason"], "left_zone");
     }
 }

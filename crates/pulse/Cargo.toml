@@ -9,7 +9,7 @@ common = { path = "../common" }
 
 axum = { version = "0.7", features = ["ws"] }
 tokio = { version = "1", features = ["full"] }
-tower-http = { version = "0.5", features = ["cors"] }
+tower-http = { version = "0.5", features = ["cors", "fs"] }
 
 # Binding a libzmq: suscriptor de eventos de VORTEX
 zmq = "0.10"

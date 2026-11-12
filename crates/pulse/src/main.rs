@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
+use common::clips::{CLIPS_DIR_ENV, DEFAULT_CLIPS_DIR};
 use pulse::cameras::load_homography;
 use pulse::personnel::{self, DEFAULT_PERSONNEL_PATH, PERSONNEL_FILE_ENV};
 use pulse::state::AppState;
@@ -97,7 +98,8 @@ async fn main() {
         tracing::warn!(
             addr = %http.addr,
             "la API de PULSE queda abierta a la red sin autenticacion: cualquier equipo \
-             que llegue a esta direccion puede leer el padron de personal y cambiar \
+             que llegue a esta direccion puede leer el padron de personal, ver los clips
+             de los incidentes y cambiar \
              reglas y zonas (ADR-13). Para atender solo a esta maquina, sacar \
              PULSE_HTTP_ADDR o usar 127.0.0.1"
         );
@@ -147,6 +149,12 @@ async fn main() {
         ),
     }
 
+    // La misma variable que BLACKBOX: el directorio se configura en un solo
+    // lugar. Los dos tienen que correr con el mismo valor (o el mismo
+    // directorio de trabajo).
+    let clips_dir = std::env::var_os(CLIPS_DIR_ENV)
+        .map_or_else(|| PathBuf::from(DEFAULT_CLIPS_DIR), PathBuf::from);
+
     let state = match AppState::new(
         zones_path.clone(),
         rules_path,
@@ -154,7 +162,9 @@ async fn main() {
         homography,
         MOCK_BASE_URL.to_string(),
     ) {
-        Ok(state) => state.with_personnel_path(personnel_path),
+        Ok(state) => state
+            .with_personnel_path(personnel_path)
+            .with_clips_dir(clips_dir),
         Err(err) => {
             tracing::error!(error = %err, "no se pudo inicializar el estado de PULSE");
             std::process::exit(1);
@@ -167,6 +177,7 @@ async fn main() {
         state.ws_tx.clone(),
         state.clone(),
     );
+    pulse::clips::spawn_scanner(state.clone());
     zmq_receiver::spawn_telemetry(
         zmq_receiver::VORTEX_TELEMETRY_BIND_ADDR.to_string(),
         state.ws_tx.clone(),

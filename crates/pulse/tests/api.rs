@@ -572,3 +572,349 @@ async fn the_versioned_example_is_a_valid_roster() {
     assert_eq!(status, 200);
     assert_eq!(found.as_array().expect("lista").len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// Clips (VORTEX-32b)
+// ---------------------------------------------------------------------------
+
+const CLIP_ID: &str = "0192f0c4-7a3b-7c2d-9e1f-0123456789ab";
+
+/// Un "mp4" de 64 bytes distintos entre si, para que un Range se note.
+fn fake_clip_bytes() -> Vec<u8> {
+    (0u8..64).collect()
+}
+
+/// `<tmp>/clips` con `<id>.mp4` adentro, y `<tmp>/secreto.mp4` afuera.
+fn clips_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let root = unique_test_dir(name);
+    let clips = root.join("clips");
+    std::fs::create_dir_all(&clips).expect("crear clips");
+    std::fs::write(clips.join(format!("{CLIP_ID}.mp4")), fake_clip_bytes()).expect("clip");
+    std::fs::write(root.join("secreto.mp4"), b"NO DEBE SALIR").expect("secreto");
+    (root, clips)
+}
+
+async fn spawn_with_clips(clips: PathBuf) -> std::net::SocketAddr {
+    spawn_test_server_with(|state| state.with_clips_dir(clips)).await
+}
+
+/// Un pedido HTTP/1.1 a mano, sin que el cliente normalice la ruta: reqwest
+/// resuelve `..` y `%2e%2e` antes de enviarlos y el test no probaria nada.
+/// Devuelve la linea de estado, los encabezados y el cuerpo.
+async fn raw_request(
+    addr: std::net::SocketAddr,
+    method: &str,
+    target: &str,
+    extra: &str,
+) -> (u16, String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(addr)
+        .await
+        .expect("conectar");
+    let request =
+        format!("{method} {target} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n{extra}\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("enviar pedido");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("leer respuesta");
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("fin de los encabezados");
+    let head = String::from_utf8_lossy(&raw[..split]).into_owned();
+    let status = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .expect("codigo de estado");
+    (status, head, raw[split + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn get_clip_serves_the_file_as_video_mp4() {
+    let (_root, clips) = clips_fixture("pulse_clip_get");
+    let addr = spawn_with_clips(clips).await;
+
+    let respuesta = reqwest::get(format!("http://{addr}/clips/{CLIP_ID}"))
+        .await
+        .expect("request exitoso");
+
+    assert_eq!(respuesta.status(), 200);
+    assert_eq!(respuesta.headers()["content-type"], "video/mp4");
+    assert_eq!(respuesta.headers()["accept-ranges"], "bytes");
+    assert_eq!(
+        respuesta.bytes().await.expect("cuerpo").to_vec(),
+        fake_clip_bytes()
+    );
+}
+
+#[tokio::test]
+async fn a_range_request_gets_206_with_the_piece_and_content_range() {
+    let (_root, clips) = clips_fixture("pulse_clip_range");
+    let addr = spawn_with_clips(clips).await;
+
+    let respuesta = reqwest::Client::new()
+        .get(format!("http://{addr}/clips/{CLIP_ID}"))
+        .header("Range", "bytes=0-9")
+        .send()
+        .await
+        .expect("request exitoso");
+
+    assert_eq!(respuesta.status(), 206);
+    assert_eq!(respuesta.headers()["content-range"], "bytes 0-9/64");
+    assert_eq!(respuesta.headers()["content-type"], "video/mp4");
+    assert_eq!(
+        respuesta.bytes().await.expect("cuerpo").to_vec(),
+        (0u8..10).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_range_in_the_middle_and_an_open_ended_range_work() {
+    let (_root, clips) = clips_fixture("pulse_clip_range2");
+    let addr = spawn_with_clips(clips).await;
+    let client = reqwest::Client::new();
+
+    let middle = client
+        .get(format!("http://{addr}/clips/{CLIP_ID}"))
+        .header("Range", "bytes=20-29")
+        .send()
+        .await
+        .expect("request exitoso");
+    assert_eq!(middle.status(), 206);
+    assert_eq!(middle.headers()["content-range"], "bytes 20-29/64");
+    assert_eq!(
+        middle.bytes().await.expect("cuerpo").to_vec(),
+        (20u8..30).collect::<Vec<_>>()
+    );
+
+    let tail = client
+        .get(format!("http://{addr}/clips/{CLIP_ID}"))
+        .header("Range", "bytes=60-")
+        .send()
+        .await
+        .expect("request exitoso");
+    assert_eq!(tail.status(), 206);
+    assert_eq!(
+        tail.bytes().await.expect("cuerpo").to_vec(),
+        vec![60, 61, 62, 63]
+    );
+}
+
+#[tokio::test]
+async fn head_answers_like_get_without_a_body() {
+    let (_root, clips) = clips_fixture("pulse_clip_head");
+    let addr = spawn_with_clips(clips).await;
+
+    let (status, head, body) = raw_request(addr, "HEAD", &format!("/clips/{CLIP_ID}"), "").await;
+
+    assert_eq!(status, 200);
+    let head = head.to_lowercase();
+    assert!(head.contains("content-type: video/mp4"), "{head}");
+    assert!(head.contains("content-length: 64"), "{head}");
+    assert!(body.is_empty(), "HEAD no lleva cuerpo");
+}
+
+#[tokio::test]
+async fn a_valid_id_without_a_file_is_404_with_the_json_error() {
+    let (_root, clips) = clips_fixture("pulse_clip_missing");
+    let addr = spawn_with_clips(clips).await;
+
+    let (status, body) = get_json(format!("http://{addr}/clips/otro-incidente")).await;
+
+    assert_eq!(status, 404);
+    assert!(body["error"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn an_id_that_could_leave_the_directory_is_404_and_never_returns_the_planted_file() {
+    // `<tmp>/secreto.mp4` existe afuera de `<tmp>/clips`: ninguna ruta lo
+    // alcanza.
+    let (_root, clips) = clips_fixture("pulse_clip_traversal");
+    let addr = spawn_with_clips(clips).await;
+    let long = "a".repeat(65);
+
+    for target in [
+        "/clips/..".to_string(),
+        "/clips/../secreto".to_string(),
+        "/clips/..%2Fsecreto".to_string(),
+        "/clips/%2e%2e".to_string(),
+        "/clips/%2e%2e%2fsecreto".to_string(),
+        "/clips/a%2Fb".to_string(),
+        "/clips/a%5Cb".to_string(),
+        "/clips/.".to_string(),
+        "/clips/".to_string(),
+        "/clips".to_string(),
+        format!("/clips/{long}"),
+        format!("/clips/{CLIP_ID}.mp4"),
+        format!("/clips/{CLIP_ID}/"),
+        format!("/clips/{CLIP_ID}/x"),
+    ] {
+        let (status, _, body) = raw_request(addr, "GET", &target, "").await;
+        assert_eq!(status, 404, "{target}");
+        assert!(
+            !String::from_utf8_lossy(&body).contains("NO DEBE SALIR"),
+            "{target} devolvio el archivo de afuera"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clips_has_no_listing_and_only_get_and_head() {
+    let (_root, clips) = clips_fixture("pulse_clip_methods");
+    let addr = spawn_with_clips(clips.clone()).await;
+
+    let (status, _, body) = raw_request(addr, "GET", "/clips/", "").await;
+    assert_eq!(status, 404);
+    assert!(!String::from_utf8_lossy(&body).contains(".mp4"));
+
+    for method in ["DELETE", "PUT", "POST"] {
+        let (status, _, _) = raw_request(
+            addr,
+            method,
+            &format!("/clips/{CLIP_ID}"),
+            "Content-Length: 0\r\n",
+        )
+        .await;
+        assert_eq!(status, 405, "{method}");
+    }
+    assert!(clips.join(format!("{CLIP_ID}.mp4")).exists());
+}
+
+// --- El barrido ------------------------------------------------------------
+
+fn opening_now(incident_id: &str, timestamp_ms: u64) -> serde_json::Value {
+    serde_json::json!({
+        "type": "alert",
+        "track_id": 7,
+        "zone": "Zona Test",
+        "action": "emergency_stop",
+        "timestamp_ms": timestamp_ms,
+        "incident_id": incident_id,
+    })
+}
+
+fn state_with_clips(clips: PathBuf) -> AppState {
+    let dir = unique_test_dir("pulse_scan_cfg");
+    let (zones, rules, cameras) = write_fixture_configs(&dir);
+    AppState::new(
+        zones,
+        rules,
+        cameras,
+        identity(),
+        "http://localhost:3001".to_string(),
+    )
+    .expect("estado valido")
+    .with_clips_dir(clips)
+}
+
+async fn next_message(
+    rx: &mut tokio::sync::broadcast::Receiver<String>,
+    within: std::time::Duration,
+) -> Option<serde_json::Value> {
+    let text = tokio::time::timeout(within, rx.recv()).await.ok()?.ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+#[tokio::test]
+async fn the_scanner_adds_clip_url_and_sends_one_clip_ready_when_the_file_appears() {
+    use std::time::Duration;
+    let root = unique_test_dir("pulse_scan_e2e");
+    let clips = root.join("clips");
+    std::fs::create_dir_all(&clips).expect("clips");
+    let state = state_with_clips(clips.clone());
+    let mut rx = state.ws_tx.subscribe();
+    state.push_incident(opening_now(CLIP_ID, pulse::clips::now_ms()));
+    let interval = Duration::from_millis(50);
+    let scanner = pulse::clips::spawn_scanner_every(state.clone(), interval);
+
+    // Sin archivo no pasa nada, por varios barridos.
+    assert!(next_message(&mut rx, interval * 6).await.is_none());
+    assert!(state.recent_incidents(10)[0].get("clip_url").is_none());
+
+    std::fs::write(clips.join(format!("{CLIP_ID}.mp4")), fake_clip_bytes()).expect("clip");
+
+    // Llega un clip_ready, y a lo sumo en 2 barridos (con holgura de CI).
+    let ready = next_message(&mut rx, interval * 8)
+        .await
+        .expect("clip_ready");
+    assert_eq!(
+        ready,
+        serde_json::json!({
+            "type": "clip_ready",
+            "incident_id": CLIP_ID,
+            "clip_url": format!("/clips/{CLIP_ID}"),
+        })
+    );
+    assert_eq!(
+        state.recent_incidents(10)[0]["clip_url"],
+        format!("/clips/{CLIP_ID}")
+    );
+
+    // En los barridos siguientes no llega otro.
+    assert!(
+        next_message(&mut rx, interval * 10).await.is_none(),
+        "clip_ready se avisa una sola vez"
+    );
+    scanner.abort();
+}
+
+#[tokio::test]
+async fn incidents_shows_the_clip_url_once_the_scanner_found_the_file() {
+    let (_root, clips) = clips_fixture("pulse_scan_incidents");
+    let state = state_with_clips(clips);
+    state.push_incident(opening_now(CLIP_ID, pulse::clips::now_ms()));
+    let marked = pulse::clips::scan_once(&state, pulse::clips::now_ms()).await;
+    assert_eq!(marked, vec![CLIP_ID.to_string()]);
+
+    let app = pulse::build_router(state, &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()])
+        .expect("router valido");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (status, body) = get_json(format!("http://{addr}/incidents")).await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body["incidents"][0]["clip_url"],
+        format!("/clips/{CLIP_ID}")
+    );
+}
+
+#[tokio::test]
+async fn an_opening_older_than_10_minutes_gets_no_clip_url_even_if_the_file_exists() {
+    let (_root, clips) = clips_fixture("pulse_scan_old");
+    let state = state_with_clips(clips);
+    let mut rx = state.ws_tx.subscribe();
+    let now = pulse::clips::now_ms();
+    state.push_incident(opening_now(CLIP_ID, now - 600_001));
+
+    let marked = pulse::clips::scan_once(&state, now).await;
+
+    assert!(marked.is_empty());
+    assert!(state.recent_incidents(10)[0].get("clip_url").is_none());
+    assert!(rx.try_recv().is_err(), "no se avisa");
+}
+
+#[tokio::test]
+async fn a_directory_or_a_symlink_named_like_a_clip_does_not_count_as_one() {
+    let root = unique_test_dir("pulse_scan_nonfile");
+    let clips = root.join("clips");
+    std::fs::create_dir_all(clips.join(format!("{CLIP_ID}.mp4"))).expect("directorio");
+    let other = "0192f0c4-7a3b-7c2d-9e1f-0123456789ac";
+    std::fs::write(root.join("secreto.mp4"), b"x").expect("secreto");
+    std::os::unix::fs::symlink(root.join("secreto.mp4"), clips.join(format!("{other}.mp4")))
+        .expect("symlink");
+    let state = state_with_clips(clips);
+    let now = pulse::clips::now_ms();
+    state.push_incident(opening_now(CLIP_ID, now));
+    state.push_incident(opening_now(other, now));
+
+    assert!(pulse::clips::scan_once(&state, now).await.is_empty());
+}
