@@ -116,6 +116,16 @@ impl Default for PermissionWarning {
 
 static PERMISSION_WARNING: PermissionWarning = PermissionWarning::new();
 
+/// El operador con ese `id`, si esta en el padron.
+pub fn find_operator<'a>(roster: &'a Roster, id: &str) -> Option<&'a Operator> {
+    roster.operators.iter().find(|operator| operator.id == id)
+}
+
+/// La persona con ese `id`, si esta en el padron.
+pub fn find_person<'a>(roster: &'a Roster, id: &str) -> Option<&'a Person> {
+    roster.people.iter().find(|person| person.id == id)
+}
+
 /// Lee y valida el padron de `path`.
 pub fn load_roster(path: &Path) -> Result<Roster, String> {
     load_roster_with(path, &PERMISSION_WARNING)
@@ -447,6 +457,30 @@ mod tests {
 
     fn ids(found: &[&Person]) -> Vec<String> {
         found.iter().map(|p| p.id.clone()).collect()
+    }
+
+    #[test]
+    fn an_operator_or_a_person_is_found_by_its_exact_id() {
+        let roster = Roster {
+            operators: vec![Operator {
+                id: "op-1".to_string(),
+                name: "Operadora".to_string(),
+                role: String::new(),
+            }],
+            people: people(),
+        };
+        assert_eq!(
+            find_operator(&roster, "op-1").map(|o| o.name.as_str()),
+            Some("Operadora")
+        );
+        assert!(find_operator(&roster, "op-2").is_none());
+        assert!(find_operator(&roster, "OP-1").is_none(), "el id es exacto");
+        assert_eq!(
+            find_person(&roster, "p-3").map(|p| p.name.as_str()),
+            Some("Ana Álvarez")
+        );
+        assert!(find_person(&roster, "p-").is_none());
+        assert!(find_person(&roster, "").is_none());
     }
 
     #[test]

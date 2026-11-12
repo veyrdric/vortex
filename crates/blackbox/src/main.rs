@@ -26,7 +26,8 @@
 //! ## Que se firma
 //!
 //! Cada mensaje es un objeto JSON con un campo `type` (ADR-14, seccion 2):
-//! hoy `incident_opened`, `incident_closed` y `engine_started`. BLACKBOX firma el objeto
+//! hoy `incident_opened`, `incident_closed`, `engine_started` y `attention_signed`
+//! (este ultimo lo manda PULSE, no VORTEX). BLACKBOX firma el objeto
 //! completo tal como llega, sin interpretar sus campos (enmienda del 05-11 de
 //! ADR-12). Un mensaje que no es un `common::messages::EvidenceEvent` se firma
 //! igual, porque la evidencia se registra y no se descarta. Despues se avisa
@@ -38,6 +39,14 @@
 //!
 //! Un mensaje que no es un objeto, no tiene `type` de texto o ya trae `hmac`
 //! se descarta con un aviso, sin escribir nada.
+//!
+//! ## Datos personales en la atencion
+//!
+//! Un `attention_signed` lleva `operator_id`, `person_id` y `note` (texto libre
+//! del operador). Van al log firmado, que es la evidencia, y a la base, pero
+//! **nunca a un `tracing`**: los avisos de BLACKBOX nombran solo el
+//! `incident_id`. Por eso un `attention_signed` mal formado se avisa sin el
+//! error de serde, que puede citar el valor que no coincidio.
 //!
 //! ## La base de incidentes
 //!
@@ -71,9 +80,10 @@ use serde_json::Value;
 use blackbox::clips::{
     self, CLIPS_DIR_ENV, ClipQueue, Cutter, DEFAULT_CLIPS_DIR, Pending, is_own_type,
 };
-use blackbox::db::{CloseOutcome, IncidentDb, OpenOutcome, OtherSchemaVersion};
+use blackbox::db::{AttentionOutcome, CloseOutcome, IncidentDb, OpenOutcome, OtherSchemaVersion};
 use blackbox::integrity::read_secret_file;
 use blackbox::logger::{self, LastLine};
+use common::evidence_db::DB_PATH;
 use common::messages::{CloseReason, EngineStarted, EvidenceEvent, IncidentClosed};
 use common::segments::{DEFAULT_SEGMENTS_DIR, SEGMENTS_DIR_ENV};
 
@@ -86,9 +96,6 @@ use common::segments::{DEFAULT_SEGMENTS_DIR, SEGMENTS_DIR_ENV};
 const VORTEX_BLACKBOX_BIND_ADDR: &str = "tcp://127.0.0.1:5559";
 
 const LOG_PATH: &str = "logs/incidents.jsonl";
-
-/// Relativa al directorio de trabajo, igual que `LOG_PATH`.
-const DB_PATH: &str = "data/incidents.db";
 
 /// Variable de entorno con la ruta del archivo del secreto.
 const SECRET_FILE_ENV: &str = "BLACKBOX_SECRET_FILE";
@@ -374,6 +381,18 @@ fn process_event(
                 );
             }
         }
+        // Sin el error de serde: cita el valor que no coincidio, y en una atencion
+        // puede ser el `operator_id`, el `person_id` o la nota.
+        Signed::MalformedEvent {
+            kind,
+            incident_id,
+            error: _,
+        } if kind == ATTENTION_TYPE => tracing::error!(
+            tipo = %kind,
+            incident_id = incident_id.as_deref().unwrap_or("(no trae)"),
+            "se firmo una atencion que no coincide con common::messages: falta su fila en \
+             la base"
+        ),
         Signed::MalformedEvent {
             kind,
             incident_id,
@@ -406,6 +425,9 @@ enum Signed {
     },
 }
 
+/// El `type` de la atencion (`common::messages::EvidenceEvent::AttentionSigned`).
+const ATTENTION_TYPE: &str = "attention_signed";
+
 fn classify(message: &Value) -> Signed {
     let error = match serde_json::from_value::<EvidenceEvent>(message.clone()) {
         Ok(event) => return Signed::Event(event),
@@ -420,9 +442,15 @@ fn classify(message: &Value) -> Signed {
     if !is_evidence_type(&kind) {
         return Signed::UnknownType(kind);
     }
-    let incident_id = message
-        .get("incident_id")
-        .map(|id| id.as_str().map_or_else(|| id.to_string(), str::to_string));
+    // El `incident_id` de una atencion mal formada se cita solo si es un texto:
+    // otro tipo de valor no es un id, y no hay por que repetirlo en el log.
+    let incident_id = message.get("incident_id").and_then(|id| {
+        if kind == ATTENTION_TYPE {
+            id.as_str().map(str::to_string)
+        } else {
+            Some(id.as_str().map_or_else(|| id.to_string(), str::to_string))
+        }
+    });
     Signed::MalformedEvent {
         kind,
         incident_id,
@@ -566,6 +594,24 @@ fn store(db: &IncidentDb, event: &EvidenceEvent) -> bool {
                 "no se pudo guardar la apertura en la base; la linea firmada si quedo en el log"
             ),
         },
+        // Solo el `incident_id` va al log: el resto es del padron y de la nota
+        // del operador (ver el encabezado del modulo).
+        EvidenceEvent::AttentionSigned(attention) => match db.record_attention(attention) {
+            Ok(AttentionOutcome::Inserted) => {}
+            Ok(AttentionOutcome::InsertedWithoutIncident) => tracing::warn!(
+                incident_id = %attention.incident_id,
+                "atencion de un incidente que no esta en la base: se guarda igual"
+            ),
+            Ok(AttentionOutcome::AlreadyExists) => tracing::warn!(
+                incident_id = %attention.incident_id,
+                "atencion repetida: el incidente ya tenia una y la fila no se cambia"
+            ),
+            Err(err) => tracing::error!(
+                incident_id = %attention.incident_id,
+                error = %format!("{err:#}"),
+                "no se pudo guardar la atencion en la base; la linea firmada si quedo en el log"
+            ),
+        },
         EvidenceEvent::IncidentClosed(closed) => match db.record_closed(closed) {
             Ok(CloseOutcome::Closed) => {}
             Ok(CloseOutcome::UnknownIncident) => tracing::warn!(
@@ -604,6 +650,7 @@ mod tests {
     const OPENED: &str = r#"{"type":"incident_opened","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","track_id":7,"zone_id":1,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000}"#;
     const CLOSED: &str = r#"{"type":"incident_closed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","timestamp_ms":1700000002000,"reason":"left_zone"}"#;
     const STARTED: &str = r#"{"type":"engine_started","timestamp_ms":1700000100000}"#;
+    const ATTENTION: &str = r#"{"type":"attention_signed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","operator_id":"op-01","person_id":"p-17","note":"Se le entrego casco","timestamp_ms":1794500000000}"#;
     const STARTED_MS: i64 = 1_700_000_100_000;
 
     fn test_dir() -> PathBuf {
@@ -1070,20 +1117,20 @@ mod tests {
         }
         rusqlite::Connection::open(&db_path)
             .expect("crear")
-            .pragma_update(None, "user_version", 3)
+            .pragma_update(None, "user_version", 4)
             .expect("fijar version");
 
         let err = match open_database(&db_path) {
-            Ok(_) => panic!("una base version 3 tiene que impedir arrancar"),
+            Ok(_) => panic!("una base version 4 tiene que impedir arrancar"),
             Err(err) => format!("{err:#}"),
         };
         assert!(err.contains("no arranca"), "{err}");
-        assert!(err.contains("version 3"), "{err}");
+        assert!(err.contains("version 4"), "{err}");
     }
 
     #[test]
     fn the_evidence_types_are_the_ones_of_common_messages() {
-        let samples = [OPENED, CLOSED, STARTED];
+        let samples = [OPENED, CLOSED, STARTED, ATTENTION];
         for raw in samples {
             let event: EvidenceEvent = serde_json::from_str(raw).expect("EvidenceEvent");
             let tag = serde_json::to_value(&event).expect("serializa")["type"].clone();
@@ -1132,6 +1179,212 @@ mod tests {
             warnings.first_time("incident_opened") && warnings.first_time("incident_closed"),
             "un mensaje mal formado no gasta el aviso de los tipos desconocidos"
         );
+    }
+
+    type AttentionRow = (String, String, Option<String>, Option<String>, i64);
+
+    /// Las filas de `attentions`, leidas por otra conexion.
+    fn attention_db_rows(path: &Path) -> Vec<AttentionRow> {
+        let conn = rusqlite::Connection::open(path).expect("abrir para leer");
+        let mut stmt = conn
+            .prepare(
+                "SELECT incident_id, operator_id, person_id, note, signed_at_ms \
+                 FROM attentions ORDER BY incident_id",
+            )
+            .expect("preparar");
+        stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .expect("consultar")
+        .collect::<rusqlite::Result<_>>()
+        .expect("leer filas")
+    }
+
+    fn process(raw: &str, log_path: &Path, db: &IncidentDb) -> anyhow::Result<()> {
+        process_event(
+            raw,
+            log_path,
+            b"clave-de-test",
+            Some(db),
+            &UnknownTypeWarnings::new(),
+            &mut ClipQueue::new(),
+        )
+    }
+
+    #[test]
+    fn the_attention_type_constant_is_the_tag_of_common_messages() {
+        let event: EvidenceEvent = serde_json::from_str(ATTENTION).expect("EvidenceEvent");
+        assert_eq!(
+            serde_json::to_value(&event).expect("serializa")["type"],
+            ATTENTION_TYPE
+        );
+    }
+
+    #[test]
+    fn a_valid_attention_is_signed_and_stored_and_a_repeated_one_is_signed_but_changes_nothing() {
+        let log_path = fresh_log_path("atencion.jsonl");
+        let (db, db_path) = fresh_db("atencion.db");
+        process(OPENED, &log_path, &db).expect("apertura");
+
+        process(ATTENTION, &log_path, &db).expect("atencion");
+        let first_rows = attention_db_rows(&db_path);
+        assert_eq!(
+            first_rows,
+            vec![(
+                "0192f0c4-7a3b-7c2d-9e1f-0123456789ab".to_string(),
+                "op-01".to_string(),
+                Some("p-17".to_string()),
+                Some("Se le entrego casco".to_string()),
+                1_794_500_000_000
+            )]
+        );
+
+        let other = ATTENTION
+            .replace("op-01", "op-02")
+            .replace("p-17", "p-99")
+            .replace("1794500000000", "1794500009999");
+        process(&other, &log_path, &db).expect("atencion repetida");
+
+        assert_eq!(attention_db_rows(&db_path), first_rows, "vale la primera");
+        let lines = written_lines(&log_path);
+        assert_eq!(lines.len(), 3, "las dos atenciones quedaron firmadas");
+        for line in &lines {
+            assert!(
+                blackbox::integrity::verify_entry(line, b"clave-de-test").expect("bien formada")
+            );
+        }
+        assert_eq!(lines[1]["type"], "attention_signed");
+        assert_eq!(lines[1]["operator_id"], "op-01");
+        assert_eq!(lines[2]["operator_id"], "op-02");
+    }
+
+    #[test]
+    fn an_attention_without_person_or_note_stores_nulls() {
+        let log_path = fresh_log_path("atencion_null.jsonl");
+        let (db, db_path) = fresh_db("atencion_null.db");
+        let raw = r#"{"type":"attention_signed","incident_id":"inc-n","operator_id":"op-01","person_id":null,"note":null,"timestamp_ms":5}"#;
+
+        process(raw, &log_path, &db).expect("atencion");
+
+        assert_eq!(
+            attention_db_rows(&db_path),
+            vec![("inc-n".to_string(), "op-01".to_string(), None, None, 5)]
+        );
+    }
+
+    #[test]
+    fn an_attention_of_an_unknown_incident_is_stored_with_one_warning() {
+        let log_path = fresh_log_path("atencion_huerfana.jsonl");
+        let (db, db_path) = fresh_db("atencion_huerfana.db");
+
+        let (result, logs) = capture_logs(|| process(ATTENTION, &log_path, &db));
+
+        result.expect("atencion");
+        assert_eq!(attention_db_rows(&db_path).len(), 1);
+        assert_eq!(log_lines(&logs, "WARN", "0192f0c4-7a3b"), 1, "{logs}");
+        assert_eq!(log_lines(&logs, "ERROR", ""), 0, "{logs}");
+    }
+
+    #[test]
+    fn a_malformed_attention_is_signed_without_a_row_and_reported_as_an_error() {
+        let log_path = fresh_log_path("atencion_rota.jsonl");
+        let (db, db_path) = fresh_db("atencion_rota.db");
+        // Sin `operator_id` y con la hora de otro tipo.
+        let missing = r#"{"type":"attention_signed","incident_id":"inc-roto","timestamp_ms":5}"#;
+        let wrong_type = r#"{"type":"attention_signed","incident_id":"inc-roto-2","operator_id":"op-01","person_id":null,"note":null,"timestamp_ms":"ayer"}"#;
+
+        let (result, logs) = capture_logs(|| {
+            process(missing, &log_path, &db)?;
+            process(wrong_type, &log_path, &db)
+        });
+
+        result.expect("se firman igual");
+        assert_eq!(written_lines(&log_path).len(), 2);
+        assert!(attention_db_rows(&db_path).is_empty());
+        assert_eq!(log_lines(&logs, "ERROR", "inc-roto"), 2, "{logs}");
+    }
+
+    #[test]
+    fn a_database_that_rejects_an_attention_keeps_the_signed_line() {
+        let log_path = fresh_log_path("atencion_base_rota.jsonl");
+        let (db, db_path) = fresh_db("atencion_base_rota.db");
+        rusqlite::Connection::open(&db_path)
+            .expect("abrir otra conexion")
+            .execute_batch(
+                "CREATE TRIGGER no_insert BEFORE INSERT ON attentions
+                     BEGIN SELECT RAISE(FAIL, 'escritura forzada a fallar'); END;",
+            )
+            .expect("crear trigger");
+
+        let (result, logs) = capture_logs(|| process(ATTENTION, &log_path, &db));
+
+        result.expect("un error de la base no es un mensaje invalido");
+        assert_eq!(written_lines(&log_path).len(), 1);
+        assert!(attention_db_rows(&db_path).is_empty());
+        assert_eq!(log_lines(&logs, "ERROR", "0192f0c4-7a3b"), 1, "{logs}");
+    }
+
+    #[test]
+    fn no_tracing_line_shows_the_operator_the_person_or_the_note() {
+        let log_path = fresh_log_path("atencion_marcas.jsonl");
+        let (db, db_path) = fresh_db("atencion_marcas.db");
+        let marked = |incident_id: &str, timestamp: &str| {
+            format!(
+                r#"{{"type":"attention_signed","incident_id":"{incident_id}","operator_id":"OP_MARCA","person_id":"PERSONA_MARCA","note":"NOTA_MARCA","timestamp_ms":{timestamp}}}"#
+            )
+        };
+        let valid = marked("inc-m", "1794500000000");
+        let known_incident = marked("inc-m", "1794500000001");
+        // Un tipo equivocado en cada campo: el error de serde cita el valor.
+        let bad_time = marked("inc-m2", r#""NOTA_MARCA""#);
+        let bad_operator = r#"{"type":"attention_signed","incident_id":"inc-m3","operator_id":{"x":"OP_MARCA"},"person_id":"PERSONA_MARCA","note":"NOTA_MARCA","timestamp_ms":1}"#;
+        let bad_person = r#"{"type":"attention_signed","incident_id":"inc-m4","operator_id":"OP_MARCA","person_id":["PERSONA_MARCA"],"note":"NOTA_MARCA","timestamp_ms":1}"#;
+        let bad_note = r#"{"type":"attention_signed","incident_id":"inc-m5","operator_id":"OP_MARCA","person_id":"PERSONA_MARCA","note":{"n":"NOTA_MARCA"},"timestamp_ms":1}"#;
+        let bad_id = r#"{"type":"attention_signed","incident_id":{"x":"OP_MARCA"},"operator_id":"OP_MARCA","person_id":"PERSONA_MARCA","note":"NOTA_MARCA","timestamp_ms":1}"#;
+        let missing_field = r#"{"type":"attention_signed","incident_id":"inc-m6","person_id":"PERSONA_MARCA","note":"NOTA_MARCA","timestamp_ms":1}"#;
+
+        let (result, logs) = capture_logs(|| {
+            for raw in [
+                &valid,
+                &known_incident,
+                &bad_time,
+                bad_operator,
+                bad_person,
+                bad_note,
+                bad_id,
+                missing_field,
+            ] {
+                process(raw, &log_path, &db)?;
+            }
+            Ok::<(), anyhow::Error>(())
+        });
+        result.expect("todas se firman");
+
+        // Ademas de las advertencias de arriba, una base que rechaza la fila.
+        rusqlite::Connection::open(&db_path)
+            .expect("abrir otra conexion")
+            .execute_batch(
+                "CREATE TRIGGER no_insert BEFORE INSERT ON attentions
+                     BEGIN SELECT RAISE(FAIL, 'escritura forzada a fallar'); END;",
+            )
+            .expect("crear trigger");
+        let (result, logs_rejected) =
+            capture_logs(|| process(&marked("inc-m7", "1794500000002"), &log_path, &db));
+        result.expect("firmada");
+
+        assert!(
+            logs.contains("inc-m"),
+            "el test tiene que producir avisos: {logs}"
+        );
+        assert!(logs_rejected.contains("ERROR"), "{logs_rejected}");
+        for mark in ["OP_MARCA", "PERSONA_MARCA", "NOTA_MARCA"] {
+            assert!(!logs.contains(mark), "{mark} en el log:\n{logs}");
+            assert!(
+                !logs_rejected.contains(mark),
+                "{mark} en el log:\n{logs_rejected}"
+            );
+        }
+        assert_eq!(written_lines(&log_path).len(), 9, "todas quedaron firmadas");
     }
 
     /// Un `incident_opened` de `incident_id` y hora dados.

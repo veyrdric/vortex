@@ -1380,8 +1380,10 @@ name = "pulse"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "blackbox",
  "common",
  "reqwest",
+ "rusqlite",
  "serde_json",
  "tokio",
  "toml",

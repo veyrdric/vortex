@@ -125,6 +125,13 @@ fn route_message(raw_json: &str, zones_path: &Path) -> Option<Routed> {
             buffer: BufferAction::Close(closed),
         }),
         Ok(EvidenceEvent::EngineStarted(started)) => Some(Routed::EngineStarted(started)),
+        // La atencion la origina PULSE (ver `attention.rs`): si llega por el
+        // socket de VORTEX, no es de quien dice ser. No se cita ningun campo:
+        // lleva ids del padron y una nota del operador.
+        Ok(EvidenceEvent::AttentionSigned(_)) => {
+            tracing::warn!("attention_signed por el socket de VORTEX, se descarta");
+            None
+        }
         Err(err) => {
             tracing::warn!(%err, "mensaje de VORTEX que no es un EvidenceEvent, se descarta");
             None

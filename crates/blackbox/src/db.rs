@@ -31,19 +31,19 @@ use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::clips::ClipEvent;
-use common::messages::{IncidentClosed, IncidentOpened};
+use common::evidence_db::SCHEMA_VERSION;
+use common::messages::{AttentionSigned, IncidentClosed, IncidentOpened};
 
-/// Version del esquema, guardada en `PRAGMA user_version`. Una base recien
-/// creada por SQLite tiene 0. Si un ticket futuro cambia la tabla, sube este
-/// numero y agrega la migracion desde el anterior.
-///
-/// - 1: tabla `incidents`.
-/// - 2: suma la tabla `clips` (VORTEX-32a). Una base de version 1 se migra al
-///   abrirla.
-pub const SCHEMA_VERSION: i64 = 2;
+// La version del esquema (`SCHEMA_VERSION`, guardada en `PRAGMA user_version`)
+// vive en `common::evidence_db`, porque PULSE tambien la comprueba al leer.
+// Si un ticket futuro cambia una tabla, sube ese numero y agrega aca la
+// migracion desde el anterior. Una base recien creada por SQLite tiene 0.
+//
+// - 1: tabla `incidents`.
+// - 2: suma la tabla `clips` (VORTEX-32a).
+// - 3: suma la tabla `attentions` (VORTEX-34).
+// Una base de una version anterior se migra al abrirla.
 
-/// Las otras tablas (padron, atencion) se crean con sus propios tickets:
-/// VORTEX-33 y VORTEX-34.
 const CREATE_INCIDENTS: &str = "
 CREATE TABLE IF NOT EXISTS incidents (
     incident_id   TEXT    PRIMARY KEY,
@@ -75,6 +75,22 @@ CREATE TABLE IF NOT EXISTS clips (
     recorded_at_ms INTEGER NOT NULL
 );";
 
+/// La atencion de un incidente: quien la firmo, a quien se le atribuye y que
+/// escribio. Una fila por incidente: la primera atencion es la que vale. La
+/// `note` es texto libre del operador y no se borra nunca; las columnas
+/// guardan solo los `id` del padron, no los nombres (ADR-13). No hay clave
+/// foranea a `incidents`: la base pudo no estar cuando se abrio el incidente, y
+/// una atencion firmada no se descarta por eso.
+const CREATE_ATTENTIONS: &str = "
+CREATE TABLE IF NOT EXISTS attentions (
+    incident_id  TEXT    PRIMARY KEY,
+    operator_id  TEXT    NOT NULL,
+    person_id    TEXT,
+    note         TEXT,
+    signed_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS attentions_by_person ON attentions (person_id, signed_at_ms);";
+
 /// Que paso al guardar una apertura.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenOutcome {
@@ -88,6 +104,18 @@ pub enum OpenOutcome {
 pub enum ClipOutcome {
     Inserted,
     /// Ya habia una fila con ese `incident_id`; quedo como estaba.
+    AlreadyExists,
+}
+
+/// Que paso al guardar la atencion de un incidente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttentionOutcome {
+    /// Se guardo, y el incidente esta en la base.
+    Inserted,
+    /// Se guardo, pero la base no tiene ese incidente (pudo no estar
+    /// disponible cuando se abrio).
+    InsertedWithoutIncident,
+    /// Ya habia una atencion de ese incidente; quedo como estaba.
     AlreadyExists,
 }
 
@@ -148,7 +176,7 @@ impl IncidentDb {
         let version: i64 = conn
             .pragma_query_value(None, "user_version", |row| row.get(0))
             .context("no se pudo leer PRAGMA user_version")?;
-        if !matches!(version, 0 | 1 | SCHEMA_VERSION) {
+        if !(0..=SCHEMA_VERSION).contains(&version) {
             return Err(OtherSchemaVersion { found: version }.into());
         }
 
@@ -168,21 +196,22 @@ impl IncidentDb {
             .context("no se pudo fijar PRAGMA synchronous = NORMAL")?;
 
         // Las tablas y la version van en la misma transaccion: una base no
-        // puede quedar con la tabla creada y la version vieja, ni al reves. La
-        // base de version 1 solo necesita `clips`, y conserva sus filas.
-        match version {
-            0 => conn
-                .execute_batch(&format!(
-                    "BEGIN;\n{CREATE_INCIDENTS}\n{CREATE_CLIPS}\n\
-                     PRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
-                ))
-                .context("no se pudieron crear las tablas")?,
-            1 => conn
-                .execute_batch(&format!(
-                    "BEGIN;\n{CREATE_CLIPS}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
-                ))
-                .context("no se pudo migrar la base de la version 1 a la 2")?,
-            _ => {}
+        // puede quedar con la tabla creada y la version vieja, ni al reves. Una
+        // base anterior solo necesita las tablas que le faltan, y conserva sus
+        // filas. Todas las sentencias son `IF NOT EXISTS`.
+        let missing = match version {
+            0 => format!("{CREATE_INCIDENTS}\n{CREATE_CLIPS}\n{CREATE_ATTENTIONS}"),
+            1 => format!("{CREATE_CLIPS}\n{CREATE_ATTENTIONS}"),
+            2 => CREATE_ATTENTIONS.to_string(),
+            _ => String::new(),
+        };
+        if version != SCHEMA_VERSION {
+            conn.execute_batch(&format!(
+                "BEGIN;\n{missing}\nPRAGMA user_version = {SCHEMA_VERSION};\nCOMMIT;"
+            ))
+            .with_context(|| {
+                format!("no se pudo crear o migrar la base de la version {version} a la {SCHEMA_VERSION}")
+            })?;
         }
         Ok(Self { conn })
     }
@@ -329,6 +358,54 @@ impl IncidentDb {
             ClipOutcome::AlreadyExists
         } else {
             ClipOutcome::Inserted
+        })
+    }
+
+    /// Guarda la atencion de un incidente. Si el incidente ya tiene una, no la
+    /// cambia: la primera atencion es la que vale (igual que `record_opened`).
+    ///
+    /// No exige que el incidente este en `incidents`: PULSE puede haber
+    /// atendido uno que la base no recibio. El resultado lo distingue para
+    /// que el llamador lo avise.
+    pub fn record_attention(&self, attention: &AttentionSigned) -> Result<AttentionOutcome> {
+        let inserted = self
+            .conn
+            .execute(
+                "INSERT INTO attentions
+                    (incident_id, operator_id, person_id, note, signed_at_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT (incident_id) DO NOTHING",
+                params![
+                    attention.incident_id,
+                    attention.operator_id,
+                    attention.person_id,
+                    attention.note,
+                    to_sql_integer(attention.timestamp_ms, "timestamp_ms")?,
+                ],
+            )
+            .with_context(|| {
+                format!(
+                    "no se pudo guardar la atencion de {}",
+                    attention.incident_id
+                )
+            })?;
+        if inserted == 0 {
+            return Ok(AttentionOutcome::AlreadyExists);
+        }
+        let known = self
+            .conn
+            .query_row(
+                "SELECT 1 FROM incidents WHERE incident_id = ?1",
+                params![attention.incident_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .with_context(|| format!("no se pudo buscar el incidente {}", attention.incident_id))?
+            .is_some();
+        Ok(if known {
+            AttentionOutcome::Inserted
+        } else {
+            AttentionOutcome::InsertedWithoutIncident
         })
     }
 
@@ -651,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_file_gets_schema_version_2_wal_and_the_incidents_and_clips_tables() {
+    fn a_new_file_gets_schema_version_3_wal_and_the_three_tables() {
         let db = IncidentDb::open(&fresh_db_path("esquema.db")).expect("abrir");
 
         let version: i64 = db
@@ -671,9 +748,16 @@ mod tests {
             .collect::<rusqlite::Result<_>>()
             .expect("leer");
 
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         assert_eq!(journal_mode, "wal");
-        assert_eq!(tables, vec!["clips".to_string(), "incidents".to_string()]);
+        assert_eq!(
+            tables,
+            vec![
+                "attentions".to_string(),
+                "clips".to_string(),
+                "incidents".to_string()
+            ]
+        );
     }
 
     /// Crea una base como la dejaba BLACKBOX antes de VORTEX-32a: version 1,
@@ -695,7 +779,7 @@ mod tests {
     }
 
     #[test]
-    fn a_version_1_database_is_migrated_to_2_and_keeps_its_rows() {
+    fn a_version_1_database_is_migrated_to_3_and_keeps_its_rows() {
         let path = version_1_database("migracion.db");
 
         let db = IncidentDb::open(&path).expect("abrir y migrar");
@@ -704,7 +788,7 @@ mod tests {
             .conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .expect("user_version");
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
         let ids: Vec<String> = rows(&db).into_iter().map(|r| r.incident_id).collect();
         assert_eq!(ids, vec!["inc-a".to_string(), "inc-b".to_string()]);
         let clips: i64 = db
@@ -715,6 +799,177 @@ mod tests {
         // Y se puede usar: la migracion no deja la base a medias.
         db.record_clip(&sealed_event("inc-a"), 1_700_000_100_000)
             .expect("guardar clip");
+        db.record_attention(&attention("inc-a", Some("p-1"), None))
+            .expect("guardar atencion");
+    }
+
+    /// Una base como la dejaba BLACKBOX antes de VORTEX-34: version 2, con un
+    /// incidente y su clip.
+    fn version_2_database(name: &str) -> PathBuf {
+        let path = version_1_database(name);
+        let conn = Connection::open(&path).expect("reabrir");
+        conn.execute_batch(CREATE_CLIPS).expect("tabla v2");
+        conn.execute_batch(
+            "INSERT INTO clips VALUES ('inc-a', 'unavailable', NULL, NULL, 'no_segments',
+                 1, 2, 3);",
+        )
+        .expect("fila v2");
+        conn.pragma_update(None, "user_version", 2)
+            .expect("version 2");
+        path
+    }
+
+    #[test]
+    fn a_version_2_database_is_migrated_to_3_and_keeps_its_rows() {
+        let path = version_2_database("migracion_v2.db");
+
+        let db = IncidentDb::open(&path).expect("abrir y migrar");
+
+        let version: i64 = db
+            .conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .expect("user_version");
+        assert_eq!(version, 3);
+        let ids: Vec<String> = rows(&db).into_iter().map(|r| r.incident_id).collect();
+        assert_eq!(ids, vec!["inc-a".to_string(), "inc-b".to_string()]);
+        let clips: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM clips", [], |r| r.get(0))
+            .expect("la tabla clips conserva su fila");
+        assert_eq!(clips, 1);
+        let attentions: i64 = db
+            .conn
+            .query_row("SELECT COUNT(*) FROM attentions", [], |r| r.get(0))
+            .expect("la tabla attentions existe");
+        assert_eq!(attentions, 0);
+    }
+
+    fn attention(
+        incident_id: &str,
+        person_id: Option<&str>,
+        note: Option<&str>,
+    ) -> AttentionSigned {
+        AttentionSigned {
+            incident_id: incident_id.to_string(),
+            operator_id: "op-01".to_string(),
+            person_id: person_id.map(str::to_string),
+            note: note.map(str::to_string),
+            timestamp_ms: 1_794_500_000_000,
+        }
+    }
+
+    type AttentionRow = (String, String, Option<String>, Option<String>, i64);
+
+    fn attention_rows(db: &IncidentDb) -> Vec<AttentionRow> {
+        db.conn
+            .prepare(
+                "SELECT incident_id, operator_id, person_id, note, signed_at_ms
+                 FROM attentions ORDER BY incident_id",
+            )
+            .expect("preparar")
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .expect("consultar")
+            .collect::<rusqlite::Result<_>>()
+            .expect("leer")
+    }
+
+    #[test]
+    fn an_attention_inserts_one_row_with_the_message_values() {
+        let db = IncidentDb::open(&fresh_db_path("atencion.db")).expect("abrir");
+        db.record_opened(&opened("inc-a")).expect("abrir incidente");
+
+        let outcome = db
+            .record_attention(&attention("inc-a", Some("p-17"), Some("Se le dio casco")))
+            .expect("guardar");
+
+        assert_eq!(outcome, AttentionOutcome::Inserted);
+        assert_eq!(
+            attention_rows(&db),
+            vec![(
+                "inc-a".to_string(),
+                "op-01".to_string(),
+                Some("p-17".to_string()),
+                Some("Se le dio casco".to_string()),
+                1_794_500_000_000
+            )]
+        );
+    }
+
+    #[test]
+    fn an_attention_without_person_or_note_stores_nulls() {
+        let db = IncidentDb::open(&fresh_db_path("atencion_null.db")).expect("abrir");
+
+        db.record_attention(&attention("inc-a", None, None))
+            .expect("guardar");
+
+        let rows = attention_rows(&db);
+        assert_eq!(rows[0].2, None);
+        assert_eq!(rows[0].3, None);
+    }
+
+    #[test]
+    fn a_second_attention_of_the_same_incident_does_not_change_the_row() {
+        let db = IncidentDb::open(&fresh_db_path("atencion_repetida.db")).expect("abrir");
+        db.record_attention(&attention("inc-a", Some("p-1"), Some("primera")))
+            .expect("primera");
+
+        let second = AttentionSigned {
+            operator_id: "op-02".to_string(),
+            timestamp_ms: 1_794_500_999_000,
+            ..attention("inc-a", Some("p-2"), Some("segunda"))
+        };
+        let outcome = db.record_attention(&second).expect("segunda");
+
+        assert_eq!(outcome, AttentionOutcome::AlreadyExists);
+        assert_eq!(
+            attention_rows(&db),
+            vec![(
+                "inc-a".to_string(),
+                "op-01".to_string(),
+                Some("p-1".to_string()),
+                Some("primera".to_string()),
+                1_794_500_000_000
+            )]
+        );
+    }
+
+    #[test]
+    fn an_attention_of_an_incident_the_database_does_not_have_is_stored_and_reported() {
+        let db = IncidentDb::open(&fresh_db_path("atencion_sin_incidente.db")).expect("abrir");
+
+        let outcome = db
+            .record_attention(&attention("inc-que-no-esta", None, None))
+            .expect("guardar");
+
+        assert_eq!(outcome, AttentionOutcome::InsertedWithoutIncident);
+        assert_eq!(attention_rows(&db).len(), 1);
+    }
+
+    #[test]
+    fn text_from_outside_in_an_attention_is_stored_verbatim_as_a_parameter() {
+        let db = IncidentDb::open(&fresh_db_path("atencion_texto.db")).expect("abrir");
+        let hostile = "'); DROP TABLE attentions; --";
+
+        db.record_attention(&attention("inc-a", Some(hostile), Some(hostile)))
+            .expect("guardar");
+
+        let rows = attention_rows(&db);
+        assert_eq!(rows[0].2.as_deref(), Some(hostile));
+        assert_eq!(rows[0].3.as_deref(), Some(hostile));
+    }
+
+    #[test]
+    fn a_value_that_does_not_fit_an_sqlite_integer_writes_no_attention() {
+        let db = IncidentDb::open(&fresh_db_path("atencion_grande.db")).expect("abrir");
+        let huge = AttentionSigned {
+            timestamp_ms: u64::MAX,
+            ..attention("inc-a", None, None)
+        };
+
+        assert!(db.record_attention(&huge).is_err());
+        assert!(attention_rows(&db).is_empty());
     }
 
     #[test]
@@ -881,22 +1136,22 @@ mod tests {
 
     #[test]
     fn a_database_with_another_schema_version_is_rejected() {
-        let path = fresh_db_path("version_3.db");
+        let path = fresh_db_path("version_4.db");
         {
             let conn = Connection::open(&path).expect("crear");
-            conn.pragma_update(None, "user_version", 3)
+            conn.pragma_update(None, "user_version", 4)
                 .expect("fijar version");
         }
 
         let err = match IncidentDb::open(&path) {
-            Ok(_) => panic!("una base version 3 no se debe abrir"),
+            Ok(_) => panic!("una base version 4 no se debe abrir"),
             Err(err) => err,
         };
         assert_eq!(
             err.downcast_ref::<OtherSchemaVersion>(),
-            Some(&OtherSchemaVersion { found: 3 }),
+            Some(&OtherSchemaVersion { found: 4 }),
             "{err:#}"
         );
-        assert!(format!("{err:#}").contains("version 3"), "{err:#}");
+        assert!(format!("{err:#}").contains("version 4"), "{err:#}");
     }
 }

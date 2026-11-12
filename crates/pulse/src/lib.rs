@@ -1,4 +1,5 @@
 pub mod atomic_fs;
+pub mod attention;
 pub mod cameras;
 pub mod clips;
 pub mod incidents;
@@ -13,7 +14,7 @@ pub mod zones;
 
 use axum::Router;
 use axum::http::{HeaderValue, Method};
-use axum::routing::{get, put};
+use axum::routing::{get, post, put};
 use tower_http::cors::CorsLayer;
 
 use state::AppState;
@@ -67,10 +68,18 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Result<Route
         .route("/rules", get(rules::get_rules))
         .route("/rules/:name", put(rules::put_rule))
         .route("/incidents", get(incidents::get_incidents))
+        .route(
+            "/incidents/:incident_id/attention",
+            post(attention::post_attention),
+        )
         .route("/cameras", get(cameras::get_cameras))
         .route("/clips/:incident_id", get(clips::get_clip))
         .route("/operators", get(personnel::get_operators))
         .route("/people", get(personnel::get_people))
+        .route(
+            "/people/:id/incidents",
+            get(attention::get_person_incidents),
+        )
         .route("/stream", get(stream_not_implemented))
         .route(
             "/mock/scenario",
