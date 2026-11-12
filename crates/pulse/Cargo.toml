@@ -23,6 +23,15 @@ toml = "0.8"
 # Cliente HTTP para el proxy hacia el servidor de control de vision-mock
 reqwest = { version = "0.12", features = ["json"] }
 
+# Lectura de `data/incidents.db` (historial de atenciones, VORTEX-34). La misma
+# version y las mismas features que BLACKBOX, que la escribe.
+rusqlite = { version = "0.41", features = ["bundled"] }
+
 # Logging (nunca println! en codigo de produccion)
 tracing = "0.1"
 tracing-subscriber = "0.3"
+
+[dev-dependencies]
+# Los tests del historial arman la base con el mismo codigo que la escribe en
+# produccion (esquema y `record_attention`), en vez de copiar el SQL.
+blackbox = { path = "../blackbox" }

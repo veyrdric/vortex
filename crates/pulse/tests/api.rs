@@ -85,6 +85,7 @@ async fn spawn_test_server() -> std::net::SocketAddr {
 async fn spawn_test_server_with(
     configure: impl FnOnce(AppState) -> AppState,
 ) -> std::net::SocketAddr {
+    captured_logs();
     let dir = unique_test_dir("pulse_api_test");
     let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
 
@@ -917,4 +918,996 @@ async fn a_directory_or_a_symlink_named_like_a_clip_does_not_count_as_one() {
     state.push_incident(opening_now(other, now));
 
     assert!(pulse::clips::scan_once(&state, now).await.is_empty());
+}
+
+// ─── La atencion de los incidentes (VORTEX-34) ──────────────────────────
+
+use blackbox::db::IncidentDb;
+use common::messages::{AttentionSigned, IncidentOpened};
+
+const ATTENTION_INCIDENT: &str = "0192f0c4-7a3b-7c2d-9e1f-0123456789ab";
+
+const MSG_NOT_FOUND: &str = r#"{"error":"incidente no encontrado"}"#;
+const MSG_BAD_BODY: &str = r#"{"error":"el cuerpo tiene que ser un objeto JSON con operator_id (texto) y, opcionales, person_id y note (texto o null), sin otras claves"}"#;
+const MSG_EMPTY_ID: &str =
+    r#"{"error":"operator_id y person_id no pueden ser texto vacio (sin persona va null)"}"#;
+const MSG_BAD_NOTE: &str =
+    r#"{"error":"la nota tiene mas de 500 caracteres o un caracter de control"}"#;
+const MSG_ROSTER_UNAVAILABLE: &str =
+    r#"{"error":"el padron no esta disponible; el motivo esta en el registro de PULSE"}"#;
+const MSG_UNKNOWN_OPERATOR: &str = r#"{"error":"el operador no esta en el padron"}"#;
+const MSG_UNKNOWN_PERSON: &str = r#"{"error":"la persona no esta en el padron"}"#;
+const MSG_ATTENDED: &str = r#"{"error":"el incidente ya tiene una atencion"}"#;
+const MSG_DB_UNAVAILABLE: &str = r#"{"error":"la base de evidencia no esta disponible; el motivo esta en el registro de PULSE"}"#;
+const MSG_QUEUE: &str =
+    r#"{"error":"no se pudo enviar la atencion a BLACKBOX; reintentar en un momento"}"#;
+
+/// Todo lo que un test de atencion necesita: el servidor, su estado (para
+/// cargar el buffer y mirar el canal) y el receptor del canal hacia BLACKBOX.
+struct AttentionRig {
+    addr: std::net::SocketAddr,
+    state: AppState,
+    queue: std::sync::mpsc::Receiver<String>,
+    db_path: PathBuf,
+}
+
+impl AttentionRig {
+    fn url(&self, path: &str) -> String {
+        format!("http://{}{path}", self.addr)
+    }
+}
+
+/// Base de BLACKBOX de test, armada con el mismo codigo que la escribe.
+fn evidence_db(name: &str) -> (IncidentDb, PathBuf) {
+    let path = unique_test_dir(name).join("incidents.db");
+    (IncidentDb::open(&path).expect("crear base"), path)
+}
+
+fn incident_opened(incident_id: &str, timestamp_ms: u64) -> IncidentOpened {
+    IncidentOpened {
+        incident_id: incident_id.to_string(),
+        track_id: 7,
+        zone_id: 3,
+        camera_id: "cam_industrial_01".to_string(),
+        class: "no_helmet".to_string(),
+        rule: "no_helmet_red_emergency".to_string(),
+        command: "emergency_stop".to_string(),
+        timestamp_ms,
+    }
+}
+
+fn signed(incident_id: &str, operator: &str, person: Option<&str>, at: u64) -> AttentionSigned {
+    AttentionSigned {
+        incident_id: incident_id.to_string(),
+        operator_id: operator.to_string(),
+        person_id: person.map(str::to_string),
+        note: Some("nota".to_string()),
+        timestamp_ms: at,
+    }
+}
+
+async fn attention_rig(
+    roster: Option<&str>,
+    db_path: PathBuf,
+    queue_capacity: usize,
+) -> AttentionRig {
+    let roster_path = match roster {
+        Some(contents) => personnel_file(contents),
+        None => unique_test_dir("pulse_api_sin_padron").join("no-existe.toml"),
+    };
+    let (tx, queue) = std::sync::mpsc::sync_channel(queue_capacity);
+    let state_cell = std::sync::Mutex::new(None);
+    let path_for_state = db_path.clone();
+    let addr = spawn_test_server_with(|state| {
+        let state = state
+            .with_personnel_path(roster_path)
+            .with_evidence_db_path(path_for_state)
+            .with_attention_sender(tx);
+        *state_cell.lock().expect("celda") = Some(state.clone());
+        state
+    })
+    .await;
+    let state = state_cell
+        .into_inner()
+        .expect("celda")
+        .expect("estado guardado");
+    AttentionRig {
+        addr,
+        state,
+        queue,
+        db_path,
+    }
+}
+
+/// Un rig con padron valido, buffer con `ATTENTION_INCIDENT` y una base que
+/// aun no existe.
+async fn default_rig() -> AttentionRig {
+    let rig = attention_rig(
+        Some(ROSTER),
+        unique_test_dir("pulse_api_sin_base").join("incidents.db"),
+        64,
+    )
+    .await;
+    rig.state
+        .push_incident(opening_now(ATTENTION_INCIDENT, pulse::clips::now_ms()));
+    rig
+}
+
+async fn post_raw(url: String, body: Vec<u8>) -> (u16, String) {
+    let response = reqwest::Client::new()
+        .post(url)
+        .header("content-type", "application/json")
+        .body(body)
+        .send()
+        .await
+        .expect("request exitoso");
+    let status = response.status().as_u16();
+    (status, response.text().await.expect("cuerpo"))
+}
+
+async fn post_attention(rig: &AttentionRig, incident_id: &str, body: &str) -> (u16, String) {
+    post_raw(
+        rig.url(&format!("/incidents/{incident_id}/attention")),
+        body.as_bytes().to_vec(),
+    )
+    .await
+}
+
+fn buffer_has_attention(state: &AppState) -> bool {
+    state
+        .recent_incidents(usize::MAX)
+        .iter()
+        .any(|i| i.get("attention").is_some())
+}
+
+/// Una fila de la tabla de validacion: cada una con su codigo y su cuerpo
+/// exactos, y sin dejar marca en el buffer ni mensaje en el canal.
+#[tokio::test]
+async fn every_validation_row_answers_its_exact_code_and_body_and_leaves_no_trace() {
+    let long_note = "x".repeat(501);
+    let long_note_body = format!(r#"{{"operator_id":"op-01","note":"{long_note}"}}"#);
+    let cases: Vec<(&str, String, String, u16, &str)> = vec![
+        // (descripcion, incident_id, cuerpo, codigo, cuerpo esperado)
+        (
+            "id con punto",
+            "a.b".into(),
+            r#"{"operator_id":"op-01"}"#.into(),
+            404,
+            MSG_NOT_FOUND,
+        ),
+        (
+            "id de 65",
+            "a".repeat(65),
+            r#"{"operator_id":"op-01"}"#.into(),
+            404,
+            MSG_NOT_FOUND,
+        ),
+        (
+            "id invalido gana al cuerpo roto",
+            "a.b".into(),
+            "no es json".into(),
+            404,
+            MSG_NOT_FOUND,
+        ),
+        (
+            "no es JSON",
+            ATTENTION_INCIDENT.into(),
+            "no es json".into(),
+            400,
+            MSG_BAD_BODY,
+        ),
+        (
+            "cuerpo vacio",
+            ATTENTION_INCIDENT.into(),
+            String::new(),
+            400,
+            MSG_BAD_BODY,
+        ),
+        (
+            "no es un objeto",
+            ATTENTION_INCIDENT.into(),
+            r#"["op-01"]"#.into(),
+            400,
+            MSG_BAD_BODY,
+        ),
+        (
+            "clave de mas",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":"op-01","extra":1}"#.into(),
+            400,
+            MSG_BAD_BODY,
+        ),
+        (
+            "tipo equivocado",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":7}"#.into(),
+            400,
+            MSG_BAD_BODY,
+        ),
+        (
+            "persona de otro tipo",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":"op-01","person_id":5}"#.into(),
+            400,
+            MSG_BAD_BODY,
+        ),
+        (
+            "operator_id vacio",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":""}"#.into(),
+            400,
+            MSG_EMPTY_ID,
+        ),
+        (
+            "person_id vacio",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":"op-01","person_id":""}"#.into(),
+            400,
+            MSG_EMPTY_ID,
+        ),
+        (
+            "nota de 501",
+            ATTENTION_INCIDENT.into(),
+            long_note_body,
+            400,
+            MSG_BAD_NOTE,
+        ),
+        (
+            "nota con tabulacion",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":"op-01","note":"a\tb"}"#.into(),
+            400,
+            MSG_BAD_NOTE,
+        ),
+        (
+            "operador desconocido",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":"op-99"}"#.into(),
+            422,
+            MSG_UNKNOWN_OPERATOR,
+        ),
+        (
+            "persona desconocida",
+            ATTENTION_INCIDENT.into(),
+            r#"{"operator_id":"op-01","person_id":"p-99"}"#.into(),
+            422,
+            MSG_UNKNOWN_PERSON,
+        ),
+        (
+            "sin base ni buffer",
+            "otro-incidente".into(),
+            r#"{"operator_id":"op-01"}"#.into(),
+            503,
+            MSG_DB_UNAVAILABLE,
+        ),
+    ];
+
+    for (what, incident_id, body, status, expected) in cases {
+        let rig = default_rig().await;
+        let (got_status, got_body) = post_attention(&rig, &incident_id, &body).await;
+        assert_eq!(
+            (got_status, got_body.as_str()),
+            (status, expected),
+            "{what}"
+        );
+        assert!(
+            !buffer_has_attention(&rig.state),
+            "{what}: marca en el buffer"
+        );
+        assert!(rig.queue.try_recv().is_err(), "{what}: mensaje en el canal");
+        assert!(!rig.db_path.exists(), "{what}: PULSE creo la base");
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_roster_is_503_and_marks_nothing() {
+    let no_operators = "[[people]]\nid = \"p-01\"\nname = \"Persona\"\n";
+    let no_people = "[[operators]]\nid = \"op-01\"\nname = \"Operadora\"\n";
+    for (what, roster, body) in [
+        ("sin archivo", None, r#"{"operator_id":"op-01"}"#),
+        (
+            "archivo invalido",
+            Some("esto no es toml ["),
+            r#"{"operator_id":"op-01"}"#,
+        ),
+        (
+            "sin operadores",
+            Some(no_operators),
+            r#"{"operator_id":"op-01"}"#,
+        ),
+        (
+            "sin personas y con person_id",
+            Some(no_people),
+            r#"{"operator_id":"op-01","person_id":"p-01"}"#,
+        ),
+    ] {
+        let rig = attention_rig(
+            roster,
+            unique_test_dir("pulse_api_sin_base").join("incidents.db"),
+            64,
+        )
+        .await;
+        rig.state
+            .push_incident(opening_now(ATTENTION_INCIDENT, pulse::clips::now_ms()));
+
+        let (status, text) = post_attention(&rig, ATTENTION_INCIDENT, body).await;
+
+        assert_eq!(
+            (status, text.as_str()),
+            (503, MSG_ROSTER_UNAVAILABLE),
+            "{what}"
+        );
+        assert!(!buffer_has_attention(&rig.state), "{what}");
+        assert!(rig.queue.try_recv().is_err(), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_valid_post_is_202_with_the_signed_message_and_shows_in_incidents() {
+    let rig = default_rig().await;
+    let mut ws = rig.state.ws_tx.subscribe();
+    let before = pulse::clips::now_ms();
+
+    let (status, text) = post_attention(
+        &rig,
+        ATTENTION_INCIDENT,
+        r#"{"operator_id":"op-01","person_id":"p-01","note":"Se le entrego casco"}"#,
+    )
+    .await;
+
+    assert_eq!(status, 202, "{text}");
+    let body: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(
+        sorted_keys(&body),
+        [
+            "incident_id",
+            "note",
+            "operator_id",
+            "person_id",
+            "timestamp_ms",
+            "type"
+        ]
+    );
+    assert_eq!(body["type"], "attention_signed");
+    assert_eq!(body["incident_id"], ATTENTION_INCIDENT);
+    assert_eq!(body["operator_id"], "op-01");
+    assert_eq!(body["person_id"], "p-01");
+    assert_eq!(body["note"], "Se le entrego casco");
+    assert!(body["timestamp_ms"].as_u64().expect("hora") >= before);
+
+    // Lo mismo sale por el canal hacia BLACKBOX y por el WebSocket.
+    let queued = rig.queue.try_recv().expect("un mensaje en el canal");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&queued).expect("JSON"),
+        body
+    );
+    assert!(rig.queue.try_recv().is_err(), "uno solo");
+    let on_ws = next_message(&mut ws, std::time::Duration::from_secs(2))
+        .await
+        .expect("mensaje por el WebSocket");
+    assert_eq!(on_ws, body);
+
+    let (_, incidents) = get_json(rig.url("/incidents")).await;
+    let attention = &incidents["incidents"][0]["attention"];
+    assert_eq!(
+        sorted_keys(attention),
+        ["note", "operator_id", "person_id", "timestamp_ms"]
+    );
+    assert_eq!(attention["operator_id"], "op-01");
+    assert_eq!(attention["person_id"], "p-01");
+    assert_eq!(attention["note"], "Se le entrego casco");
+    assert_eq!(attention["timestamp_ms"], body["timestamp_ms"]);
+}
+
+#[tokio::test]
+async fn an_attention_without_person_and_with_a_blank_note_signs_nulls() {
+    let rig = default_rig().await;
+
+    let (status, text) = post_attention(
+        &rig,
+        ATTENTION_INCIDENT,
+        r#"{"operator_id":"op-02","note":"  \n "}"#,
+    )
+    .await;
+
+    assert_eq!(status, 202, "{text}");
+    let body: serde_json::Value = serde_json::from_str(&text).expect("JSON");
+    assert_eq!(body["person_id"], serde_json::Value::Null);
+    assert_eq!(body["note"], serde_json::Value::Null);
+    let queued = rig.queue.try_recv().expect("mensaje");
+    assert!(
+        queued.contains(r#""person_id":null,"note":null"#),
+        "{queued}"
+    );
+}
+
+#[tokio::test]
+async fn a_second_post_of_the_same_incident_is_409_and_sends_nothing() {
+    let rig = default_rig().await;
+    let first = post_attention(&rig, ATTENTION_INCIDENT, r#"{"operator_id":"op-01"}"#).await;
+    assert_eq!(first.0, 202);
+    rig.queue.try_recv().expect("el primero");
+
+    let (status, text) = post_attention(
+        &rig,
+        ATTENTION_INCIDENT,
+        r#"{"operator_id":"op-02","note":"otra"}"#,
+    )
+    .await;
+
+    assert_eq!((status, text.as_str()), (409, MSG_ATTENDED));
+    assert!(rig.queue.try_recv().is_err());
+    let incidents = rig.state.recent_incidents(1);
+    assert_eq!(
+        incidents[0]["attention"]["operator_id"], "op-01",
+        "vale la primera"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_simultaneous_posts_of_the_same_incident_give_one_202_and_one_409() {
+    // Se repite con incidentes distintos: una sola vez podria salir bien por
+    // suerte de planificacion.
+    for round in 0..25 {
+        let rig = default_rig().await;
+        let incident_id = format!("carrera-{round}");
+        rig.state
+            .push_incident(opening_now(&incident_id, pulse::clips::now_ms()));
+        let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+
+        let post = |operator: &'static str| {
+            let url = rig.url(&format!("/incidents/{incident_id}/attention"));
+            let barrier = barrier.clone();
+            tokio::spawn(async move {
+                barrier.wait().await;
+                post_raw(
+                    url,
+                    format!(r#"{{"operator_id":"{operator}"}}"#).into_bytes(),
+                )
+                .await
+                .0
+            })
+        };
+        let (a, b) = (post("op-01"), post("op-02"));
+        let mut statuses = vec![a.await.expect("tarea"), b.await.expect("tarea")];
+        statuses.sort_unstable();
+
+        assert_eq!(statuses, vec![202, 409], "ronda {round}");
+        assert_eq!(
+            rig.queue.try_iter().count(),
+            1,
+            "ronda {round}: un solo mensaje"
+        );
+    }
+}
+
+#[tokio::test]
+async fn with_a_full_queue_the_answer_is_503_and_the_incident_stays_unattended() {
+    // Capacidad 1, ocupada: nadie la consume.
+    let rig = attention_rig(
+        Some(ROSTER),
+        unique_test_dir("pulse_api_sin_base").join("incidents.db"),
+        1,
+    )
+    .await;
+    rig.state
+        .push_incident(opening_now(ATTENTION_INCIDENT, pulse::clips::now_ms()));
+    rig.state
+        .enqueue_for_blackbox("relleno".to_string())
+        .expect("llenar la cola");
+
+    let (status, text) =
+        post_attention(&rig, ATTENTION_INCIDENT, r#"{"operator_id":"op-01"}"#).await;
+
+    assert_eq!((status, text.as_str()), (503, MSG_QUEUE));
+    assert!(!buffer_has_attention(&rig.state), "la marca se deshace");
+
+    // Cuando la cola se libera, se puede atender.
+    rig.queue.try_recv().expect("vaciar");
+    let (status, _) = post_attention(&rig, ATTENTION_INCIDENT, r#"{"operator_id":"op-01"}"#).await;
+    assert_eq!(status, 202);
+}
+
+#[tokio::test]
+async fn with_the_sender_thread_gone_the_answer_is_503_and_the_incident_stays_unattended() {
+    let rig = default_rig().await;
+    let AttentionRig {
+        addr,
+        state,
+        queue,
+        db_path,
+    } = rig;
+    drop(queue);
+    let rig = AttentionRig {
+        addr,
+        state,
+        queue: std::sync::mpsc::sync_channel(1).1,
+        db_path,
+    };
+
+    let (status, text) =
+        post_attention(&rig, ATTENTION_INCIDENT, r#"{"operator_id":"op-01"}"#).await;
+
+    assert_eq!((status, text.as_str()), (503, MSG_QUEUE));
+    assert!(!buffer_has_attention(&rig.state));
+}
+
+#[tokio::test]
+async fn without_a_sender_at_all_the_answer_is_503() {
+    let dir = unique_test_dir("pulse_api_sin_emisor");
+    let (zones, rules, cameras) = write_fixture_configs(&dir);
+    let state = AppState::new(
+        zones,
+        rules,
+        cameras,
+        identity(),
+        "http://localhost:3001".into(),
+    )
+    .expect("estado")
+    .with_personnel_path(personnel_file(ROSTER));
+    state.push_incident(opening_now(ATTENTION_INCIDENT, pulse::clips::now_ms()));
+    let app = pulse::build_router(state.clone(), &[]).expect("router");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (status, text) = post_raw(
+        format!("http://{addr}/incidents/{ATTENTION_INCIDENT}/attention"),
+        br#"{"operator_id":"op-01"}"#.to_vec(),
+    )
+    .await;
+
+    assert_eq!((status, text.as_str()), (503, MSG_QUEUE));
+    assert!(!buffer_has_attention(&state));
+}
+
+#[tokio::test]
+async fn an_incident_outside_the_buffer_is_looked_up_in_the_database() {
+    let (db, db_path) = evidence_db("pulse_api_base");
+    db.record_opened(&incident_opened("en-la-base", 1_000))
+        .expect("abrir");
+    db.record_opened(&incident_opened("ya-atendido", 2_000))
+        .expect("abrir");
+    db.record_attention(&signed("ya-atendido", "op-01", None, 3_000))
+        .expect("atencion");
+    db.record_attention(&signed("solo-atencion", "op-01", None, 4_000))
+        .expect("atencion");
+    let rig = attention_rig(Some(ROSTER), db_path, 64).await;
+    let body = r#"{"operator_id":"op-01","person_id":"p-01"}"#;
+
+    let (status, text) = post_attention(&rig, "en-la-base", body).await;
+    assert_eq!(status, 202, "{text}");
+    assert!(rig.queue.try_recv().is_ok());
+    assert!(
+        !buffer_has_attention(&rig.state),
+        "no esta en el buffer: no se marca"
+    );
+
+    for already in ["ya-atendido", "solo-atencion"] {
+        let (status, text) = post_attention(&rig, already, body).await;
+        assert_eq!((status, text.as_str()), (409, MSG_ATTENDED), "{already}");
+    }
+    let (status, text) = post_attention(&rig, "no-existe", body).await;
+    assert_eq!((status, text.as_str()), (404, MSG_NOT_FOUND));
+    assert!(rig.queue.try_recv().is_err(), "solo la primera salio");
+}
+
+#[tokio::test]
+async fn a_database_of_another_version_or_that_is_not_sqlite_is_503_for_an_unbuffered_incident() {
+    let dir = unique_test_dir("pulse_api_base_ajena");
+    let other_version = dir.join("version2.db");
+    rusqlite::Connection::open(&other_version)
+        .expect("crear")
+        .pragma_update(None, "user_version", 2)
+        .expect("version");
+    let not_sqlite = dir.join("texto.db");
+    std::fs::write(&not_sqlite, "esto no es SQLite\n".repeat(100)).expect("escribir");
+
+    for path in [other_version, not_sqlite] {
+        let rig = attention_rig(Some(ROSTER), path, 64).await;
+        let (status, text) = post_attention(&rig, "otro", r#"{"operator_id":"op-01"}"#).await;
+        assert_eq!((status, text.as_str()), (503, MSG_DB_UNAVAILABLE));
+        assert!(rig.queue.try_recv().is_err());
+    }
+}
+
+// --- Ni un valor recibido en una respuesta de error ni en un log ----------
+
+/// Captura **todo** lo que este binario de tests escribe con `tracing`, a nivel
+/// `debug`, con un subscriber global. Uno por hilo (`set_default`) no sirve
+/// aca: los tests corren en paralelo y el `tracing` de otro hilo, sin
+/// subscriber, deja callsites en "sin interes" y el log sale vacio.
+///
+/// Se instala la primera vez que se levanta un servidor de test, asi que cubre
+/// todos los tests. Ninguno otro usa las marcas `*_MARCA`.
+fn captured_logs() -> &'static std::sync::Mutex<Vec<u8>> {
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    #[derive(Clone)]
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buffer {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("buffer").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buffer {
+        type Writer = Buffer;
+        fn make_writer(&'a self) -> Buffer {
+            self.clone()
+        }
+    }
+
+    static CAPTURED: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
+    CAPTURED.get_or_init(|| {
+        let shared = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(Buffer(shared.clone()))
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        // Si otro subscriber global ya estaba, el test de abajo lo avisa: sin
+        // avisos de PULSE en el buffer, no da por buena la comprobacion.
+        let _ = tracing::subscriber::set_global_default(subscriber);
+        shared
+    })
+}
+
+fn logs_text() -> String {
+    String::from_utf8(captured_logs().lock().expect("buffer").clone()).expect("UTF-8")
+}
+
+#[tokio::test]
+async fn no_error_body_and_no_log_line_contains_a_received_value() {
+    const MARKS: [&str; 6] = [
+        "OP_MARCA",
+        "PERSONA_MARCA",
+        "NOTA_MARCA",
+        "INCIDENTE_MARCA",
+        "CLAVE_MARCA",
+        "TIPO_MARCA",
+    ];
+    let (_, unreachable_db) = evidence_db("pulse_api_marcas");
+    let rig = attention_rig(Some(ROSTER), unreachable_db.with_file_name("falta.db"), 64).await;
+    rig.state
+        .push_incident(opening_now(ATTENTION_INCIDENT, pulse::clips::now_ms()));
+
+    let long_note = format!("NOTA_MARCA{}", "x".repeat(600));
+    let bodies = [
+        r#"{"operator_id":"OP_MARCA","person_id":"PERSONA_MARCA","note":"NOTA_MARCA"}"#.to_string(),
+        r#"{"operator_id":"op-01","person_id":"PERSONA_MARCA","note":"NOTA_MARCA"}"#.to_string(),
+        r#"{"operator_id":"OP_MARCA","CLAVE_MARCA":"NOTA_MARCA"}"#.to_string(),
+        r#"{"operator_id":{"x":"TIPO_MARCA"},"note":"NOTA_MARCA"}"#.to_string(),
+        r#"{"operator_id":"op-01","person_id":["TIPO_MARCA"]}"#.to_string(),
+        r#"{"operator_id":"op-01","note":7,"person_id":"PERSONA_MARCA","extra":"TIPO_MARCA"}"#
+            .to_string(),
+        r#"{"operator_id":"","person_id":"PERSONA_MARCA","note":"NOTA_MARCA"}"#.to_string(),
+        format!(r#"{{"operator_id":"op-01","note":"{long_note}"}}"#),
+        "TIPO_MARCA no es json".to_string(),
+        r#"{"operator_id":"OP_MARCA","note":"NOTA_MARCA""#.to_string(),
+    ];
+    let mut bodies_seen = String::new();
+    for body in &bodies {
+        for incident_id in [ATTENTION_INCIDENT, "INCIDENTE_MARCA", "INCIDENTE_MARCA.x"] {
+            let (_, text) = post_attention(&rig, incident_id, body).await;
+            bodies_seen.push_str(&text);
+        }
+    }
+    // Casos que llegan a la base y al padron: tambien con valores marcados.
+    for body in [
+        r#"{"operator_id":"op-01","person_id":"PERSONA_MARCA","note":"NOTA_MARCA"}"#,
+        r#"{"operator_id":"op-01","note":"NOTA_MARCA"}"#,
+    ] {
+        let (_, text) = post_attention(&rig, "INCIDENTE_MARCA", body).await;
+        bodies_seen.push_str(&text);
+    }
+    let roster_less = attention_rig(None, rig.db_path.clone(), 64).await;
+    let (_, text) = post_attention(
+        &roster_less,
+        "INCIDENTE_MARCA",
+        r#"{"operator_id":"OP_MARCA","person_id":"PERSONA_MARCA","note":"NOTA_MARCA"}"#,
+    )
+    .await;
+    bodies_seen.push_str(&text);
+    // La cola llena, con una atencion valida.
+    let full = attention_rig(Some(ROSTER), rig.db_path.clone(), 1).await;
+    full.state
+        .push_incident(opening_now("INCIDENTE_MARCA", pulse::clips::now_ms()));
+    full.state
+        .enqueue_for_blackbox("relleno".into())
+        .expect("llenar");
+    let (_, text) = post_attention(
+        &full,
+        "INCIDENTE_MARCA",
+        r#"{"operator_id":"op-01","note":"NOTA_MARCA"}"#,
+    )
+    .await;
+    bodies_seen.push_str(&text);
+    // Y el historial con una persona marcada.
+    let (_, history) = get_json(rig.url("/people/PERSONA_MARCA/incidents")).await;
+    bodies_seen.push_str(&history.to_string());
+
+    let captured = logs_text();
+    assert!(
+        captured.contains("padron no disponible") && captured.contains("atencion no enviada"),
+        "el test tiene que producir avisos de PULSE para que la comprobacion valga:\n{captured}"
+    );
+    for mark in MARKS {
+        assert!(
+            !bodies_seen.contains(mark),
+            "{mark} en una respuesta:\n{bodies_seen}"
+        );
+        assert!(!captured.contains(mark), "{mark} en el log:\n{captured}");
+    }
+}
+
+// --- GET /people/:id/incidents --------------------------------------------
+
+async fn history_rig(db_path: PathBuf) -> AttentionRig {
+    attention_rig(Some(ROSTER), db_path, 64).await
+}
+
+#[tokio::test]
+async fn the_history_of_a_person_comes_newest_first_with_the_incident_and_the_operator_name() {
+    let (db, db_path) = evidence_db("pulse_api_historial");
+    db.record_opened(&incident_opened("inc-viejo", 1_000))
+        .expect("abrir");
+    db.record_opened(&incident_opened("inc-nuevo", 2_000))
+        .expect("abrir");
+    db.record_attention(&signed("inc-viejo", "op-01", Some("p-01"), 10_000))
+        .expect("a");
+    db.record_attention(&AttentionSigned {
+        note: None,
+        ..signed("inc-nuevo", "op-02", Some("p-01"), 20_000)
+    })
+    .expect("a");
+    // De otra persona y sin persona: no salen.
+    db.record_opened(&incident_opened("inc-otro", 3_000))
+        .expect("abrir");
+    db.record_attention(&signed("inc-otro", "op-01", Some("p-02"), 30_000))
+        .expect("a");
+    db.record_attention(&signed("inc-sin", "op-01", None, 40_000))
+        .expect("a");
+    let rig = history_rig(db_path).await;
+
+    let (status, body) = get_json(rig.url("/people/p-01/incidents")).await;
+
+    assert_eq!(status, 200);
+    let list = body.as_array().expect("lista");
+    assert_eq!(list.len(), 2);
+    assert_eq!(
+        sorted_keys(&list[0]),
+        [
+            "camera_id",
+            "class",
+            "handled_at_ms",
+            "handled_by",
+            "handled_by_id",
+            "incident_id",
+            "note",
+            "rule",
+            "timestamp_ms",
+            "zone"
+        ]
+    );
+    assert_eq!(
+        list[0],
+        serde_json::json!({
+            "incident_id": "inc-nuevo",
+            "timestamp_ms": 2_000,
+            "camera_id": "cam_industrial_01",
+            "zone": 3,
+            "class": "no_helmet",
+            "rule": "no_helmet_red_emergency",
+            "handled_by": "Operador Dos",
+            "handled_by_id": "op-02",
+            "handled_at_ms": 20_000,
+            "note": null,
+        })
+    );
+    assert_eq!(list[1]["incident_id"], "inc-viejo");
+    assert_eq!(list[1]["handled_by"], "Operadora Uno");
+    assert_eq!(list[1]["note"], "nota");
+}
+
+#[tokio::test]
+async fn the_history_is_capped_at_200_and_keeps_the_newest() {
+    let (db, db_path) = evidence_db("pulse_api_tope");
+    for n in 0..205u64 {
+        db.record_attention(&signed(
+            &format!("inc-{n:03}"),
+            "op-01",
+            Some("p-01"),
+            1_000 + n,
+        ))
+        .expect("atencion");
+    }
+    let rig = history_rig(db_path).await;
+
+    let (_, body) = get_json(rig.url("/people/p-01/incidents")).await;
+
+    let list = body.as_array().expect("lista");
+    assert_eq!(list.len(), 200);
+    assert_eq!(list[0]["incident_id"], "inc-204");
+    assert_eq!(
+        list[199]["incident_id"], "inc-005",
+        "las 5 mas viejas quedan fuera"
+    );
+}
+
+#[tokio::test]
+async fn an_attention_of_an_incident_the_database_lacks_has_nulls_from_the_join() {
+    let (db, db_path) = evidence_db("pulse_api_join");
+    db.record_attention(&signed("inc-sin-fila", "op-01", Some("p-01"), 5_000))
+        .expect("a");
+    let rig = history_rig(db_path).await;
+
+    let (_, body) = get_json(rig.url("/people/p-01/incidents")).await;
+
+    let row = &body[0];
+    assert_eq!(row["incident_id"], "inc-sin-fila");
+    for key in ["timestamp_ms", "camera_id", "zone", "class", "rule"] {
+        assert_eq!(row[key], serde_json::Value::Null, "{key}");
+    }
+    assert_eq!(row["handled_at_ms"], 5_000);
+}
+
+#[tokio::test]
+async fn the_operator_falls_back_to_its_id_when_the_roster_lacks_it_or_is_gone() {
+    let (db, db_path) = evidence_db("pulse_api_respaldo");
+    db.record_attention(&signed("inc-a", "op-que-salio", Some("p-01"), 5_000))
+        .expect("a");
+
+    let rig = history_rig(db_path.clone()).await;
+    let (status, body) = get_json(rig.url("/people/p-01/incidents")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body[0]["handled_by"], "op-que-salio");
+    assert_eq!(body[0]["handled_by_id"], "op-que-salio");
+
+    // Sin padron no se sabe si la persona existe: se consulta igual y el
+    // nombre es el id.
+    let no_roster = attention_rig(None, db_path, 64).await;
+    let (status, body) = get_json(no_roster.url("/people/p-01/incidents")).await;
+    assert_eq!(status, 200);
+    assert_eq!(body[0]["handled_by"], "op-que-salio");
+}
+
+#[tokio::test]
+async fn an_id_that_is_not_in_the_roster_or_is_too_long_gives_an_empty_list() {
+    let (db, db_path) = evidence_db("pulse_api_desconocido");
+    db.record_attention(&signed("inc-a", "op-01", Some("p-que-salio"), 5_000))
+        .expect("a");
+    let rig = history_rig(db_path).await;
+
+    let long = "a".repeat(65);
+    for id in ["p-que-salio", "p-99", long.as_str()] {
+        let (status, body) = get_json(rig.url(&format!("/people/{id}/incidents"))).await;
+        assert_eq!((status, body), (200, serde_json::json!([])), "{id}");
+    }
+
+    // Un id largo ni siquiera consulta la base: responde igual sin ella.
+    let no_db = history_rig(unique_test_dir("pulse_api_sin_base").join("incidents.db")).await;
+    let (status, body) = get_json(no_db.url(&format!("/people/{long}/incidents"))).await;
+    assert_eq!((status, body), (200, serde_json::json!([])));
+}
+
+#[tokio::test]
+async fn the_history_without_a_usable_database_is_503_with_a_fixed_text() {
+    let missing = history_rig(unique_test_dir("pulse_api_sin_base").join("incidents.db")).await;
+    let (status, body) = get_json(missing.url("/people/p-01/incidents")).await;
+    assert_eq!(status, 503);
+    assert_eq!(body.to_string(), MSG_DB_UNAVAILABLE);
+
+    let dir = unique_test_dir("pulse_api_base_v2");
+    let old = dir.join("incidents.db");
+    rusqlite::Connection::open(&old)
+        .expect("crear")
+        .pragma_update(None, "user_version", 2)
+        .expect("version");
+    let rig = history_rig(old).await;
+    let (status, body) = get_json(rig.url("/people/p-01/incidents")).await;
+    assert_eq!(status, 503);
+    assert_eq!(body.to_string(), MSG_DB_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn a_database_with_the_right_tables_but_another_version_is_not_read() {
+    // Las tablas estan: solo la version dice que no es de este PULSE. Sin la
+    // comprobacion, la consulta funcionaria y PULSE leeria un esquema ajeno.
+    for version in [2, 4] {
+        let (db, db_path) = evidence_db("pulse_api_otra_version");
+        db.record_attention(&signed("inc-a", "op-01", Some("p-01"), 5_000))
+            .expect("a");
+        rusqlite::Connection::open(&db_path)
+            .expect("otra conexion")
+            .pragma_update(None, "user_version", version)
+            .expect("version");
+        let rig = history_rig(db_path).await;
+
+        let (status, body) = get_json(rig.url("/people/p-01/incidents")).await;
+        let (post, _) = post_attention(&rig, "inc-b", r#"{"operator_id":"op-01"}"#).await;
+
+        assert_eq!((status, post), (503, 503), "version {version}");
+        assert_eq!(body.to_string(), MSG_DB_UNAVAILABLE);
+    }
+}
+
+// --- PULSE nunca escribe la base ------------------------------------------
+
+/// Version, filas y bytes del archivo principal.
+fn database_snapshot(path: &std::path::Path) -> (i64, Vec<String>, Vec<u8>) {
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .expect("abrir para leer");
+    let version = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .expect("version");
+    let mut rows = Vec::new();
+    for sql in [
+        "SELECT incident_id || '|' || opened_at_ms FROM incidents ORDER BY 1",
+        "SELECT incident_id || '|' || operator_id || '|' || ifnull(person_id, '') || '|' || ifnull(note, '') FROM attentions ORDER BY 1",
+        "SELECT incident_id FROM clips ORDER BY 1",
+    ] {
+        let mut stmt = conn.prepare(sql).expect("preparar");
+        let found: Vec<String> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("consultar")
+            .collect::<rusqlite::Result<_>>()
+            .expect("filas");
+        rows.extend(found);
+    }
+    (version, rows, std::fs::read(path).expect("bytes"))
+}
+
+#[tokio::test]
+async fn pulse_reads_the_database_without_changing_its_version_content_or_bytes() {
+    let (db, db_path) = evidence_db("pulse_api_solo_lectura");
+    db.record_opened(&incident_opened("inc-a", 1_000))
+        .expect("abrir");
+    db.record_opened(&incident_opened("inc-b", 2_000))
+        .expect("abrir");
+    db.record_attention(&signed("inc-a", "op-01", Some("p-01"), 5_000))
+        .expect("a");
+    let before = database_snapshot(&db_path);
+    let rig = history_rig(db_path.clone()).await;
+
+    // Todo lo que PULSE hace con la base: el historial, y el POST de un
+    // incidente que no esta en el buffer (incluso el que se acepta).
+    get_json(rig.url("/people/p-01/incidents")).await;
+    let (accepted, _) = post_attention(
+        &rig,
+        "inc-b",
+        r#"{"operator_id":"op-01","person_id":"p-02"}"#,
+    )
+    .await;
+    let (attended, _) = post_attention(&rig, "inc-a", r#"{"operator_id":"op-01"}"#).await;
+    let (unknown, _) = post_attention(&rig, "inc-c", r#"{"operator_id":"op-01"}"#).await;
+
+    assert_eq!((accepted, attended, unknown), (202, 409, 404));
+    assert_eq!(database_snapshot(&db_path), before);
+    assert_eq!(before.0, common::evidence_db::SCHEMA_VERSION);
+    drop(db);
+}
+
+#[tokio::test]
+async fn pulse_never_creates_the_database_or_its_directory() {
+    let dir = unique_test_dir("pulse_api_no_crea");
+    let db_path = dir.join("datos").join("incidents.db");
+    let rig = history_rig(db_path.clone()).await;
+
+    let (history, _) = get_json(rig.url("/people/p-01/incidents")).await;
+    let (post, _) = post_attention(&rig, "inc-a", r#"{"operator_id":"op-01"}"#).await;
+
+    assert_eq!((history, post), (503, 503));
+    assert!(!db_path.exists());
+    assert!(!db_path.with_extension("db-wal").exists());
+    assert!(!db_path.with_extension("db-shm").exists());
+    assert!(!dir.join("datos").exists(), "ni el directorio");
 }

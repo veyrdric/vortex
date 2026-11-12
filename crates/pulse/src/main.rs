@@ -171,6 +171,17 @@ async fn main() {
         }
     };
 
+    // El hilo que manda las atenciones firmadas a BLACKBOX. Sin el, PULSE
+    // arranca igual y `POST /incidents/:id/attention` responde 503.
+    let state = match pulse::attention::spawn_blackbox_sender(pulse::attention::BLACKBOX_PUSH_ADDR)
+    {
+        Some(tx) => state.with_attention_sender(tx),
+        None => {
+            tracing::error!("sin hilo hacia BLACKBOX: las atenciones responden 503");
+            state
+        }
+    };
+
     zmq_receiver::spawn(
         zmq_receiver::VORTEX_EVENTS_BIND_ADDR.to_string(),
         zones_path,

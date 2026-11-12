@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value, json};
@@ -49,6 +50,35 @@ pub struct AppState {
     /// Directorio donde BLACKBOX deja `<incident_id>.mp4` (ver `clips.rs`).
     /// Por defecto `clips`; se cambia con `with_clips_dir`.
     pub clips_dir: PathBuf,
+
+    /// `data/incidents.db`, la base de BLACKBOX. PULSE la abre solo lectura,
+    /// en cada pedido (ver `attention.rs`). Por defecto
+    /// `common::evidence_db::DB_PATH`; se cambia con `with_evidence_db_path`.
+    pub evidence_db_path: PathBuf,
+
+    /// Cola hacia el hilo que manda a BLACKBOX (ver `attention::spawn_blackbox_sender`).
+    /// `None` si no se pudo armar: las atenciones responden 503.
+    pub attention_tx: Option<SyncSender<String>>,
+}
+
+/// Resultado de marcar la atencion de un incidente del buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkOutcome {
+    /// Estaba en el buffer sin atencion: quedo marcado.
+    Marked,
+    /// Estaba en el buffer y ya tenia una atencion; no se cambio.
+    AlreadyAttended,
+    /// No esta en el buffer (lo descarto `INCIDENTS_MAX` o PULSE se reinicio).
+    NotBuffered,
+}
+
+/// Por que no entro un mensaje en la cola hacia BLACKBOX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnqueueError {
+    /// No hay hilo emisor, o murio.
+    Unavailable,
+    /// La cola esta llena.
+    Full,
 }
 
 impl AppState {
@@ -77,6 +107,8 @@ impl AppState {
             mock_base_url,
             personnel_path: PathBuf::from(crate::personnel::DEFAULT_PERSONNEL_PATH),
             clips_dir: PathBuf::from(common::clips::DEFAULT_CLIPS_DIR),
+            evidence_db_path: PathBuf::from(common::evidence_db::DB_PATH),
+            attention_tx: None,
         })
     }
 
@@ -91,6 +123,64 @@ impl AppState {
     pub fn with_clips_dir(mut self, path: PathBuf) -> Self {
         self.clips_dir = path;
         self
+    }
+
+    /// Lee la base de evidencia de `path` en lugar de `data/incidents.db`.
+    pub fn with_evidence_db_path(mut self, path: PathBuf) -> Self {
+        self.evidence_db_path = path;
+        self
+    }
+
+    /// Manda las atenciones firmadas por `tx` (ver `attention.rs`).
+    pub fn with_attention_sender(mut self, tx: SyncSender<String>) -> Self {
+        self.attention_tx = Some(tx);
+        self
+    }
+
+    /// Pone `message` en la cola hacia BLACKBOX sin esperar: si esta llena o
+    /// el hilo emisor ya no existe, devuelve el motivo.
+    pub fn enqueue_for_blackbox(&self, message: String) -> Result<(), EnqueueError> {
+        let Some(tx) = &self.attention_tx else {
+            return Err(EnqueueError::Unavailable);
+        };
+        tx.try_send(message).map_err(|err| match err {
+            TrySendError::Full(_) => EnqueueError::Full,
+            TrySendError::Disconnected(_) => EnqueueError::Unavailable,
+        })
+    }
+
+    /// Marca la atencion de `incident_id` en el buffer: chequea que no tenga
+    /// una y la agrega, **en una sola operacion bajo el lock**. Dos pedidos
+    /// simultaneos del mismo incidente no pueden pasar los dos (uno recibe
+    /// `AlreadyAttended`).
+    ///
+    /// `attention` es el objeto `{operator_id, person_id, note, timestamp_ms}`
+    /// que sale en `/incidents`.
+    pub fn mark_attention(&self, incident_id: &str, attention: &Value) -> MarkOutcome {
+        let mut guard = match self.incidents.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let Some(incident) = find_incident_mut(&mut guard, incident_id) else {
+            return MarkOutcome::NotBuffered;
+        };
+        if incident.contains_key("attention") {
+            return MarkOutcome::AlreadyAttended;
+        }
+        incident.insert("attention".to_string(), attention.clone());
+        MarkOutcome::Marked
+    }
+
+    /// Deshace `mark_attention`: la atencion no llego a salir (cola llena), y
+    /// el incidente tiene que poder atenderse de nuevo.
+    pub fn unmark_attention(&self, incident_id: &str) {
+        let mut guard = match self.incidents.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(incident) = find_incident_mut(&mut guard, incident_id) {
+            incident.remove("attention");
+        }
     }
 
     /// Los incidentes del buffer cuyo clip hay que buscar a `now_ms` (ver
@@ -224,6 +314,21 @@ impl AppState {
         };
         guard.iter().rev().take(limit).cloned().collect()
     }
+}
+
+/// La apertura de `incident_id` en el buffer, buscando desde el final: una
+/// atencion llega poco despues de la apertura.
+fn find_incident_mut<'a>(
+    buffer: &'a mut VecDeque<Value>,
+    incident_id: &str,
+) -> Option<&'a mut Map<String, Value>> {
+    buffer
+        .iter_mut()
+        .rev()
+        .find_map(|incident| match incident.get("incident_id") {
+            Some(id) if id == incident_id => incident.as_object_mut(),
+            _ => None,
+        })
 }
 
 /// Agrega a una apertura del buffer los dos campos de su cierre.
@@ -379,6 +484,84 @@ mod tests {
         let incidents = state.recent_incidents(10);
         assert_eq!(incidents[1]["clip_url"], format!("/clips/{INCIDENT_ID}"));
         assert!(incidents[0].get("clip_url").is_none());
+    }
+
+    fn attention_value() -> Value {
+        json!({"operator_id": "op-1", "person_id": null, "note": null, "timestamp_ms": 5})
+    }
+
+    #[test]
+    fn marking_an_attention_is_done_once_and_shows_in_the_buffer() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+        state.push_incident(opened("otro-incidente"));
+
+        assert_eq!(
+            state.mark_attention(INCIDENT_ID, &attention_value()),
+            MarkOutcome::Marked
+        );
+        assert_eq!(
+            state.mark_attention(INCIDENT_ID, &json!({"operator_id": "op-2"})),
+            MarkOutcome::AlreadyAttended
+        );
+        assert_eq!(
+            state.mark_attention("no-esta", &attention_value()),
+            MarkOutcome::NotBuffered
+        );
+
+        let incidents = state.recent_incidents(10);
+        assert_eq!(incidents[1]["attention"], attention_value(), "la primera");
+        assert!(incidents[0].get("attention").is_none());
+    }
+
+    #[test]
+    fn unmarking_an_attention_lets_the_incident_be_attended_again() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+        state.mark_attention(INCIDENT_ID, &attention_value());
+
+        state.unmark_attention(INCIDENT_ID);
+
+        assert!(state.recent_incidents(1)[0].get("attention").is_none());
+        assert_eq!(
+            state.mark_attention(INCIDENT_ID, &attention_value()),
+            MarkOutcome::Marked
+        );
+    }
+
+    #[test]
+    fn an_attended_incident_keeps_its_attention_when_it_closes() {
+        let state = test_state();
+        state.push_incident(opened(INCIDENT_ID));
+        state.mark_attention(INCIDENT_ID, &attention_value());
+
+        state.close_incident(&closed(INCIDENT_ID));
+
+        let incident = &state.recent_incidents(1)[0];
+        assert_eq!(incident["attention"], attention_value());
+        assert_eq!(incident["close_reason"], "left_zone");
+    }
+
+    #[test]
+    fn the_queue_to_blackbox_reports_full_and_gone_apart() {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let state = test_state().with_attention_sender(tx);
+
+        assert_eq!(state.enqueue_for_blackbox("a".to_string()), Ok(()));
+        assert_eq!(
+            state.enqueue_for_blackbox("b".to_string()),
+            Err(EnqueueError::Full)
+        );
+        drop(rx);
+        assert_eq!(
+            state.enqueue_for_blackbox("c".to_string()),
+            Err(EnqueueError::Unavailable)
+        );
+        assert_eq!(
+            test_state().enqueue_for_blackbox("d".to_string()),
+            Err(EnqueueError::Unavailable),
+            "sin hilo emisor"
+        );
     }
 
     #[test]
