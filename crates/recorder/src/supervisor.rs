@@ -81,7 +81,7 @@ pub async fn supervise(source: Source, segments_dir: PathBuf, mut shutdown: watc
                     ));
                 }
                 tokio::select! {
-                    status = child.wait() => status.map_err(|err| err.to_string()),
+                    status = child.wait() => status.map_err(|err| redact(&err.to_string(), &secrets)),
                     _ = shutdown.changed() => {
                         stop(&mut child, camera_id).await;
                         return;
@@ -90,7 +90,10 @@ pub async fn supervise(source: Source, segments_dir: PathBuf, mut shutdown: watc
             }
             // El error de `spawn` no lleva los argumentos, asi que no lleva
             // la URL.
-            Err(err) => Err(format!("no se pudo lanzar ffmpeg: {err}")),
+            Err(err) => Err(redact(
+                &format!("no se pudo lanzar ffmpeg: {err}"),
+                &secrets,
+            )),
         };
 
         let wait = restart_delay(delay, started.elapsed());

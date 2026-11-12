@@ -1,5 +1,5 @@
-//! El comando de `ffmpeg` que graba una camara y el filtro que saca las
-//! credenciales de lo que `ffmpeg` imprime.
+//! El comando de `ffmpeg` que graba una camara y el filtro que saca los
+//! secretos de lo que `ffmpeg` imprime.
 //!
 //! El comando es el de ADR-10, Decision 1: copia el video tal como llega
 //! (`-c copy`, sin decodificar) en segmentos de unos 2 s, cada uno con su
@@ -16,12 +16,13 @@ use crate::segments::SEGMENT_NAME_PATTERN;
 /// keyframe siguiente (ADR-10, requisitos de las camaras).
 pub const SEGMENT_SECONDS: &str = "2";
 
-/// `true` si la fuente es una camara por red. Cualquier otra cosa es un
-/// archivo de video, que se lee en loop para desarrollar y probar sin
-/// camaras.
+/// `true` si la fuente es una camara por red: empieza con `rtsp://` o
+/// `rtsps://`, en minusculas. `ffmpeg` no reconoce `RTSP://` ("Protocol not
+/// found"), asi que no se acepta como red. Cualquier otra cosa que pase la
+/// validacion es un archivo de video, que se lee en loop para desarrollar y
+/// probar sin camaras.
 pub fn is_network_source(input: &str) -> bool {
-    let lower = input.get(..8).unwrap_or(input).to_ascii_lowercase();
-    lower.starts_with("rtsp://") || lower.starts_with("rtsps://")
+    input.starts_with("rtsp://") || input.starts_with("rtsps://")
 }
 
 /// Los argumentos de `ffmpeg` para grabar `input` en `segments_dir`.
@@ -57,31 +58,20 @@ pub fn ffmpeg_args(input: &str, segments_dir: &Path) -> Vec<OsString> {
     args
 }
 
-/// `true` si la `input` es una URL (tiene `://`) de un esquema que no es
-/// `rtsp` ni `rtsps`. El grabador la trataria como archivo: no la puede
-/// grabar, y `ffmpeg` imprimiria la URL entera en cada relanzamiento.
-pub fn has_unsupported_scheme(input: &str) -> bool {
-    input.split_once("://").is_some_and(|(scheme, _)| {
-        !scheme.eq_ignore_ascii_case("rtsp") && !scheme.eq_ignore_ascii_case("rtsps")
-    })
-}
-
-/// La parte de usuario y contrasena de una URL: todo lo que esta entre la
-/// primera `://` y la **ultima** `@` de la `input`, sin interpretar la URL.
-/// `None` si la `input` no tiene `://` o no lleva credenciales.
+/// La parte de usuario y contrasena de una fuente de red: todo lo que esta
+/// entre el `://` y la **ultima** `@` de la `input`, sin interpretar la URL.
+/// `None` si no es una fuente de red o no lleva credenciales.
 ///
 /// Se toma la ultima `@` y no se busca donde termina la "autoridad" de la URL
 /// porque una contrasena puede tener `@`, `/`, `?` o `#` sin codificar, y
 /// cualquier interpretacion de la URL la cortaria antes y dejaria la
 /// contrasena a la vista.
-///
-/// Se buscan en cualquier esquema, no solo en `rtsp` y `rtsps`: la
-/// validacion del archivo de fuentes rechaza los demas, pero si una URL asi
-/// llegara a `ffmpeg` por otro camino, la contrasena igual se tapa.
 pub fn credentials(input: &str) -> Option<&str> {
-    let start = input.find("://")? + 3;
-    let at = input.rfind('@')?;
-    (at > start).then(|| &input[start..at])
+    let rest = input
+        .strip_prefix("rtsps://")
+        .or_else(|| input.strip_prefix("rtsp://"))?;
+    let at = rest.rfind('@')?;
+    (at > 0).then(|| &rest[..at])
 }
 
 /// `true` si las credenciales de la fuente tienen `/`, `?` o `#` sin
@@ -92,22 +82,33 @@ pub fn has_unusable_credentials(input: &str) -> bool {
     credentials(input).is_some_and(|userinfo| userinfo.contains(['/', '?', '#']))
 }
 
-/// Los textos que se tapan en cada linea de `ffmpeg`: el `usuario:clave` y la
-/// clave sola, cada uno tal como esta en el archivo, decodificado (`%23` como
-/// `#`) y codificado (`#` como `%23`). Del mas largo al mas corto, para que
-/// un texto no deje a la vista el resto de otro que lo contiene. Vacio si la
-/// fuente no lleva credenciales.
+/// Los textos secretos de una fuente, que se tapan por valor en cada linea de
+/// `ffmpeg` y en cada mensaje del grabador:
+///
+/// - la `input` entera, sea cual sea su forma;
+/// - si es de red, el `usuario:clave` y la clave sola, cada uno tal como esta
+///   en el archivo, decodificado (`%23` como `#`) y codificado (`#` como
+///   `%23`).
+///
+/// Del mas largo al mas corto, para que un texto no deje a la vista el resto
+/// de otro que lo contiene.
 pub fn secrets_of(input: &str) -> Vec<String> {
-    let Some(userinfo) = credentials(input) else {
-        return Vec::new();
-    };
     let mut secrets = Vec::new();
     let mut add = |text: String| {
         if !text.is_empty() && !secrets.contains(&text) {
             secrets.push(text);
         }
     };
+    add(input.to_string());
+    if let Some(userinfo) = credentials(input) {
+        add_userinfo_forms(userinfo, &mut add);
+    }
+    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    secrets
+}
 
+/// Las formas en que puede aparecer un `usuario:clave`.
+fn add_userinfo_forms(userinfo: &str, add: &mut impl FnMut(String)) {
     add(userinfo.to_string());
     let decoded = percent_decode(userinfo);
     match decoded.split_once(':') {
@@ -131,8 +132,6 @@ pub fn secrets_of(input: &str) -> Vec<String> {
             add(percent_encode(&decoded));
         }
     }
-    secrets.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-    secrets
 }
 
 /// `%XX` como el byte que representa. Un `%` que no va seguido de dos digitos
@@ -178,13 +177,10 @@ fn percent_encode(text: &str) -> String {
 /// `usuario:clave`.
 const MIN_MASKED_PASSWORD: usize = 4;
 
-/// Una linea de `ffmpeg` sin credenciales.
-///
-/// 1. Cada texto de `secrets` (ver `secrets_of`) se tapa con `***`, este donde
-///    este. Es lo que cubre una contrasena con simbolos, porque no depende de
-///    entender la URL.
-/// 2. Ademas, toda URL con `esquema://usuario:clave@` queda `esquema://***@`,
-///    por si una linea trae credenciales que no son las de la fuente.
+/// Una linea de `ffmpeg` (o un mensaje del grabador) sin secretos: cada texto
+/// de `secrets` (ver `secrets_of`) se reemplaza por `***`, este donde este.
+/// No se interpreta la URL: lo que cubre una contrasena con simbolos, o una
+/// `input` mal escrita, es buscar el valor y nada mas.
 pub fn redact(line: &str, secrets: &[String]) -> String {
     let mut masked = line.to_string();
     for secret in secrets.iter().filter(|s| !s.is_empty()) {
@@ -192,34 +188,7 @@ pub fn redact(line: &str, secrets: &[String]) -> String {
             masked = masked.replace(secret.as_str(), "***");
         }
     }
-
-    let mut out = String::with_capacity(masked.len());
-    let mut rest = 0;
-    while let Some((from, to)) = userinfo_span(&masked, rest) {
-        out.push_str(&masked[rest..from]);
-        out.push_str("***");
-        rest = to;
-    }
-    out.push_str(&masked[rest..]);
-    out
-}
-
-/// Donde esta el `usuario:clave` de la primera URL con credenciales a partir
-/// del byte `start`: el rango entre `://` y la ultima `@` de la autoridad. La
-/// autoridad termina en `/`, `?`, `#`, un espacio o una comilla.
-fn userinfo_span(text: &str, start: usize) -> Option<(usize, usize)> {
-    let mut search = start;
-    while let Some(found) = text.get(search..)?.find("://") {
-        let from = search + found + 3;
-        let authority_end = text[from..]
-            .find(|c: char| matches!(c, '/' | '?' | '#' | '"' | '\'') || c.is_whitespace())
-            .map_or(text.len(), |end| from + end);
-        if let Some(at) = text[from..authority_end].rfind('@') {
-            return Some((from, from + at));
-        }
-        search = from;
-    }
-    None
+    masked
 }
 
 #[cfg(test)]
@@ -298,10 +267,13 @@ mod tests {
 
     #[test]
     fn only_rtsp_and_rtsps_are_network_sources() {
-        for input in ["rtsp://h/x", "rtsps://h/x", "RTSP://h/x"] {
+        for input in ["rtsp://h/x", "rtsps://h/x"] {
             assert!(is_network_source(input), "{input}");
         }
+        // `ffmpeg` no reconoce `RTSP://` ("Protocol not found").
         for input in [
+            "RTSP://h/x",
+            "Rtsps://h/x",
             "/videos/9.mp4",
             "videos/rtsp.mp4",
             "http://h/x",
@@ -314,22 +286,24 @@ mod tests {
     }
 
     #[test]
-    fn credentials_in_a_url_are_hidden() {
-        assert_eq!(redact("rtsp://admin:abc@host/x", &[]), "rtsp://***@host/x");
+    fn credentials_in_a_url_are_hidden_by_value() {
+        let input = "rtsp://admin:SuperSecreta123@127.0.0.1:1/cam";
+        let secrets = secrets_of(input);
         assert_eq!(
             redact(
                 "Error opening input file rtsp://admin:SuperSecreta123@127.0.0.1:1/cam.",
-                &[]
+                &secrets
             ),
-            "Error opening input file rtsp://***@127.0.0.1:1/cam."
+            "Error opening input file ***."
         );
         assert_eq!(
-            redact("dos: rtsp://a:b@h1/x y rtsps://c:d@h2/y", &[]),
-            "dos: rtsp://***@h1/x y rtsps://***@h2/y"
+            redact("auth failed for admin:SuperSecreta123@host", &secrets),
+            "auth failed for ***@host"
         );
+        let with_at = secrets_of("rtsp://admin:p@ssw0rd@host:554/x");
         assert_eq!(
-            redact("rtsp://admin:p@ss@host:554/x", &[]),
-            "rtsp://***@host:554/x",
+            redact("fallo con admin:p@ssw0rd en host", &with_at),
+            "fallo con *** en host",
             "una @ dentro de la clave tambien se tapa"
         );
     }
@@ -350,7 +324,14 @@ mod tests {
     #[test]
     fn a_known_password_is_hidden_even_outside_a_url() {
         let secrets = secrets_of("rtsp://admin:SuperSecreta123@192.168.1.108:554/cam");
-        assert_eq!(secrets, vec!["admin:SuperSecreta123", "SuperSecreta123"]);
+        assert_eq!(
+            secrets,
+            vec![
+                "rtsp://admin:SuperSecreta123@192.168.1.108:554/cam",
+                "admin:SuperSecreta123",
+                "SuperSecreta123"
+            ]
+        );
         assert_eq!(
             redact(
                 "auth failed for admin:SuperSecreta123 (SuperSecreta123)",
@@ -358,11 +339,15 @@ mod tests {
             ),
             "auth failed for *** (***)"
         );
-        assert!(secrets_of("/videos/9.mp4").is_empty());
-        assert!(secrets_of("rtsp://192.168.1.108/cam").is_empty());
+        // Sin credenciales, el unico secreto es la `input` entera.
+        assert_eq!(secrets_of("/videos/9.mp4"), vec!["/videos/9.mp4"]);
+        assert_eq!(
+            secrets_of("rtsp://192.168.1.108/cam"),
+            vec!["rtsp://192.168.1.108/cam"]
+        );
         assert_eq!(
             secrets_of("rtsp://admin:abc@h/x"),
-            vec!["admin:abc"],
+            vec!["rtsp://admin:abc@h/x", "admin:abc"],
             "una clave muy corta no se busca suelta"
         );
     }
@@ -462,44 +447,28 @@ mod tests {
     // ── Correccion 3 del 11-11: otros esquemas y espacios ─────────────────
 
     #[test]
-    fn only_urls_of_other_schemes_are_unsupported() {
+    fn a_malformed_input_is_hidden_by_value_without_reading_the_url() {
+        // `input` que la validacion rechaza: si llegaran a `ffmpeg` por otro
+        // camino, la contrasena igual tiene que taparse. Nada de esto se
+        // interpreta como URL, asi que se tapa la `input` entera.
         for input in [
-            "http://admin:Cl#ave2024x@127.0.0.1:1/cam",
-            "HTTPS://h/x",
-            "file:///videos/9.mp4",
-            " rtsp://h/x",
-            "rtmp://h/x",
+            "RTSP://admin:Zq8Kv2024x@127.0.0.1:1/cam",
+            "rtsp:/admin:Zq8Kv2024x@127.0.0.1:1/cam",
+            "rtsp:admin:Zq8Kv2024x@127.0.0.1:1/cam",
+            "//admin:Zq8Kv2024x@127.0.0.1:1/cam",
+            "rtsp:\\\\admin:Zq8Kv2024x@127.0.0.1:1/cam",
+            " rtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam",
+            "rtsp://admin:Zq\n8Kv2024x@127.0.0.1:1/cam",
+            "http://admin:Zq#8Kv2024x@127.0.0.1:1/cam",
         ] {
-            assert!(has_unsupported_scheme(input), "{input:?}");
-        }
-        for input in [
-            "rtsp://h/x",
-            "RTSP://h/x",
-            "rtsps://h/x",
-            "RtSpS://h/x",
-            "/videos/9.mp4",
-            "videos/rtsp.mp4",
-        ] {
-            assert!(!has_unsupported_scheme(input), "{input:?}");
-        }
-    }
-
-    #[test]
-    fn credentials_of_any_scheme_are_hidden() {
-        for input in [
-            "http://admin:Cl#ave2024x@127.0.0.1:1/cam",
-            " rtsp://admin:Cl#ave2024x@127.0.0.1:1/cam",
-            "rtmp://admin:Cl%23ave2024x@127.0.0.1:1/cam",
-        ] {
-            assert!(credentials(input).is_some(), "{input:?}");
             let secrets = secrets_of(input);
             for line in [
                 format!("Error opening input file {input}."),
                 format!("{input}: Invalid data found when processing input"),
-                "auth failed for Cl#ave2024x / Cl%23ave2024x".to_string(),
+                format!("dos veces: {input} y {input}"),
             ] {
                 let masked = redact(&line, &secrets);
-                for piece in ["Cl#", "ave2024x", "%23ave", "admin"] {
+                for piece in ["Kv2024", "Zq", "admin"] {
                     assert!(
                         !masked.contains(piece),
                         "{input:?}: queda '{piece}' en {masked:?}"

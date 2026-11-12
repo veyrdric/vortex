@@ -1,5 +1,7 @@
-//! Tests del binario `recorder` real, con `ffmpeg` de verdad. Si `ffmpeg` no
-//! esta instalado, los que lo necesitan se saltean y lo dicen.
+//! Tests del binario `recorder` real, con `ffmpeg` de verdad. Los que lo
+//! necesitan **fallan** con un mensaje claro si `ffmpeg` no esta instalado: un
+//! test que sale sin probar nada no puede aparecer como pasado. Los que
+//! comprueban un rechazo antes de lanzar nada no lo necesitan.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -21,21 +23,29 @@ fn work_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn ffmpeg_available() -> bool {
+/// Falla el test, con un mensaje claro, si `ffmpeg` no esta instalado.
+fn require_ffmpeg() {
     let available = Command::new("ffmpeg")
         .arg("-version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|status| status.success());
-    if !available {
-        eprintln!("ffmpeg no esta instalado: se saltea este test");
-    }
-    available
+    assert!(
+        available,
+        "este test necesita ffmpeg y no esta instalado (o no esta en el PATH): instalalo para \
+         correr los tests del grabador"
+    );
 }
 
 /// Escribe `cameras.toml` con una camara y el archivo de fuentes con `input`.
 fn configure(dir: &Path, input: &str, mode: u32) {
+    configure_fields(dir, "\"cam_test\"", &format!("\"{input}\""), mode);
+}
+
+/// Como `configure`, pero `camera_id` e `input` son valores TOML ya escritos
+/// (con sus comillas), para probar tal cual los casos del barrido.
+fn configure_fields(dir: &Path, camera_id: &str, input: &str, mode: u32) {
     std::fs::write(
         dir.join("config/cameras.toml"),
         "[[cameras]]\ncamera_id = \"cam_test\"\nname = \"Camara de test\"\n",
@@ -44,7 +54,7 @@ fn configure(dir: &Path, input: &str, mode: u32) {
     let sources = dir.join("secrets/cameras.toml");
     std::fs::write(
         &sources,
-        format!("[[sources]]\ncamera_id = \"cam_test\"\ninput = \"{input}\"\n"),
+        format!("[[sources]]\ncamera_id = {camera_id}\ninput = {input}\n"),
     )
     .expect("escribir fuentes");
     std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(mode)).expect("permisos");
@@ -163,9 +173,7 @@ fn utc_now_name() -> String {
 
 #[test]
 fn records_segments_named_in_utc_and_stops_its_ffmpeg_on_sigterm() {
-    if !ffmpeg_available() {
-        return;
-    }
+    require_ffmpeg();
     let dir = work_dir("utc");
     let video = test_video(&dir);
     configure(&dir, &video.display().to_string(), 0o600);
@@ -209,9 +217,7 @@ fn records_segments_named_in_utc_and_stops_its_ffmpeg_on_sigterm() {
 
 #[test]
 fn a_failing_rtsp_source_is_relaunched_with_backoff_and_never_shows_the_password() {
-    if !ffmpeg_available() {
-        return;
-    }
+    require_ffmpeg();
     let dir = work_dir("rtsp");
     // Puerto 1 de loopback: la conexion se rechaza al instante, y ffmpeg
     // imprime la URL completa en su error.
@@ -229,7 +235,7 @@ fn a_failing_rtsp_source_is_relaunched_with_backoff_and_never_shows_the_password
 
     assert!(!logs.contains(PASSWORD), "la contrasena aparece:\n{logs}");
     assert!(
-        logs.contains("rtsp://***@127.0.0.1:1/cam"),
+        logs.contains("Error opening input file ***."),
         "la salida de ffmpeg llega, sin credenciales:\n{logs}"
     );
 
@@ -252,9 +258,7 @@ fn a_failing_rtsp_source_is_relaunched_with_backoff_and_never_shows_the_password
 
 #[test]
 fn if_the_recorder_is_killed_its_ffmpeg_dies_too() {
-    if !ffmpeg_available() {
-        return;
-    }
+    require_ffmpeg();
     let dir = work_dir("kill9");
     let video = test_video(&dir);
     configure(&dir, &video.display().to_string(), 0o600);
@@ -313,9 +317,7 @@ fn a_sources_file_others_can_read_stops_the_recorder() {
 fn ctrl_c_stops_the_recorder_even_if_it_inherited_sigint_blocked() {
     use std::os::unix::process::CommandExt;
 
-    if !ffmpeg_available() {
-        return;
-    }
+    require_ffmpeg();
     let dir = work_dir("sigint");
     let video = test_video(&dir);
     configure(&dir, &video.display().to_string(), 0o600);
@@ -399,9 +401,7 @@ fn a_password_with_an_unencoded_hash_stops_the_recorder_without_showing_it() {
 
 #[test]
 fn a_password_with_an_encoded_hash_records_and_never_shows_it() {
-    if !ffmpeg_available() {
-        return;
-    }
+    require_ffmpeg();
     let dir = work_dir("clave_hash_codificada");
     configure(&dir, "rtsp://admin:Clave%232024x@127.0.0.1:1/cam", 0o600);
 
@@ -416,7 +416,7 @@ fn a_password_with_an_encoded_hash_records_and_never_shows_it() {
         "arranca y se detiene bien:\n{logs}"
     );
     assert!(
-        logs.contains("rtsp://***@127.0.0.1:1/cam"),
+        logs.contains("Error opening input file ***."),
         "la salida de ffmpeg llega, tapada:\n{logs}"
     );
     for piece in SYMBOL_PASSWORD_PIECES {
@@ -461,6 +461,172 @@ fn an_http_source_stops_the_recorder_without_showing_the_password() {
     assert_rejected_without_password(
         "esquema_http",
         "http://admin:Cl#ave2024x@127.0.0.1:1/cam",
-        "esquema que el grabador no usa",
+        "no es una fuente valida",
     );
+}
+
+/// Los casos del barrido de la tercera auditoria de VORTEX-38: (id, `camera_id`
+/// y `input` como valores TOML, `true` si el grabador tiene que arrancar). La
+/// clave de prueba es `Zq…8Kv2024x`. Las filas `A` son URLs de red bien
+/// escritas, las `R`, `C` y `D` son formas mal escritas.
+#[rustfmt::skip]
+const SWEEP: &[(&str, &str, &str, bool)] = &[
+    ("A01_rtsp_plana", "'cam_test'", r#"'rtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A02_RTSP_mayus", "'cam_test'", r#"'RTSP://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("A03_rtsps", "'cam_test'", r#"'rtsps://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A04_hash_cod", "'cam_test'", r#"'rtsp://admin:Zq%238Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A05_slash_cod", "'cam_test'", r#"'rtsp://admin:Zq%2F8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A06_quest_cod_min", "'cam_test'", r#"'rtsp://admin:Zq%3f8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A07_arroba_cruda", "'cam_test'", r#"'rtsp://admin:Zq@8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A08_arroba_cod", "'cam_test'", r#"'rtsp://admin:Zq%408Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A09_dospuntos_crudo", "'cam_test'", r#"'rtsp://admin:Zq:8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A10_pct_crudo", "'cam_test'", r#"'rtsp://admin:Zq%8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A11_pct_cod", "'cam_test'", r#"'rtsp://admin:Zq%258Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A12_espacio_medio", "'cam_test'", r#"'rtsp://admin:Zq 8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A13_comilla", "'cam_test'", r#""rtsp://admin:Zq'8Kv2024x@127.0.0.1:1/cam""#, true),
+    ("A14_sin_usuario", "'cam_test'", r#"'rtsp://:Zq8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("A15_utf8", "'cam_test'", r#"'rtsp://admin:Zqñ8Kv2024x@127.0.0.1:1/cam'"#, true),
+    ("R01_hash_crudo", "'cam_test'", r#"'rtsp://admin:Zq#8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("R02_slash_crudo", "'cam_test'", r#"'rtsp://admin:Zq/8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("R03_quest_crudo", "'cam_test'", r#"'rtsp://admin:Zq?8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("R04_esp_delante", "'cam_test'", r#"' rtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("R05_esp_detras", "'cam_test'", r#"'rtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam '"#, false),
+    ("R06_tab_delante", "'cam_test'", r#""\trtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam""#, false),
+    ("R07_http", "'cam_test'", r#"'http://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("R08_HTTPS", "'cam_test'", r#"'HTTPS://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("R09_rtsp_esp_esquema", "'cam_test'", r#"'rtsp ://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("R10_bom", "'cam_test'", r#""\uFEFFrtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam""#, false),
+    ("R11_nbsp", "'cam_test'", r#""\u00A0rtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam""#, false),
+    ("R12_url_en_camera_id", r#"'rtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, "'/nada.mp4'", false),
+    ("C01_una_barra", "'cam_test'", r#"'rtsp:/admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("C02_sin_barras", "'cam_test'", r#"'rtsp:admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("C03_sin_dospuntos", "'cam_test'", r#"'rtsp//admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("C04_sin_esquema", "'cam_test'", r#"'//admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("C05_solo_userinfo", "'cam_test'", r#"'admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("C06_contrabarras", "'cam_test'", r#"'rtsp:\\admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("C07_tres_barras", "'cam_test'", r#"'rtsp:///admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("C08_http_una_barra", "'cam_test'", r#"'http:/admin:Zq8Kv2024x@127.0.0.1:1/cam'"#, false),
+    ("D01_newline_medio", "'cam_test'", r#""rtsp://admin:Zq\n8Kv2024x@127.0.0.1:1/cam""#, false),
+    ("D02_CR_medio", "'cam_test'", r#""rtsp://admin:Zq\r8Kv2024x@127.0.0.1:1/cam""#, false),
+    // Archivos, que no estan en el barrido original: la ruta que no existe,
+    // con `:` o con `//` no arranca.
+    ("F02_no_existe", "'cam_test'", "'/nunca/existio.mp4'", false),
+    ("F03_dospuntos", "'cam_test'", "'/tmp/a:b.mp4'", false),
+    ("F04_dos_barras", "'cam_test'", "'//tmp/video.mp4'", false),
+    ("F05_relativa", "'cam_test'", "'videos/9.mp4'", false),
+];
+
+/// Las partes de la clave de prueba que no pueden aparecer en la salida del
+/// grabador, ni en ninguna forma reconocible.
+const SWEEP_PIECES: &[&str] = &["Kv2024", "Zq", "8Kv", "admin", "%238", "%2F8", "%408"];
+
+/// Cuantas veces aparece en `logs` alguna parte de la clave del barrido.
+fn sweep_leaks(logs: &str) -> usize {
+    SWEEP_PIECES.iter().map(|p| logs.matches(p).count()).sum()
+}
+
+#[test]
+fn only_a_well_written_network_url_starts_and_no_input_ever_shows_the_password() {
+    require_ffmpeg();
+    // Un grabador por fila, todos a la vez: las que arrancan graban unos
+    // segundos contra un puerto cerrado y se detienen con SIGTERM.
+    let mut running = Vec::new();
+    for (id, camera_id, input, starts) in SWEEP {
+        let dir = work_dir(id);
+        configure_fields(&dir, camera_id, input, 0o600);
+        running.push((id, *starts, dir.clone(), spawn_recorder(&dir)));
+    }
+    std::thread::sleep(Duration::from_millis(4_000));
+
+    let mut failures = Vec::new();
+    for (id, starts, dir, recorder) in running {
+        let alive = recorder.id();
+        if starts {
+            send_signal(&recorder, "TERM");
+        }
+        let output = wait_with_limit(recorder, Duration::from_secs(10));
+        let logs = text(&output);
+        let leaks = sweep_leaks(&logs);
+        let ok = if starts {
+            output.status.success() && logs.contains("grabador iniciado")
+        } else {
+            output.status.code() == Some(1)
+                && !logs.contains("grabador iniciado")
+                && !dir.join("segments").exists()
+        };
+        if !ok || leaks != 0 {
+            failures.push(format!(
+                "{id} (pid {alive}): arranco={}, esperado={starts}, apariciones={leaks}\n{logs}",
+                output.status.code() != Some(1)
+            ));
+        } else {
+            clean_up(&dir);
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n---\n"));
+}
+
+#[test]
+fn an_existing_file_starts_and_a_missing_one_does_not() {
+    require_ffmpeg();
+    let dir = work_dir("archivo_existe");
+    let video = test_video(&dir);
+    configure(&dir, &video.display().to_string(), 0o600);
+    let recorder = spawn_recorder(&dir);
+    std::thread::sleep(Duration::from_millis(2_500));
+    send_signal(&recorder, "TERM");
+    let output = wait_with_limit(recorder, Duration::from_secs(10));
+    let logs = text(&output);
+    assert!(output.status.success(), "{logs}");
+    assert!(logs.contains("grabador iniciado"), "{logs}");
+    clean_up(&dir);
+
+    let dir = work_dir("archivo_no_existe");
+    configure(&dir, "/nunca/existio.mp4", 0o600);
+    let output = wait_with_limit(spawn_recorder(&dir), Duration::from_secs(10));
+    let logs = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{logs}");
+    assert!(logs.contains("sources, entrada 1"), "{logs}");
+    assert!(logs.contains("ese archivo no existe"), "{logs}");
+    assert!(!logs.contains("nunca"), "no cita la ruta: {logs}");
+    clean_up(&dir);
+}
+
+#[test]
+fn a_toml_syntax_error_never_quotes_the_line_with_the_url() {
+    // Sobre cameras.toml y sobre el archivo de fuentes, con una URL con
+    // credenciales en la linea del error.
+    let url = "rtsp://admin:Zq8Kv2024x@127.0.0.1:1/cam";
+
+    let dir = work_dir("toml_cameras");
+    configure(&dir, "/a.mp4", 0o600);
+    std::fs::write(
+        dir.join("config/cameras.toml"),
+        format!("[[cameras]]\ncamera_id = \"cam_test\"\nname = {url} oops\n"),
+    )
+    .expect("escribir cameras.toml");
+    let output = wait_with_limit(spawn_recorder(&dir), Duration::from_secs(10));
+    let logs = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{logs}");
+    assert!(logs.contains("linea 3, columna"), "{logs}");
+    assert_eq!(sweep_leaks(&logs), 0, "{logs}");
+    assert!(!logs.contains("rtsp://"), "{logs}");
+    clean_up(&dir);
+
+    let dir = work_dir("toml_fuentes");
+    configure(&dir, "/a.mp4", 0o600);
+    let sources = dir.join("secrets/cameras.toml");
+    std::fs::write(
+        &sources,
+        format!("[[sources]]\ncamera_id = \"cam_test\"\ninput = {url} oops\n"),
+    )
+    .expect("escribir fuentes");
+    std::fs::set_permissions(&sources, std::fs::Permissions::from_mode(0o600)).expect("permisos");
+    let output = wait_with_limit(spawn_recorder(&dir), Duration::from_secs(10));
+    let logs = text(&output);
+    assert_eq!(output.status.code(), Some(1), "{logs}");
+    assert!(logs.contains("linea 3, columna"), "{logs}");
+    assert_eq!(sweep_leaks(&logs), 0, "{logs}");
+    assert!(!logs.contains("rtsp://"), "{logs}");
+    clean_up(&dir);
 }
