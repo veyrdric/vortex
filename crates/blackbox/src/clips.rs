@@ -33,19 +33,33 @@
 //! dos segmentos seguidos hay mas de 10 s (el umbral con el que el grabador
 //! avisa que una camara dejo de grabar).
 //!
-//! ## El archivo final solo aparece completo
+//! ## El archivo final solo aparece completo, y ya en disco
 //!
-//! El video se escribe primero en `clips/.<incident_id>.mp4.part` y recien con
-//! el SHA-256 calculado se renombra a `clips/<incident_id>.mp4`. Quien lea
-//! `clips/<incident_id>.mp4` (VORTEX-32b) sabe que esta completo. Los
-//! temporales se borran siempre, salio bien o mal. Un clip que ya existe nunca
-//! se pisa: si BLACKBOX se cayo entre el renombre y la firma, se sella el
-//! archivo que quedo.
+//! El video se escribe primero en `clips/.<incident_id>.mp4.part` y recien
+//! despues se renombra a `clips/<incident_id>.mp4`. Quien lea
+//! `clips/<incident_id>.mp4` (PULSE, VORTEX-32b) sabe que esta completo. El
+//! orden en `Cutter::cut` es este, y no se puede cambiar:
+//!
+//! 1. `ffmpeg` termina bien;
+//! 2. `sync_all` del `.part`;
+//! 3. SHA-256 del `.part`;
+//! 4. renombre a `<incident_id>.mp4`;
+//! 5. `fsync` del directorio `clips/`;
+//! 6. recien ahi la linea firmada `clip_sealed` y la fila.
+//!
+//! Sin el paso 2, un corte de energia despues del renombre puede dejar el
+//! nombre final apuntando a un archivo vacio o truncado; sin el 5, puede
+//! dejar el renombre sin hacer. Si falla el 2 o el 5 el motivo es `io_error`
+//! y se borra lo que haya quedado (el `.part` o el `.mp4`). Los temporales se
+//! borran siempre, salio bien o mal. Un clip que ya existe nunca se pisa: si
+//! BLACKBOX se cayo entre el renombre y la firma, se sella el archivo que
+//! quedo.
 //!
 //! ## Nombres de afuera
 //!
 //! `incident_id` y `camera_id` llegan de VORTEX y terminan en rutas del disco.
-//! Antes de tocar el disco se exige `[A-Za-z0-9_-]{1,64}` (`is_valid_name`).
+//! Antes de tocar el disco se exige `[A-Za-z0-9_-]{1,64}`
+//! (`common::clips::is_valid_name`, la misma validacion que usa PULSE).
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -59,16 +73,15 @@ use anyhow::{Context, Result};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
+use common::clips::{clip_path, is_valid_name};
 use common::segments::segment_time_ms;
 
 use crate::db::{IncidentDb, UnclippedIncident};
 use crate::logger;
 
-/// Variable de entorno con el directorio de los clips.
-pub const CLIPS_DIR_ENV: &str = "BLACKBOX_CLIPS_DIR";
-
-/// Directorio de los clips si `CLIPS_DIR_ENV` no esta definida.
-pub const DEFAULT_CLIPS_DIR: &str = "clips";
+// El directorio y el nombre del clip los comparte PULSE: se definen una sola
+// vez en `common::clips` y se reexportan para quien ya las importa de aca.
+pub use common::clips::{CLIPS_DIR_ENV, DEFAULT_CLIPS_DIR};
 
 /// Segundos de video anteriores a la apertura del incidente.
 pub const PRE_ROLL_MS: u64 = 15_000;
@@ -132,19 +145,6 @@ pub fn due_at_ms(open_ms: u64, close_ms: Option<u64>) -> u64 {
     window(open_ms, close_ms)
         .to_ms
         .saturating_add(CUT_MARGIN_MS)
-}
-
-// ---------------------------------------------------------------------------
-// Nombres que vienen de afuera
-// ---------------------------------------------------------------------------
-
-/// `true` si `name` sirve como parte de una ruta: entre 1 y 64 caracteres de
-/// `[A-Za-z0-9_-]`. Un UUID v7 pasa; `..`, `/`, un espacio o `%` no.
-pub fn is_valid_name(name: &str) -> bool {
-    (1..=64).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 // ---------------------------------------------------------------------------
@@ -512,6 +512,22 @@ pub struct Cutter {
     /// El ejecutable de `ffmpeg`. Se busca en el `PATH` si no es una ruta.
     pub ffmpeg: PathBuf,
     pub timeout: Duration,
+    /// Baja a disco un archivo (paso 2). Es un campo para poder probar que
+    /// pasa cuando falla; en produccion es `sync_file_to_disk`.
+    pub sync_file: fn(&Path) -> std::io::Result<()>,
+    /// Baja a disco un directorio (paso 5); en produccion `sync_dir_to_disk`.
+    pub sync_dir: fn(&Path) -> std::io::Result<()>,
+}
+
+/// `sync_all` del archivo: datos y metadatos, no solo lo que esta en cache.
+pub fn sync_file_to_disk(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
+}
+
+/// `fsync` de un directorio, para que un renombre dentro de el sobreviva a un
+/// corte de energia. En Linux alcanza con abrirlo y llamar a `sync_all`.
+pub fn sync_dir_to_disk(path: &Path) -> std::io::Result<()> {
+    File::open(path)?.sync_all()
 }
 
 impl Cutter {
@@ -521,6 +537,8 @@ impl Cutter {
             clips_dir,
             ffmpeg: PathBuf::from("ffmpeg"),
             timeout: CUT_TIMEOUT,
+            sync_file: sync_file_to_disk,
+            sync_dir: sync_dir_to_disk,
         }
     }
 
@@ -550,7 +568,7 @@ impl Cutter {
 
     fn try_resolve(&self, pending: &Pending, window: Window) -> Result<ClipSealed, Reason> {
         let id = &pending.incident_id;
-        let final_path = self.clips_dir.join(format!("{id}.mp4"));
+        let final_path = clip_path(&self.clips_dir, id);
         let relative = format!("clips/{id}.mp4");
         let sealed = |sha256: String, from_ms: u64, to_ms: u64| ClipSealed {
             incident_id: id.clone(),
@@ -605,7 +623,7 @@ impl Cutter {
         let list = self.clips_dir.join(format!(".{id}.txt"));
         let part = self.clips_dir.join(format!(".{id}.mp4.part"));
         let log = self.clips_dir.join(format!(".{id}.ffmpeg.log"));
-        let final_path = self.clips_dir.join(format!("{id}.mp4"));
+        let final_path = clip_path(&self.clips_dir, id);
         // Se borran al salir, haya salido bien o mal. Primero se limpia lo que
         // haya dejado un corte anterior que se cayo.
         let _cleanup = TempFiles([list.clone(), part.clone(), log.clone()]);
@@ -626,16 +644,32 @@ impl Cutter {
             Reason::IoError
         })?;
 
+        // 1. ffmpeg termina bien.
         self.run_ffmpeg(&list, &part, &log)?;
 
+        // 2. El contenido en disco antes de que exista el nombre final.
+        (self.sync_file)(&part).map_err(|err| {
+            tracing::error!(%err, "no se pudo bajar a disco el clip cortado");
+            Reason::IoError
+        })?;
+        // 3. El hash del archivo que se va a renombrar.
         let sha256 = hash_file(&part).map_err(|err| {
             tracing::error!(error = %format!("{err:#}"), "no se pudo leer el clip cortado");
             Reason::IoError
         })?;
+        // 4. Recien ahora aparece `<id>.mp4`.
         std::fs::rename(&part, &final_path).map_err(|err| {
             tracing::error!(%err, "no se pudo renombrar el clip a su nombre final");
             Reason::IoError
         })?;
+        // 5. El renombre en disco. Si falla, el nombre final no se puede dar
+        // por durable: se borra, y el contrato "si existe, esta completo"
+        // sigue valiendo.
+        if let Err(err) = (self.sync_dir)(&self.clips_dir) {
+            tracing::error!(%err, "no se pudo bajar a disco el directorio de clips");
+            let _ = std::fs::remove_file(&final_path);
+            return Err(Reason::IoError);
+        }
         Ok(sha256)
     }
 
@@ -1209,5 +1243,134 @@ mod tests {
         queue.finish("inc");
         assert!(queue.is_empty());
         assert_eq!(queue.push(pending("inc")), Err(PushRejected::Duplicate));
+    }
+
+    // --- El orden de escritura a disco ---------------------------------------
+
+    /// Un `ffmpeg` falso que escribe "clip falso" en su ultimo argumento.
+    fn fake_ffmpeg_script(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join("ffmpeg_falso.sh");
+        std::fs::write(
+            &path,
+            "#!/bin/sh\nfor last; do :; done\nprintf 'clip falso' > \"$last\"\n",
+        )
+        .expect("script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("permisos");
+        path
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("leer directorio")
+            .map(|e| {
+                e.expect("entrada")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Un cutter con `ffmpeg` falso y 10 segmentos de 4 s, listo para cortar
+    /// `pending()`.
+    fn durability_fixture(name: &str) -> (Cutter, PathBuf, Pending) {
+        let root = std::env::temp_dir().join(format!(
+            "blackbox_clips_durability_{}_{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let camera_dir = root.join("segments").join("cam");
+        std::fs::create_dir_all(&camera_dir).expect("segmentos");
+        // Segmentos con la hora de `seg(secs)`, cada 4 s, cubriendo la ventana.
+        for secs in (0..80).step_by(4) {
+            std::fs::write(camera_dir.join(seg(secs)), b"segmento").expect("segmento");
+        }
+        let mut cutter = Cutter::new(root.join("segments"), root.join("clips"));
+        cutter.ffmpeg = fake_ffmpeg_script(&root);
+        let pending = Pending {
+            incident_id: "inc".into(),
+            camera_id: "cam".into(),
+            open_ms: at(30),
+            close_ms: Some(at(32)),
+        };
+        (cutter, root.join("clips"), pending)
+    }
+
+    #[test]
+    fn a_clip_that_reaches_disk_is_sealed_and_leaves_only_the_mp4() {
+        let (cutter, clips, pending) = durability_fixture("ok");
+
+        let event = cutter.resolve(&pending);
+
+        assert!(matches!(event, ClipEvent::ClipSealed(_)), "{event:?}");
+        assert_eq!(files_in(&clips), vec!["inc.mp4".to_string()]);
+    }
+
+    #[test]
+    fn if_the_file_sync_fails_the_clip_is_unavailable_and_nothing_is_left() {
+        let (mut cutter, clips, pending) = durability_fixture("sync_file");
+        cutter.sync_file = |_| Err(std::io::Error::other("disco lleno"));
+
+        let event = cutter.resolve(&pending);
+
+        let ClipEvent::ClipUnavailable(unavailable) = event else {
+            panic!("tenia que quedar sin clip: {event:?}");
+        };
+        assert_eq!(unavailable.reason, Reason::IoError);
+        assert!(files_in(&clips).is_empty(), "{:?}", files_in(&clips));
+    }
+
+    #[test]
+    fn if_the_directory_sync_fails_the_renamed_clip_is_deleted_too() {
+        let (mut cutter, clips, pending) = durability_fixture("sync_dir");
+        cutter.sync_dir = |_| Err(std::io::Error::other("disco lleno"));
+
+        let event = cutter.resolve(&pending);
+
+        let ClipEvent::ClipUnavailable(unavailable) = event else {
+            panic!("tenia que quedar sin clip: {event:?}");
+        };
+        assert_eq!(unavailable.reason, Reason::IoError);
+        assert!(files_in(&clips).is_empty(), "{:?}", files_in(&clips));
+    }
+
+    #[test]
+    fn the_file_is_synced_before_the_rename_and_the_directory_after() {
+        use std::sync::Mutex;
+        // El orden se mira desde afuera: al bajar a disco el archivo todavia
+        // no existe `inc.mp4`, y al bajar el directorio ya existe.
+        static SEEN: Mutex<Vec<(&str, bool, bool)>> = Mutex::new(Vec::new());
+        let (mut cutter, clips, pending) = durability_fixture("orden");
+        cutter.sync_file = |part| {
+            let dir = part.parent().expect("directorio");
+            if let Ok(mut seen) = SEEN.lock() {
+                seen.push(("file", dir.join("inc.mp4").exists(), part.exists()));
+            }
+            Ok(())
+        };
+        cutter.sync_dir = |dir| {
+            if let Ok(mut seen) = SEEN.lock() {
+                seen.push((
+                    "dir",
+                    dir.join("inc.mp4").exists(),
+                    dir.join(".inc.mp4.part").exists(),
+                ));
+            }
+            Ok(())
+        };
+
+        let event = cutter.resolve(&pending);
+
+        assert!(matches!(event, ClipEvent::ClipSealed(_)), "{event:?}");
+        assert!(clips.join("inc.mp4").exists());
+        let seen = SEEN.lock().expect("lock").clone();
+        assert_eq!(
+            seen,
+            vec![("file", false, true), ("dir", true, false)],
+            "(paso, existe inc.mp4, existe el otro)"
+        );
     }
 }
