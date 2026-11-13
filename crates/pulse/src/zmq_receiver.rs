@@ -503,6 +503,25 @@ mod tests {
     }
 
     #[test]
+    fn the_snapshot_keeps_the_exact_vertices_that_came_in_the_message() {
+        // Vertices de 17 cifras que `serde_json` sin `float_roundtrip` relee 1 ulp
+        // distintos: la zona entregada tiene que ser la que evaluo el motor.
+        let mut exact = opened(1);
+        exact.zone.as_mut().expect("zona").polygon = vec![
+            (2.3675310036283594, 4.2608398360635436),
+            (1.0, 0.0),
+            (1.0, 1.0),
+        ];
+        let raw = serialized(EvidenceEvent::IncidentOpened(exact));
+        let (ws_message, _) = incident(route_message(&raw, &one_zone(), &identity()));
+
+        assert_eq!(
+            ws_message["zone_snapshot"]["polygon"][0],
+            json!([2.3675310036283594, 4.2608398360635436])
+        );
+    }
+
+    #[test]
     fn an_opening_without_zone_gets_a_null_snapshot_and_is_still_delivered() {
         let mut old = opened(1);
         old.zone = None;

@@ -189,6 +189,26 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_polygon_vertex_is_signed_with_the_digits_it_arrived_with() {
+        // 17 cifras que `serde_json` sin `float_roundtrip` relee 1 ulp distintas:
+        // lo firmado tiene que ser lo que llego, no su version redondeada.
+        let raw = r#"{"type":"incident_opened","zone":{"polygon":[[2.3675310036283594,4.2608398360635436]]}}"#;
+        let message: Value = serde_json::from_str(raw).expect("JSON valido");
+        let path = fresh_log_path("float_exact.log");
+
+        append_message(&path, &message, SECRET).expect("firma");
+
+        let line = &lines(&path)[0];
+        assert_eq!(
+            line["zone"]["polygon"][0],
+            json!([2.3675310036283594, 4.2608398360635436])
+        );
+        let text = std::fs::read_to_string(&path).expect("leer log");
+        assert!(text.contains("[2.3675310036283594,4.2608398360635436]"));
+        assert!(verify_log_integrity(path.to_str().expect("utf8"), SECRET).expect("verifica"));
+    }
+
     fn closed(track_id: u64) -> Value {
         json!({
             "type": "incident_closed",
