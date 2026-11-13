@@ -16,12 +16,13 @@
 
 use std::path::{Path, PathBuf};
 
+use common::homography::Matrix3;
 use common::messages::{CloseReason, EngineStarted, EvidenceEvent, IncidentClosed, IncidentOpened};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
 use crate::state::AppState;
-use crate::zones::zone_name_by_id;
+use crate::zones::{snapshot_a_json_pixeles, zone_name_by_id};
 
 /// Debe coincidir con `vortex::network::PULSE_PUSH_ADDR` (puerto 5558).
 /// VORTEX conecta como PUSH a `tcp://localhost:5558`; este lado bindea.
@@ -72,15 +73,36 @@ enum BufferAction {
 
 /// Traduce un `incident_opened` al mensaje `alert` que el front ya entiende:
 /// `{"type":"alert", "track_id", "zone" (nombre), "action", "timestamp_ms",
-/// "class", "rule", "camera_id", "incident_id"}`.
+/// "class", "rule", "camera_id", "incident_id", "zone_snapshot"}`.
+///
+/// `zone_snapshot` es la zona tal como la evaluo el motor (VORTEX-85), en
+/// pixeles y con las claves de `GET /zones` (`name`, `risk`, `polygon`), o
+/// `null` si el mensaje no la trae o no se pudo convertir.
 ///
 /// `type`, `track_id`, `zone`, `action` y `timestamp_ms` son los campos que
 /// consume el front, con nombre y tipo fijos. `class`, `rule`, `camera_id` e
 /// `incident_id` se reenvian sin transformar; el front todavia no los
 /// muestra. Si la zona ya no esta en `zones.toml`, el nombre es `zona_<id>`.
-fn translate_opened(opened: &IncidentOpened, zones_path: &Path) -> Value {
+fn translate_opened(opened: &IncidentOpened, zones_path: &Path, homography_inv: &Matrix3) -> Value {
     let zone_display_name = zone_name_by_id(zones_path, opened.zone_id)
         .unwrap_or_else(|| format!("zona_{}", opened.zone_id));
+
+    // La zona del mensaje es la que evaluo el motor en ese cuadro; se pasa a
+    // pixeles con la homografia actual de PULSE, la misma de `GET /zones`.
+    // Si no se puede, el incidente se entrega igual, sin dibujo.
+    let zone_snapshot = match &opened.zone {
+        Some(zone) => match snapshot_a_json_pixeles(zone, homography_inv) {
+            Ok(json) => json,
+            Err(err) => {
+                tracing::warn!(incident_id = %opened.incident_id, %err, "no se pudo convertir la zona del incidente, va sin zone_snapshot");
+                Value::Null
+            }
+        },
+        None => {
+            tracing::warn!(incident_id = %opened.incident_id, "el incident_opened no trae zone, va sin zone_snapshot");
+            Value::Null
+        }
+    };
 
     json!({
         "type": "alert",
@@ -92,6 +114,7 @@ fn translate_opened(opened: &IncidentOpened, zones_path: &Path) -> Value {
         "rule": opened.rule,
         "camera_id": opened.camera_id,
         "incident_id": opened.incident_id,
+        "zone_snapshot": zone_snapshot,
     })
 }
 
@@ -114,10 +137,10 @@ fn translate_closed(closed: &IncidentClosed) -> Value {
 /// Solo las aperturas se agregan a `/incidents`: el ring buffer lista
 /// incidentes, y un cierre no es un incidente nuevo. El cierre marca su
 /// apertura, para que el historial sepa cuales terminaron.
-fn route_message(raw_json: &str, zones_path: &Path) -> Option<Routed> {
+fn route_message(raw_json: &str, zones_path: &Path, homography_inv: &Matrix3) -> Option<Routed> {
     match serde_json::from_str::<EvidenceEvent>(raw_json) {
         Ok(EvidenceEvent::IncidentOpened(opened)) => Some(Routed::Incident {
-            ws_message: translate_opened(&opened, zones_path),
+            ws_message: translate_opened(&opened, zones_path, homography_inv),
             buffer: BufferAction::Store,
         }),
         Ok(EvidenceEvent::IncidentClosed(closed)) => Some(Routed::Incident {
@@ -164,13 +187,13 @@ pub fn spawn(
 /// arranque, y despues se manda al WebSocket un `incident_closed` por cada
 /// uno, con la misma forma que los de VORTEX. Asi el dashboard deja de
 /// mostrarlos abiertos, en vivo y al recargar.
-fn handle_message(
+pub fn handle_message(
     raw_json: &str,
     zones_path: &Path,
     ws_tx: &broadcast::Sender<String>,
     state: &AppState,
 ) {
-    let Some(routed) = route_message(raw_json, zones_path) else {
+    let Some(routed) = route_message(raw_json, zones_path, &state.homography_inv) else {
         return;
     };
 
@@ -281,7 +304,8 @@ fn backoff(fallos_consecutivos: u32) -> std::time::Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use common::messages::CloseReason;
+    use common::config::RiskLevel;
+    use common::messages::{CloseReason, ZoneSnapshot};
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Duration;
@@ -331,7 +355,16 @@ mod tests {
             rule: "no_helmet_red_emergency".to_string(),
             command: "emergency_stop".to_string(),
             timestamp_ms: 1_234_567_890,
+            zone: Some(ZoneSnapshot {
+                name: "Zona Paletizadora A".to_string(),
+                risk: RiskLevel::Red,
+                polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            }),
         }
+    }
+
+    fn identity() -> Matrix3 {
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
     }
 
     fn closed() -> IncidentClosed {
@@ -411,7 +444,7 @@ mod tests {
     #[test]
     fn an_incident_opened_becomes_the_alert_message_and_is_stored() {
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
-        let (ws_message, buffer) = incident(route_message(&raw, &one_zone()));
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone(), &identity()));
 
         assert_eq!(buffer, BufferAction::Store, "la apertura va a /incidents");
         let message = &ws_message;
@@ -445,15 +478,77 @@ mod tests {
                 "timestamp_ms",
                 "track_id",
                 "type",
-                "zone"
+                "zone",
+                "zone_snapshot"
             ]
         );
     }
 
     #[test]
+    fn the_alert_carries_the_zone_snapshot_in_pixels_with_the_keys_of_get_zones() {
+        // Escala x2: los vertices en pixeles no coinciden con los metros, asi
+        // que el test falla si la conversion no se hace.
+        let inv = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
+        let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
+        let (ws_message, _) = incident(route_message(&raw, &one_zone(), &inv));
+
+        assert_eq!(
+            ws_message["zone_snapshot"],
+            json!({
+                "name": "Zona Paletizadora A",
+                "risk": "red",
+                "polygon": [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]],
+            })
+        );
+    }
+
+    #[test]
+    fn the_snapshot_keeps_the_exact_vertices_that_came_in_the_message() {
+        // Vertices de 17 cifras que `serde_json` sin `float_roundtrip` relee 1 ulp
+        // distintos: la zona entregada tiene que ser la que evaluo el motor.
+        let mut exact = opened(1);
+        exact.zone.as_mut().expect("zona").polygon = vec![
+            (2.3675310036283594, 4.2608398360635436),
+            (1.0, 0.0),
+            (1.0, 1.0),
+        ];
+        let raw = serialized(EvidenceEvent::IncidentOpened(exact));
+        let (ws_message, _) = incident(route_message(&raw, &one_zone(), &identity()));
+
+        assert_eq!(
+            ws_message["zone_snapshot"]["polygon"][0],
+            json!([2.3675310036283594, 4.2608398360635436])
+        );
+    }
+
+    #[test]
+    fn an_opening_without_zone_gets_a_null_snapshot_and_is_still_delivered() {
+        let mut old = opened(1);
+        old.zone = None;
+        let raw = serialized(EvidenceEvent::IncidentOpened(old));
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone(), &identity()));
+
+        assert_eq!(ws_message["zone_snapshot"], Value::Null);
+        assert_eq!(ws_message["zone"], "Zona Paletizadora A");
+        assert_eq!(buffer, BufferAction::Store);
+    }
+
+    #[test]
+    fn a_vertex_at_the_horizon_gives_a_null_snapshot_and_keeps_the_alert() {
+        // Con esta matriz, w = x - 1: el vertice (1, 0) se proyecta al horizonte.
+        let inv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, -1.0]];
+        let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone(), &inv));
+
+        assert_eq!(ws_message["zone_snapshot"], Value::Null);
+        assert_eq!(ws_message["track_id"], 7);
+        assert_eq!(buffer, BufferAction::Store);
+    }
+
+    #[test]
     fn an_incident_closed_goes_to_the_websocket_and_closes_its_opening() {
         let raw = serialized(EvidenceEvent::IncidentClosed(closed()));
-        let (ws_message, buffer) = incident(route_message(&raw, &one_zone()));
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone(), &identity()));
 
         assert_eq!(
             buffer,
@@ -475,7 +570,7 @@ mod tests {
     fn an_unknown_zone_falls_back_to_a_placeholder_name() {
         let zones_path = zones_file("sin_zonas", "zones = []\n");
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(99)));
-        let (ws_message, _) = incident(route_message(&raw, &zones_path));
+        let (ws_message, _) = incident(route_message(&raw, &zones_path, &identity()));
 
         assert_eq!(ws_message["zone"], "zona_99");
     }
@@ -489,7 +584,7 @@ mod tests {
             r#"{"type":"frame","ts":1,"camera_id":"cam","tracks":[]}"#,
             r#"{"type":"incident_opened","incident_id":"x"}"#,
         ] {
-            assert_eq!(route_message(raw, &one_zone()), None, "{raw}");
+            assert_eq!(route_message(raw, &one_zone(), &identity()), None, "{raw}");
         }
     }
 

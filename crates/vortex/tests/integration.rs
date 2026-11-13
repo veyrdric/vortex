@@ -288,6 +288,7 @@ fn holding_150_frames_in_the_zone_opens_exactly_one_incident() {
             "timestamp_ms",
             "track_id",
             "type",
+            "zone",
             "zone_id"
         ]
     );
