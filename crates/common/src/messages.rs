@@ -15,9 +15,12 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::config::RiskLevel;
+
 /// Un mensaje de evidencia. El nombre de la variante, en snake_case, va en el
 /// campo `type` del mismo objeto: `{"type":"incident_opened", ...}`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// Sin `Eq`: `IncidentOpened` lleva el poligono de la zona, hecho de `f64`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum EvidenceEvent {
     IncidentOpened(IncidentOpened),
@@ -29,7 +32,7 @@ pub enum EvidenceEvent {
 /// Empezo un incidente: una persona, en una zona, incumpliendo una regla
 /// (ADR-14, seccion 4 bis). Lleva los siete campos del evento de alerta de
 /// ADR-12 mas el `incident_id`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IncidentOpened {
     /// UUID v7 en texto. Lo asigna VORTEX al abrir el incidente y lo repite
     /// el `IncidentClosed` correspondiente.
@@ -45,6 +48,24 @@ pub struct IncidentOpened {
     pub command: String,
     /// Hora del cuadro en que se autorizo el comando por primera vez.
     pub timestamp_ms: u64,
+    /// La zona tal como la dibujaba el motor en el cuadro que abrio el
+    /// incidente. Las zonas se editan en vivo, asi que el `zone_id` solo no
+    /// alcanza para mostrar lo que paso: la zona de hoy puede estar en otro
+    /// lado. VORTEX lo manda siempre; es `Option` solo para leer las lineas
+    /// de logs anteriores a VORTEX-85, que no lo tienen y siguen verificando.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<ZoneSnapshot>,
+}
+
+/// Copia de una zona en el momento en que se abrio un incidente (VORTEX-85).
+/// Sin `dwell_time_ms`: no hace falta para dibujarla.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoneSnapshot {
+    pub name: String,
+    pub risk: RiskLevel,
+    /// Vertices (X, Y) en METROS sobre el piso, igual que `RiskZone`. PULSE
+    /// los pasa a pixeles al entregarlos al front.
+    pub polygon: Vec<(f64, f64)>,
 }
 
 /// Termino un incidente. "Cerrado" quiere decir que la condicion dejo de
@@ -129,7 +150,16 @@ mod tests {
             rule: "no_helmet_red_emergency".to_string(),
             command: "emergency_stop".to_string(),
             timestamp_ms: 1_700_000_000_000,
+            zone: Some(zone_snapshot()),
         })
+    }
+
+    fn zone_snapshot() -> ZoneSnapshot {
+        ZoneSnapshot {
+            name: "Prensa 3".to_string(),
+            risk: RiskLevel::Red,
+            polygon: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+        }
     }
 
     fn closed(reason: CloseReason) -> EvidenceEvent {
@@ -164,7 +194,7 @@ mod tests {
     }
 
     #[test]
-    fn incident_opened_has_the_eight_contract_fields_plus_type() {
+    fn incident_opened_has_the_nine_contract_fields_plus_type() {
         let value = serde_json::to_value(opened()).expect("serializa");
         let mut keys: Vec<&str> = value
             .as_object()
@@ -184,9 +214,47 @@ mod tests {
                 "timestamp_ms",
                 "track_id",
                 "type",
+                "zone",
                 "zone_id"
             ]
         );
+    }
+
+    #[test]
+    fn the_zone_snapshot_serializes_with_name_risk_and_polygon_in_meters() {
+        let value = serde_json::to_value(opened()).expect("serializa");
+        assert_eq!(
+            value["zone"],
+            serde_json::json!({
+                "name": "Prensa 3",
+                "risk": "red",
+                "polygon": [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]],
+            })
+        );
+    }
+
+    #[test]
+    fn an_opening_without_zone_does_not_write_the_key_and_reads_back() {
+        let mut event = opened();
+        if let EvidenceEvent::IncidentOpened(o) = &mut event {
+            o.zone = None;
+        }
+        let json = serde_json::to_string(&event).expect("serializa");
+        assert!(!json.contains("zone\":"), "sin zone no hay clave: {json}");
+        let back: EvidenceEvent = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back, event);
+    }
+
+    #[test]
+    fn a_line_from_before_the_zone_field_still_deserializes() {
+        // Formato exacto de un `incident_opened` anterior a VORTEX-85.
+        let raw = r#"{"type":"incident_opened","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","track_id":7,"zone_id":3,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000}"#;
+        let EvidenceEvent::IncidentOpened(o) = serde_json::from_str(raw).expect("deserializa")
+        else {
+            panic!("no es una apertura");
+        };
+        assert_eq!(o.zone, None);
+        assert_eq!(o.zone_id, 3);
     }
 
     #[test]
