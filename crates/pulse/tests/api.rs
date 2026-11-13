@@ -784,6 +784,96 @@ async fn clips_has_no_listing_and_only_get_and_head() {
     assert!(clips.join(format!("{CLIP_ID}.mp4")).exists());
 }
 
+// --- La zona del incidente (VORTEX-85) --------------------------------------
+
+/// Un servidor con una homografia que NO es la identidad (los pixeles son el
+/// doble de los metros), y el estado para alimentarlo como lo hace el
+/// receptor de ZeroMQ.
+async fn zone_snapshot_rig() -> (std::net::SocketAddr, AppState) {
+    let dir = unique_test_dir("pulse_zone_snapshot");
+    let (zones, rules, cameras) = write_fixture_configs(&dir);
+    let state = AppState::new(
+        zones,
+        rules,
+        cameras,
+        [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]],
+        "http://localhost:3001".to_string(),
+    )
+    .expect("estado valido");
+    let app = pulse::build_router(state.clone(), &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()])
+        .expect("router valido en test");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("puerto efimero");
+    let addr = listener.local_addr().expect("direccion local");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (addr, state)
+}
+
+fn deliver(state: &AppState, event: &common::messages::EvidenceEvent) {
+    pulse::zmq_receiver::handle_message(
+        &serde_json::to_string(event).expect("serializa"),
+        &state.zones_path,
+        &state.ws_tx,
+        state,
+    );
+}
+
+#[tokio::test]
+async fn incidents_and_the_alert_carry_the_zone_snapshot_equal_to_get_zones() {
+    use common::messages::{EvidenceEvent, ZoneSnapshot};
+    let (addr, state) = zone_snapshot_rig().await;
+    let mut rx = state.ws_tx.subscribe();
+
+    let mut opened = incident_opened("0192f0c4-7a3b-7c2d-9e1f-0123456789ab", 1_700_000_000_000);
+    opened.zone_id = 1;
+    opened.zone = Some(ZoneSnapshot {
+        name: "Zona Test".to_string(),
+        risk: common::config::RiskLevel::Red,
+        polygon: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+    });
+    deliver(&state, &EvidenceEvent::IncidentOpened(opened));
+
+    let (_, zones) = get_json(format!("http://{addr}/zones")).await;
+    let live = &zones[0];
+    let (status, incidents) = get_json(format!("http://{addr}/incidents")).await;
+    assert_eq!(status, 200);
+    let in_incidents = &incidents["incidents"][0]["zone_snapshot"];
+    let alert = next_message(&mut rx, std::time::Duration::from_secs(2))
+        .await
+        .expect("el alert llega al WebSocket");
+
+    for snapshot in [in_incidents, &alert["zone_snapshot"]] {
+        assert_eq!(snapshot["name"], live["name"]);
+        assert_eq!(snapshot["risk"], live["risk"]);
+        assert_eq!(snapshot["polygon"], live["polygon"]);
+        assert_eq!(sorted_keys(snapshot), vec!["name", "polygon", "risk"]);
+    }
+    // Con la homografia de este rig, los pixeles no son los metros.
+    assert_eq!(
+        in_incidents["polygon"],
+        serde_json::json!([[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]])
+    );
+    assert_eq!(alert["zone"], "Zona Test", "el nombre del alert no cambia");
+}
+
+#[tokio::test]
+async fn an_opening_without_zone_shows_a_null_snapshot_in_incidents() {
+    use common::messages::EvidenceEvent;
+    let (addr, state) = zone_snapshot_rig().await;
+
+    let mut opened = incident_opened("0192f0c4-7a3b-7c2d-9e1f-0123456789ac", 1_700_000_000_000);
+    opened.zone = None;
+    deliver(&state, &EvidenceEvent::IncidentOpened(opened));
+
+    let (_, incidents) = get_json(format!("http://{addr}/incidents")).await;
+    let row = &incidents["incidents"][0];
+    assert!(row["zone_snapshot"].is_null());
+    assert!(row.get("zone_snapshot").is_some(), "la clave esta, en null");
+}
+
 // --- El barrido ------------------------------------------------------------
 
 fn opening_now(incident_id: &str, timestamp_ms: u64) -> serde_json::Value {
@@ -973,6 +1063,7 @@ fn incident_opened(incident_id: &str, timestamp_ms: u64) -> IncidentOpened {
         rule: "no_helmet_red_emergency".to_string(),
         command: "emergency_stop".to_string(),
         timestamp_ms,
+        zone: None,
     }
 }
 

@@ -17,6 +17,7 @@ use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use common::config::{RiskLevel, RiskZone};
+use common::messages::ZoneSnapshot;
 use serde_json::{Value, json};
 
 use crate::atomic_fs::atomic_write;
@@ -213,21 +214,55 @@ fn zona_a_json_pixeles(
     z: &RiskZone,
     homography_inv: &homography::Matrix3,
 ) -> Result<Value, String> {
-    let polygon_px: Vec<Value> = z
-        .polygon
-        .iter()
-        .map(|&(x, y)| {
-            homography::apply(homography_inv, x, y)
-                .map(|(px, py)| json!([px, py]))
-                .ok_or_else(|| format!("zona {}: el vertice ({x}, {y}) se proyecta al horizonte al pasar a pixeles", z.id))
-        })
-        .collect::<Result<Vec<_>, String>>()?;
+    let polygon_px = poligono_a_pixeles(&z.polygon, homography_inv).map_err(|(x, y)| {
+        format!(
+            "zona {}: el vertice ({x}, {y}) se proyecta al horizonte al pasar a pixeles",
+            z.id
+        )
+    })?;
 
     Ok(json!({
         "id": z.id,
         "name": z.name,
         "risk": risk_level_str(z.risk),
         "dwell_time_ms": z.dwell_time_ms,
+        "polygon": polygon_px,
+    }))
+}
+
+/// Pasa un poligono de metros a pixeles. Si un vertice se proyecta al
+/// horizonte devuelve ese vertice (en metros) como `Err`. Lo comparten
+/// `GET /zones` y la copia de zona de un incidente, para que las dos salgan
+/// con el mismo poligono.
+fn poligono_a_pixeles(
+    polygon: &[(f64, f64)],
+    homography_inv: &homography::Matrix3,
+) -> Result<Vec<Value>, (f64, f64)> {
+    polygon
+        .iter()
+        .map(|&(x, y)| {
+            homography::apply(homography_inv, x, y)
+                .map(|(px, py)| json!([px, py]))
+                .ok_or((x, y))
+        })
+        .collect()
+}
+
+/// La zona de un incidente (`zone` del `incident_opened`) en pixeles, con
+/// las claves de una zona de `GET /zones` que sirven para dibujarla: `name`,
+/// `risk` y `polygon`. El front la adapta con el mismo codigo que usa para
+/// las zonas vivas. `Err` si un vertice se proyecta al horizonte.
+pub fn snapshot_a_json_pixeles(
+    snapshot: &ZoneSnapshot,
+    homography_inv: &homography::Matrix3,
+) -> Result<Value, String> {
+    let polygon_px = poligono_a_pixeles(&snapshot.polygon, homography_inv).map_err(|(x, y)| {
+        format!("el vertice ({x}, {y}) se proyecta al horizonte al pasar a pixeles")
+    })?;
+
+    Ok(json!({
+        "name": snapshot.name,
+        "risk": risk_level_str(snapshot.risk),
         "polygon": polygon_px,
     }))
 }
