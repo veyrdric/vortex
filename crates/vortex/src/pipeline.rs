@@ -582,6 +582,7 @@ pub fn process_frame_with(
             && let Some(opened) = incidents.on_authorized(Authorization {
                 track_id: entity.track_id,
                 zone_id: zone.id,
+                zone,
                 camera_id: &frame.camera_id,
                 class: entity.class.as_str(),
                 rule: decision.rule,

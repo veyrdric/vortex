@@ -514,6 +514,7 @@ mod tests {
             rule: "no_helmet_red_emergency".to_string(),
             command: "emergency_stop".to_string(),
             timestamp_ms: 1_700_000_000_000,
+            zone: None,
         }
     }
 
@@ -595,6 +596,7 @@ mod tests {
             rule: "no_vest_yellow_warning".to_string(),
             command: "warning".to_string(),
             timestamp_ms: 1_793_888_662_151,
+            zone: None,
         };
 
         assert_eq!(

@@ -35,7 +35,8 @@
 
 use std::collections::HashMap;
 
-use common::messages::{CloseReason, IncidentClosed, IncidentOpened};
+use common::config::RiskZone;
+use common::messages::{CloseReason, IncidentClosed, IncidentOpened, ZoneSnapshot};
 use uuid::Uuid;
 
 use crate::fsm::states::TrackedEntity;
@@ -60,6 +61,11 @@ struct OpenIncident {
 pub struct Authorization<'a> {
     pub track_id: u64,
     pub zone_id: u32,
+    /// La zona `zone_id` con la geometria con la que el motor evaluo ESTE
+    /// cuadro. Tiene que salir de la misma instantanea de zonas que dio la
+    /// autorizacion: si se releyera despues, una recarga en caliente
+    /// intermedia haria que el incidente guarde una zona que no evaluo.
+    pub zone: &'a RiskZone,
     pub camera_id: &'a str,
     pub class: &'a str,
     pub rule: &'a str,
@@ -146,6 +152,11 @@ impl IncidentTracker {
             rule: auth.rule.to_string(),
             command: auth.command.to_string(),
             timestamp_ms: auth.timestamp_ms,
+            zone: Some(ZoneSnapshot {
+                name: auth.zone.name.clone(),
+                risk: auth.zone.risk,
+                polygon: auth.zone.polygon.clone(),
+            }),
         })
     }
 
@@ -195,10 +206,23 @@ mod tests {
     use super::*;
     use crate::fsm::states::EntityClass;
 
+    /// La zona que las autorizaciones de estos tests dicen haber evaluado.
+    fn test_zone() -> &'static RiskZone {
+        static ZONE: std::sync::OnceLock<RiskZone> = std::sync::OnceLock::new();
+        ZONE.get_or_init(|| RiskZone {
+            id: 3,
+            name: "Prensa 3".to_string(),
+            polygon: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+            risk: common::config::RiskLevel::Red,
+            dwell_time_ms: 1000,
+        })
+    }
+
     fn auth(track_id: u64, zone_id: u32, rule: &str, timestamp_ms: u64) -> Authorization<'_> {
         Authorization {
             track_id,
             zone_id,
+            zone: test_zone(),
             camera_id: "cam_industrial_01",
             class: "no_helmet",
             rule,
@@ -228,6 +252,10 @@ mod tests {
         assert_eq!(opened.rule, "no_helmet_red_emergency");
         assert_eq!(opened.command, "emergency_stop");
         assert_eq!(opened.timestamp_ms, 1000);
+        let zone = opened.zone.expect("VORTEX siempre manda la zona");
+        assert_eq!(zone.name, "Prensa 3");
+        assert_eq!(zone.risk, common::config::RiskLevel::Red);
+        assert_eq!(zone.polygon, test_zone().polygon);
         assert_eq!(tracker.open_count(), 1);
     }
 
