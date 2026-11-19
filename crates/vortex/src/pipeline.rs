@@ -188,14 +188,7 @@ pub struct FloorProjection {
 }
 
 pub(crate) fn parse_entity_class(class_name: &str) -> Option<EntityClass> {
-    match class_name {
-        "person" => Some(EntityClass::Person),
-        "helmet" => Some(EntityClass::Helmet),
-        "no_helmet" => Some(EntityClass::NoHelmet),
-        "vest" => Some(EntityClass::Vest),
-        "no_vest" => Some(EntityClass::NoVest),
-        _ => None,
-    }
+    EntityClass::from_name(class_name)
 }
 
 fn command_to_str(command: Command) -> &'static str {
@@ -658,6 +651,15 @@ pub fn process_frame_with(
 mod tests {
     use super::*;
     use common::homography::compute;
+
+    #[test]
+    fn parse_entity_class_knows_mask_and_coat_and_rejects_unknown() {
+        assert_eq!(parse_entity_class("mask"), Some(EntityClass::Mask));
+        assert_eq!(parse_entity_class("no_mask"), Some(EntityClass::NoMask));
+        assert_eq!(parse_entity_class("coat"), Some(EntityClass::Coat));
+        assert_eq!(parse_entity_class("no_coat"), Some(EntityClass::NoCoat));
+        assert_eq!(parse_entity_class("gloves"), None);
+    }
 
     /// Camara inclinada mirando el piso: el rectangulo del piso se ve como un
     /// TRAPECIO (borde cercano ancho abajo, borde lejano angosto arriba). Es la

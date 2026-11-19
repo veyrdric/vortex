@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 /// no esta estructura.
 const POSITION_HISTORY_INITIAL_CAPACITY: usize = 30;
 
-/// Clases de entidad detectadas por el pipeline de vision (YOLOv11).
+/// Clases de entidad detectadas por el pipeline de vision.
 /// Enum de tamaño fijo en vez de `String` para evitar allocs de heap
 /// en el hot path del motor de decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -17,9 +17,31 @@ pub enum EntityClass {
     NoHelmet,
     Vest,
     NoVest,
+    Mask,
+    NoMask,
+    Coat,
+    NoCoat,
 }
 
 impl EntityClass {
+    /// Inversa de `as_str`: la clase que acepta el pipeline al leer una
+    /// deteccion y la que acepta el motor de reglas al leer `rules.toml` salen
+    /// de esta misma tabla, asi nunca divergen. `None` si el nombre no se conoce.
+    pub fn from_name(name: &str) -> Option<EntityClass> {
+        match name {
+            "person" => Some(EntityClass::Person),
+            "helmet" => Some(EntityClass::Helmet),
+            "no_helmet" => Some(EntityClass::NoHelmet),
+            "vest" => Some(EntityClass::Vest),
+            "no_vest" => Some(EntityClass::NoVest),
+            "mask" => Some(EntityClass::Mask),
+            "no_mask" => Some(EntityClass::NoMask),
+            "coat" => Some(EntityClass::Coat),
+            "no_coat" => Some(EntityClass::NoCoat),
+            _ => None,
+        }
+    }
+
     /// Nombre canonico de la clase: el mismo que envia el detector y que se
     /// escribe en `rules.toml`. El evento de alerta lo lleva tal cual, asi
     /// una linea del log se cruza directamente con la regla que la disparo.
@@ -30,6 +52,10 @@ impl EntityClass {
             EntityClass::NoHelmet => "no_helmet",
             EntityClass::Vest => "vest",
             EntityClass::NoVest => "no_vest",
+            EntityClass::Mask => "mask",
+            EntityClass::NoMask => "no_mask",
+            EntityClass::Coat => "coat",
+            EntityClass::NoCoat => "no_coat",
         }
     }
 }
@@ -125,12 +151,16 @@ mod tests {
     }
 
     /// Todas las variantes de `EntityClass`, en el orden de `class_index`.
-    const ALL_CLASSES: [EntityClass; 5] = [
+    const ALL_CLASSES: [EntityClass; 9] = [
         EntityClass::Person,
         EntityClass::Helmet,
         EntityClass::NoHelmet,
         EntityClass::Vest,
         EntityClass::NoVest,
+        EntityClass::Mask,
+        EntityClass::NoMask,
+        EntityClass::Coat,
+        EntityClass::NoCoat,
     ];
 
     /// Indice de cada variante en `ALL_CLASSES`. El match es exhaustivo y sin
@@ -144,6 +174,10 @@ mod tests {
             EntityClass::NoHelmet => 2,
             EntityClass::Vest => 3,
             EntityClass::NoVest => 4,
+            EntityClass::Mask => 5,
+            EntityClass::NoMask => 6,
+            EntityClass::Coat => 7,
+            EntityClass::NoCoat => 8,
         }
     }
 

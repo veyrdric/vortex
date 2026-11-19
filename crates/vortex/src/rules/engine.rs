@@ -252,14 +252,7 @@ fn parse_optional_zone_id(value: &toml::Value) -> Result<Option<u32>, String> {
 }
 
 pub(crate) fn parse_entity_class(raw: &str) -> Result<EntityClass, String> {
-    match raw {
-        "person" => Ok(EntityClass::Person),
-        "helmet" => Ok(EntityClass::Helmet),
-        "no_helmet" => Ok(EntityClass::NoHelmet),
-        "vest" => Ok(EntityClass::Vest),
-        "no_vest" => Ok(EntityClass::NoVest),
-        other => Err(format!("clase de deteccion desconocida: {other}")),
-    }
+    EntityClass::from_name(raw).ok_or_else(|| format!("clase de deteccion desconocida: {raw}"))
 }
 
 fn parse_risk_level(raw: &str) -> Result<RiskLevel, String> {
@@ -283,6 +276,44 @@ fn parse_command(raw: Option<&str>) -> Result<Option<Command>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rules_for_no_mask_and_no_coat_load_and_fire_their_command() {
+        const RULES: &str = r#"
+            [[rules]]
+            name = "no_mask_red"
+            class = "no_mask"
+            zone_risk = "red"
+            command = "emergency_stop"
+
+            [[rules]]
+            name = "no_coat_yellow"
+            class = "no_coat"
+            zone_risk = "yellow"
+            command = "warning"
+        "#;
+        let engine = RuleEngine::from_toml_str(RULES).expect("reglas validas");
+
+        let mut no_mask = TrackedEntity::new(1, EntityClass::NoMask);
+        no_mask.state = RiskState::EmergencyStop {
+            zone_id: 1,
+            triggered_at_ms: 1000,
+        };
+        assert_eq!(
+            engine.evaluate(&no_mask, &zone(RiskLevel::Red)),
+            Some(Command::EmergencyStop)
+        );
+
+        let mut no_coat = TrackedEntity::new(2, EntityClass::NoCoat);
+        no_coat.state = RiskState::Warning {
+            since_ms: 0,
+            zone_id: 1,
+        };
+        assert_eq!(
+            engine.evaluate(&no_coat, &zone(RiskLevel::Yellow)),
+            Some(Command::Warning)
+        );
+    }
 
     const TEST_RULES_TOML: &str = r#"
         [[rules]]
