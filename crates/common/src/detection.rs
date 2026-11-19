@@ -25,7 +25,8 @@ pub struct Detection {
     /// La FSM de VORTEX usa este ID para mantener el estado de cada persona.
     pub track_id: u64,
     pub class_id: u32,
-    /// Clase detectada. Para EPP: "person", "helmet", "no_helmet", "vest", "no_vest"
+    /// Clase detectada. Para EPP: "person", "helmet", "no_helmet", "vest", "no_vest",
+    /// "mask", "no_mask", "coat", "no_coat"
     pub class_name: String,
     pub confidence: f32,
     /// Bounding box en píxeles: [x_min, y_min, x_max, y_max]
