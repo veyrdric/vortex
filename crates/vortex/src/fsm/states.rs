@@ -1,5 +1,7 @@
 use std::collections::VecDeque;
 
+use crate::ppe::PpeMemory;
+
 /// Capacidad inicial del historial de posicion, para evitar reallocs en el
 /// hot path durante los primeros frames de una entidad recien detectada.
 /// Alcanza para varios segundos de historial a la tasa de frames esperada;
@@ -86,6 +88,10 @@ pub struct TrackedEntity {
     /// `update_state`), o `None` si la entidad no esta bajando. Es privado: lo
     /// manejan solo `update_state` y `mark_absent`.
     pub(super) downgrading_since_ms: Option<u64>,
+    /// Lo ultimo que se vio de cada prenda de la persona (ADR-16). Vive en la
+    /// entidad para que la limpieza por camara la borre junto con ella. En las
+    /// entidades que no son personas queda vacio.
+    pub ppe: PpeMemory,
     position_history: VecDeque<(f64, f64, u64)>,
 }
 
@@ -97,6 +103,7 @@ impl TrackedEntity {
             class,
             state: RiskState::Safe,
             downgrading_since_ms: None,
+            ppe: PpeMemory::default(),
             position_history: VecDeque::with_capacity(POSITION_HISTORY_INITIAL_CAPACITY),
         }
     }

@@ -311,10 +311,13 @@ fn holding_150_frames_in_the_zone_opens_exactly_one_incident() {
             "timestamp_ms",
             "track_id",
             "type",
+            "violations",
             "zone",
             "zone_id"
         ]
     );
+    // Una falta suelta (sin persona) es su propia falta (ADR-16).
+    assert_eq!(event["violations"], serde_json::json!(["no_helmet"]));
     assert_eq!(event["track_id"], 1);
     assert_eq!(event["zone_id"], 1);
     assert_eq!(event["camera_id"], "cam_industrial_01");
@@ -763,9 +766,9 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
-    // "helmet" en zona roja no dispara ninguna alerta (regla = "ninguno"),
-    // pero el mensaje de frame debe publicarse de todas formas.
-    let frame = frame_with_detection(0, 0, "helmet", 1);
+    // Una persona en zona roja sin regla de `person` no dispara ninguna
+    // alerta, pero el mensaje de frame debe publicarse de todas formas.
+    let frame = frame_with_detection(0, 0, "person", 1);
     let result = pipeline::process_frame(
         &frame,
         &homography,
@@ -778,7 +781,7 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
 
     assert!(
         result.evidence_events.is_empty(),
-        "helmet en zona roja no deberia disparar alertas"
+        "person en zona roja no deberia disparar alertas"
     );
 
     let mensaje: serde_json::Value =
@@ -801,9 +804,21 @@ fn frame_message_is_published_even_without_alerts_with_normalized_bbox_and_epp()
     // directo a una zona roja desde Safe escala a "critical" sin importar
     // si la entidad lleva casco. Es la regla de reglas::engine (no la FSM)
     // la que filtra por clase y decide no disparar ningun comando para
-    // "helmet"+"rojo".
+    // "person"+"rojo".
     assert_eq!(track["state"], "critical");
-    assert_eq!(track["epp"]["helmet"], true); // detection.bbox cae dentro de la zona roja de test
+    assert_eq!(track["epp"]["person"], true); // detection.bbox cae dentro de la zona roja de test
+    // ADR-16: una caja por entidad, con su clase y, la persona, su `ppe` con
+    // las cuatro prendas siempre (ninguna se vio: `unknown`).
+    assert_eq!(track["class"], "person");
+    assert_eq!(
+        track["ppe"],
+        serde_json::json!({
+            "helmet": "unknown",
+            "vest": "unknown",
+            "mask": "unknown",
+            "coat": "unknown"
+        })
+    );
 
     // bbox = [910,300,990,500] px sobre un frame de 1920x1080 ->
     // x_norm=910/1920, y_norm=300/1080, w_norm=80/1920, h_norm=200/1080.
@@ -867,7 +882,7 @@ fn frame_message_bbox_stays_finite_even_with_corrupt_zero_dimensions() {
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
-    let mut frame = frame_with_detection(0, 0, "helmet", 1);
+    let mut frame = frame_with_detection(0, 0, "person", 1);
     frame.frame_width = 0;
     frame.frame_height = 0;
 

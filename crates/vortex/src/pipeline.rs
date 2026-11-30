@@ -19,6 +19,7 @@ use crate::geometry::rtree::ZonesByCamera;
 use crate::geometry::rtree::{IndexedZone, ZoneIndex};
 use crate::geometry::sat::polygons_intersect;
 use crate::incidents::{Authorization, IncidentTracker};
+use crate::ppe::{self, GARMENTS, PpeStatus, Role};
 use crate::rules::engine::Command;
 
 /// Una entidad es un track de UNA camara: `(camera_id, track_id)`. Cada
@@ -238,6 +239,8 @@ struct TrackSnapshot {
     state: &'static str,
     class_name: String,
     in_zone: bool,
+    /// Solo las personas: el estado de cada prenda de `GARMENTS` (ADR-16).
+    ppe: Option<[PpeStatus; ppe::GARMENT_COUNT]>,
 }
 
 /// Construye la HUELLA de una entidad sobre el piso de planta.
@@ -330,6 +333,16 @@ fn normalized_bbox(detection: &Detection, frame: &Frame) -> [f64; 4] {
     ]
 }
 
+/// Entre las decisiones de las clases de una entidad, la que gana: la del
+/// comando mas grave. `decisions` viene en el orden fijo de ADR-16, asi que en
+/// un empate gana la primera.
+fn command_severity(command: Command) -> u8 {
+    match command {
+        Command::EmergencyStop => 2,
+        Command::Warning => 1,
+    }
+}
+
 /// Arma el mensaje `{"type":"frame", "ts", "camera_id", "tracks":[...]}` que
 /// se publica a PULSE en CADA frame procesado, tenga o no alertas: representa
 /// el estado completo de todas las entidades detectadas en ese frame, no solo
@@ -345,12 +358,23 @@ fn build_frame_message(frame: &Frame, tracks: &[TrackSnapshot]) -> String {
         .map(|t| {
             let mut epp = Map::new();
             epp.insert(t.class_name.clone(), Value::Bool(t.in_zone));
-            json!({
+            let mut track = json!({
                 "id": t.track_id,
                 "bbox": t.bbox_norm,
                 "state": t.state,
+                "class": t.class_name,
                 "epp": Value::Object(epp),
-            })
+            });
+            // Las cuatro claves siempre, una por fila de la tabla de prendas.
+            if let (Some(statuses), Some(object)) = (&t.ppe, track.as_object_mut()) {
+                let ppe: Map<String, Value> = GARMENTS
+                    .iter()
+                    .zip(statuses)
+                    .map(|(garment, status)| (garment.name.to_string(), json!(status.as_str())))
+                    .collect();
+                object.insert("ppe".to_string(), Value::Object(ppe));
+            }
+            track
         })
         .collect();
 
@@ -521,9 +545,21 @@ pub fn process_frame_with(
         }
     };
 
-    for detection in &frame.detections {
+    // Que es cada caja del cuadro: una persona con su EPP, una falta suelta,
+    // o una prenda que ya es de una persona y no es una entidad (ADR-16).
+    let roles = ppe::associate(&frame.detections);
+
+    for (detection, role) in frame.detections.iter().zip(&roles) {
+        let observed = match role {
+            Role::Person(observed) => Some(observed),
+            Role::Loose => None,
+            Role::Assigned | Role::Ignored => continue,
+            Role::Other => {
+                tracing::warn!(clase = %detection.class_name, "clase de deteccion desconocida, se ignora");
+                continue;
+            }
+        };
         let Some(class) = parse_entity_class(&detection.class_name) else {
-            tracing::warn!(clase = %detection.class_name, "clase de deteccion desconocida, se ignora");
             continue;
         };
 
@@ -563,6 +599,17 @@ pub fn process_frame_with(
         );
         release_orphaned_latch(entity, zones);
 
+        // El EPP de la persona: lo que dice este cuadro se anota, y lo que no
+        // dice se conserva `PPE_HOLD_MS` (las faltas no parpadean).
+        let statuses = observed.map(|observed| {
+            for (garment, status) in observed.iter().enumerate() {
+                if let Some(status) = status {
+                    entity.ppe.observe(garment, *status, frame.timestamp_ms);
+                }
+            }
+            entity.ppe.statuses(frame.timestamp_ms)
+        });
+
         let world_bbox = bounding_box_of(&polygon_world);
         let candidates = zones.nearby_zones(&world_bbox);
         let confirmed: Vec<&IndexedZone> = candidates
@@ -583,23 +630,56 @@ pub fn process_frame_with(
             state: risk_state_str(entity.state),
             class_name: detection.class_name.clone(),
             in_zone: active_zone.is_some(),
+            ppe: statuses,
         });
 
-        if let Some(hit) = active_zone
-            && let zone = &hit.zone
-            && let Some(decision) = rule_engine.evaluate_with_rule(entity, zone)
-            && let Some(opened) = incidents.on_authorized(Authorization {
-                track_id: entity.track_id,
-                zone_id: zone.id,
-                zone,
-                polygon: &hit.polygon,
-                camera_id: &frame.camera_id,
-                class: entity.class.as_str(),
-                rule: decision.rule,
-                command: command_to_str(decision.command),
-                timestamp_ms: frame.timestamp_ms,
+        let Some(hit) = active_zone else {
+            continue;
+        };
+        let zone = &hit.zone;
+
+        // Una persona se evalua con `person` y con la falta de cada prenda
+        // `missing`; una falta suelta, solo con su clase. Gana el comando mas
+        // grave y en empate el primero del orden fijo.
+        let classes = match &statuses {
+            Some(statuses) => ppe::evaluation_classes(statuses),
+            None => vec![entity.class],
+        };
+        let decisions: Vec<_> = classes
+            .into_iter()
+            .filter_map(|class| {
+                rule_engine
+                    .evaluate_class_with_rule(entity, class, zone)
+                    .map(|decision| (class, decision))
             })
-        {
+            .collect();
+        let Some(winner) = decisions.iter().reduce(|best, next| {
+            if command_severity(next.1.command) > command_severity(best.1.command) {
+                next
+            } else {
+                best
+            }
+        }) else {
+            continue;
+        };
+        let violations: Vec<&str> = decisions
+            .iter()
+            .filter(|(class, _)| ppe::is_violation(*class))
+            .map(|(class, _)| class.as_str())
+            .collect();
+
+        if let Some(opened) = incidents.on_authorized(Authorization {
+            track_id: entity.track_id,
+            zone_id: zone.id,
+            zone,
+            polygon: &hit.polygon,
+            camera_id: &frame.camera_id,
+            class: winner.0.as_str(),
+            rule: winner.1.rule,
+            command: command_to_str(winner.1.command),
+            timestamp_ms: frame.timestamp_ms,
+            violations: &violations,
+        }) {
             tracing::info!(
                 "[ALERTA] incidente {} abierto: track_id={} en zone={} -> accion={}",
                 opened.incident_id,
