@@ -511,6 +511,7 @@ pub async fn post_zone(State(state): State<AppState>, Json(body): Json<Value>) -
         return fixed_error(StatusCode::BAD_REQUEST, MSG_BAD_CAMERA);
     };
 
+    let _escritura = state.zones_write_lock.lock().await;
     let mut zones = match read_zones(&state) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -557,6 +558,7 @@ pub async fn put_zone(
     AxumPath(id): AxumPath<u32>,
     Json(body): Json<Value>,
 ) -> Response {
+    let _escritura = state.zones_write_lock.lock().await;
     let mut zones = match read_zones(&state) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -594,6 +596,7 @@ pub async fn put_view(
     AxumPath((id, camera_id)): AxumPath<(u32, String)>,
     Json(body): Json<Value>,
 ) -> Response {
+    let _escritura = state.zones_write_lock.lock().await;
     let mut zones = match read_zones(&state) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -634,6 +637,7 @@ pub async fn delete_view(
     State(state): State<AppState>,
     AxumPath((id, camera_id)): AxumPath<(u32, String)>,
 ) -> Response {
+    let _escritura = state.zones_write_lock.lock().await;
     let mut zones = match read_zones(&state) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),
@@ -662,6 +666,7 @@ pub async fn delete_view(
 }
 
 pub async fn delete_zone(State(state): State<AppState>, AxumPath(id): AxumPath<u32>) -> Response {
+    let _escritura = state.zones_write_lock.lock().await;
     let mut zones = match read_zones(&state) {
         Ok(z) => z,
         Err(err) => return error_response(StatusCode::INTERNAL_SERVER_ERROR, err),

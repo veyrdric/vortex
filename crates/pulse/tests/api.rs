@@ -2598,3 +2598,92 @@ async fn the_incident_zone_snapshot_is_converted_with_the_camera_of_the_incident
     assert!(alert["zone_snapshot"].is_null());
     assert_eq!(alert["zone"], "Compartida");
 }
+
+// Las escrituras de `zones.toml` leen, modifican y reescriben: sin exclusion,
+// dos pedidos simultaneos parten del mismo archivo y uno se pierde con 2xx en
+// los dos. Estos tests corren con hilos reales para que los pedidos se pisen.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_posts_do_not_lose_zones() {
+    const POSTS: usize = 40;
+    let rig = std::sync::Arc::new(zones_rig(VIEWS_ZONES).await);
+
+    let mut tasks = Vec::new();
+    for n in 0..POSTS {
+        let rig = rig.clone();
+        tasks.push(tokio::spawn(async move {
+            rig.post(
+                "/zones",
+                serde_json::json!({
+                    "name": format!("Zona {n}"),
+                    "risk": "green",
+                    "dwell_time_ms": 100,
+                    "camera_id": "cam_a",
+                    "polygon": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]],
+                }),
+            )
+            .await
+            .0
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.expect("tarea"), 201);
+    }
+
+    let on_disk = rig.file();
+    let zones = on_disk["zones"].as_array().expect("zones");
+    assert_eq!(zones.len(), 2 + POSTS, "ninguna zona se pierde");
+    let mut ids: Vec<i64> = zones
+        .iter()
+        .map(|z| z["id"].as_integer().expect("id"))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 2 + POSTS, "ningun id se repite");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_view_and_metadata_writes_both_survive() {
+    let rig = std::sync::Arc::new(zones_rig(VIEWS_ZONES).await);
+
+    for round in 0..20 {
+        // Cada vuelta parte de la zona 1 con una sola vista.
+        let (status, _) = rig.delete("/zones/1/views/cam_b").await;
+        assert!(status == 200 || status == 404);
+        let name = format!("Renombrada {round}");
+
+        let share = {
+            let rig = rig.clone();
+            tokio::spawn(async move {
+                rig.put(
+                    "/zones/1/views/cam_b",
+                    serde_json::json!({"polygon": [[8.0, 8.0], [16.0, 8.0], [16.0, 16.0]]}),
+                )
+                .await
+                .0
+            })
+        };
+        let rename = {
+            let rig = rig.clone();
+            let name = name.clone();
+            tokio::spawn(async move {
+                rig.put(
+                    "/zones/1",
+                    serde_json::json!({"name": name, "risk": "red", "dwell_time_ms": 500}),
+                )
+                .await
+                .0
+            })
+        };
+        assert_eq!(share.await.expect("tarea"), 201);
+        assert_eq!(rename.await.expect("tarea"), 200);
+
+        let zone = rig.file_zone(1);
+        assert_eq!(zone["name"].as_str(), Some(name.as_str()), "ronda {round}");
+        assert_eq!(
+            zone["views"].as_array().map(Vec::len),
+            Some(2),
+            "ronda {round}: la vista compartida sigue"
+        );
+    }
+}

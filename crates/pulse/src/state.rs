@@ -64,6 +64,13 @@ pub struct AppState {
     /// entrar en la API de zonas.
     pub calibrations: Arc<Vec<Calibration>>,
 
+    /// Exclusion de las escrituras de `zones.toml`: leer, modificar y
+    /// reescribir es una sola operacion. Sin ella, dos pedidos simultaneos
+    /// parten del mismo archivo y el segundo pisa al primero, con 2xx en los
+    /// dos. Los handlers de escritura toman este lock antes de leer y lo
+    /// sueltan despues de escribir.
+    pub zones_write_lock: Arc<tokio::sync::Mutex<()>>,
+
     /// Emisor de broadcast: cada evento recibido de VORTEX por ZeroMQ se
     /// publica aca: todo cliente WebSocket conectado a /ws se suscribe y
     /// recibe una copia.
@@ -135,6 +142,7 @@ impl AppState {
             rules_path,
             cameras_path,
             calibrations: Arc::new(calibrations),
+            zones_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             ws_tx,
             incidents: Arc::new(Mutex::new(VecDeque::with_capacity(INCIDENTS_MAX))),
             http_client: reqwest::Client::new(),
