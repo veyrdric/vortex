@@ -2,7 +2,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use common::clips::{CLIPS_DIR_ENV, DEFAULT_CLIPS_DIR};
-use pulse::cameras::load_homography;
+use pulse::cameras::load_homographies;
 use pulse::personnel::{self, DEFAULT_PERSONNEL_PATH, PERSONNEL_FILE_ENV};
 use pulse::state::AppState;
 use pulse::zmq_receiver;
@@ -59,9 +59,6 @@ fn http_addr_from_env() -> Result<HttpAddr, String> {
     }
 }
 
-/// Debe coincidir con `camera_id` en `config/cameras.toml`.
-const CAMERA_ID: &str = "cam_industrial_01";
-
 /// Direccion del servidor de control HTTP de `tools/vision-mock`.
 const MOCK_BASE_URL: &str = "http://localhost:3001";
 
@@ -110,10 +107,13 @@ async fn main() {
     let rules_path = config_dir.join("rules.toml");
     let cameras_path = config_dir.join("cameras.toml");
 
-    let homography = match load_homography(&cameras_path, CAMERA_ID) {
+    // Una homografia por camara de cameras.toml: cada vista de una zona se
+    // convierte con la de su camara. Si una falta o es singular, el error la
+    // nombra y PULSE no arranca.
+    let homographies = match load_homographies(&cameras_path) {
         Ok(h) => h,
         Err(err) => {
-            tracing::error!(error = %err, "no se pudo cargar la homografia de camaras.toml");
+            tracing::error!(error = %err, "no se pudieron cargar las homografias de camaras.toml");
             std::process::exit(1);
         }
     };
@@ -159,7 +159,7 @@ async fn main() {
         zones_path.clone(),
         rules_path,
         cameras_path.clone(),
-        homography,
+        homographies,
         MOCK_BASE_URL.to_string(),
     ) {
         Ok(state) => state

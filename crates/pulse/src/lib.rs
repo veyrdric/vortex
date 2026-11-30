@@ -65,6 +65,10 @@ pub fn build_router(state: AppState, allowed_origins: &[String]) -> Result<Route
             "/zones/:id",
             put(zones::put_zone).delete(zones::delete_zone),
         )
+        .route(
+            "/zones/:id/views/:camera_id",
+            put(zones::put_view).delete(zones::delete_view),
+        )
         .route("/rules", get(rules::get_rules))
         .route("/rules/:name", put(rules::put_rule))
         .route("/incidents", get(incidents::get_incidents))

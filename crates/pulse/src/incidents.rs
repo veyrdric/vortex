@@ -35,7 +35,10 @@ mod tests {
             PathBuf::from("/tmp/pulse_incidents_test_zones.toml"),
             PathBuf::from("/tmp/pulse_incidents_test_rules.toml"),
             std::path::PathBuf::from("config/cameras.toml"),
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![(
+                "cam_industrial_01".to_string(),
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            )],
             "http://localhost:3001".to_string(),
         )
         .expect("estado valido")

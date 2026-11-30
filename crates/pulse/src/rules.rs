@@ -279,7 +279,10 @@ mod tests {
             dir.join("zones.toml"),
             rules_path.clone(),
             dir.join("cameras.toml"),
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![(
+                "cam_industrial_01".to_string(),
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            )],
             "http://localhost:3001".to_string(),
         )
         .expect("estado valido");
@@ -324,7 +327,10 @@ mod tests {
             dir.join("zones.toml"),
             rules_path,
             dir.join("cameras.toml"),
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![(
+                "cam_industrial_01".to_string(),
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            )],
             "http://localhost:3001".to_string(),
         )
         .expect("estado valido");

@@ -15,6 +15,40 @@ use common::messages::{CloseReason, IncidentClosed};
 /// reiniciar el proceso.
 pub const INCIDENTS_MAX: usize = 500;
 
+/// La homografia de una camara, con su inversa ya calculada.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Calibration {
+    pub camera_id: String,
+    /// Pixel -> mundo (metros), calibrada en `config/cameras.toml`.
+    pub homography: Matrix3,
+    /// Mundo (metros) -> pixel, para exponerle al frontend las zonas en las
+    /// mismas coordenadas que ve esa camara.
+    pub homography_inv: Matrix3,
+}
+
+impl Calibration {
+    /// `Err` si la homografia es singular. El mensaje nombra la camara y nada
+    /// mas: PULSE no arranca con una calibracion que no se puede invertir.
+    pub fn new(camera_id: String, homography: Matrix3) -> Result<Self, String> {
+        let homography_inv = homography::invert(&homography).ok_or_else(|| {
+            format!("la homografia de la camara '{camera_id}' es singular (no invertible)")
+        })?;
+        Ok(Self {
+            camera_id,
+            homography,
+            homography_inv,
+        })
+    }
+}
+
+/// La calibracion de `camera_id`, si esta en la lista.
+pub fn calibration_for<'a>(
+    calibrations: &'a [Calibration],
+    camera_id: &str,
+) -> Option<&'a Calibration> {
+    calibrations.iter().find(|c| c.camera_id == camera_id)
+}
+
 /// Estado compartido entre todos los handlers HTTP y el receptor ZeroMQ.
 #[derive(Clone)]
 pub struct AppState {
@@ -24,11 +58,11 @@ pub struct AppState {
     /// y reglas, para que agregar una camara no obligue a reiniciar PULSE.
     pub cameras_path: PathBuf,
 
-    /// Homografia pixel -> mundo (metros), calibrada en `config/cameras.toml`.
-    pub homography: Matrix3,
-    /// Inversa precomputada: mundo (metros) -> pixel, para exponerle al
-    /// frontend las zonas en las mismas coordenadas que ve la camara.
-    pub homography_inv: Matrix3,
+    /// La calibracion de cada camara de `config/cameras.toml`, en el orden del
+    /// archivo (la primera es a donde va una zona escrita sin vistas). Se lee
+    /// al arrancar: una camara agregada despues necesita reiniciar PULSE para
+    /// entrar en la API de zonas.
+    pub calibrations: Arc<Vec<Calibration>>,
 
     /// Emisor de broadcast: cada evento recibido de VORTEX por ZeroMQ se
     /// publica aca: todo cliente WebSocket conectado a /ws se suscribe y
@@ -86,12 +120,13 @@ impl AppState {
         zones_path: PathBuf,
         rules_path: PathBuf,
         cameras_path: PathBuf,
-        homography: Matrix3,
+        homographies: Vec<(String, Matrix3)>,
         mock_base_url: String,
     ) -> Result<Self, String> {
-        let homography_inv = homography::invert(&homography).ok_or_else(|| {
-            "la homografia calibrada en config/cameras.toml es singular (no invertible)".to_string()
-        })?;
+        let calibrations = homographies
+            .into_iter()
+            .map(|(camera_id, homography)| Calibration::new(camera_id, homography))
+            .collect::<Result<Vec<_>, String>>()?;
 
         let (ws_tx, _rx) = broadcast::channel(256);
 
@@ -99,8 +134,7 @@ impl AppState {
             zones_path,
             rules_path,
             cameras_path,
-            homography,
-            homography_inv,
+            calibrations: Arc::new(calibrations),
             ws_tx,
             incidents: Arc::new(Mutex::new(VecDeque::with_capacity(INCIDENTS_MAX))),
             http_client: reqwest::Client::new(),
@@ -110,6 +144,18 @@ impl AppState {
             evidence_db_path: PathBuf::from(common::evidence_db::DB_PATH),
             attention_tx: None,
         })
+    }
+
+    /// La calibracion de `camera_id`; `None` si la camara no esta en
+    /// `cameras.toml` (tal como estaba al arrancar).
+    pub fn calibration(&self, camera_id: &str) -> Option<&Calibration> {
+        calibration_for(&self.calibrations, camera_id)
+    }
+
+    /// La primera camara de `cameras.toml`: a ella va una zona escrita con
+    /// `polygon` y sin `views` (ADR-15, decision 5).
+    pub fn first_camera_id(&self) -> Option<&str> {
+        self.calibrations.first().map(|c| c.camera_id.as_str())
     }
 
     /// Usa el padron de `path` en lugar de `data/personnel.toml`. Es un metodo
@@ -351,7 +397,10 @@ mod tests {
             PathBuf::from("/tmp/pulse_state_test_zones.toml"),
             PathBuf::from("/tmp/pulse_state_test_rules.toml"),
             PathBuf::from("config/cameras.toml"),
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![(
+                "cam_industrial_01".to_string(),
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            )],
             "http://localhost:3001".to_string(),
         )
         .expect("estado valido")

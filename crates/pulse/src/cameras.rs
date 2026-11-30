@@ -98,14 +98,38 @@ pub async fn get_cameras(State(state): State<AppState>) -> Response {
     }
 }
 
-pub fn load_homography(path: &Path, camera_id: &str) -> Result<Matrix3, String> {
+/// La homografia de cada camara de `cameras.toml`, en el orden del archivo.
+///
+/// Es todo o nada: una camara sin homografia, con una mal formada o con un
+/// `camera_id` repetido es un error que la nombra, porque PULSE no arranca
+/// con una calibracion que no puede usar. Sin ninguna camara tambien falla:
+/// no habria donde dibujar una zona.
+pub fn load_homographies(path: &Path) -> Result<Vec<(String, Matrix3)>, String> {
     let cameras = read_cameras_array(path)?;
+    if cameras.is_empty() {
+        return Err(format!(
+            "{} no declara ninguna camara ([[cameras]] con camera_id)",
+            path.display()
+        ));
+    }
 
-    let camara = cameras
-        .iter()
-        .find(|c| c.get("camera_id").and_then(|v| v.as_str()) == Some(camera_id))
-        .ok_or_else(|| format!("camara '{camera_id}' no encontrada en {}", path.display()))?;
+    let mut result: Vec<(String, Matrix3)> = Vec::with_capacity(cameras.len());
+    for camara in &cameras {
+        let camera_id = camara
+            .get("camera_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "camara sin 'camera_id' en el archivo de camaras".to_string())?;
+        if result.iter().any(|(id, _)| id == camera_id) {
+            return Err(format!(
+                "camara '{camera_id}' repetida en el archivo de camaras"
+            ));
+        }
+        result.push((camera_id.to_string(), parse_homography(camara, camera_id)?));
+    }
+    Ok(result)
+}
 
+fn parse_homography(camara: &toml::Value, camera_id: &str) -> Result<Matrix3, String> {
     let filas = camara
         .get("homography")
         .and_then(|v| v.as_array())
@@ -122,15 +146,20 @@ pub fn load_homography(path: &Path, camera_id: &str) -> Result<Matrix3, String> 
     for (i, fila) in filas.iter().enumerate() {
         let columnas = fila
             .as_array()
-            .ok_or_else(|| format!("fila {i} de la homografia invalida"))?;
+            .ok_or_else(|| format!("fila {i} de la homografia de '{camera_id}' invalida"))?;
         if columnas.len() != 3 {
-            return Err(format!("fila {i} de la homografia debe tener 3 columnas"));
+            return Err(format!(
+                "fila {i} de la homografia de '{camera_id}' debe tener 3 columnas"
+            ));
         }
         for (j, valor) in columnas.iter().enumerate() {
             matriz[i][j] = valor
                 .as_float()
                 .or_else(|| valor.as_integer().map(|n| n as f64))
-                .ok_or_else(|| format!("valor invalido en homografia[{i}][{j}]"))?;
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| {
+                    format!("valor invalido en homografia[{i}][{j}] de '{camera_id}'")
+                })?;
         }
     }
 
@@ -142,13 +171,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_identity_homography_from_real_config_cameras_toml() {
+    fn loads_the_homography_of_every_camera_of_the_real_config() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/cameras.toml");
 
-        let matriz =
-            load_homography(&path, "cam_industrial_01").expect("config/cameras.toml valido");
+        let homografias = load_homographies(&path).expect("config/cameras.toml valido");
 
-        assert_eq!(matriz, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        assert_eq!(
+            homografias.len(),
+            load_cameras(&path).expect("listado").len()
+        );
+        assert_eq!(homografias[0].0, "cam_industrial_01");
+        assert_eq!(
+            homografias[0].1,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+        );
     }
 
     #[test]
@@ -189,12 +225,52 @@ mod tests {
         assert!(camaras[0].stream_url.is_none());
     }
 
+    fn cameras_file(name: &str, contents: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("pulse_cameras_{name}_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("cameras.toml");
+        fs::write(&path, contents).expect("escribir config de test");
+        path
+    }
+
     #[test]
-    fn unknown_camera_id_returns_err() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/cameras.toml");
+    fn every_camera_keeps_its_own_homography_in_file_order() {
+        let path = cameras_file(
+            "dos",
+            "[[cameras]]\ncamera_id = \"cam_a\"\nhomography = [[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]\n\
+             [[cameras]]\ncamera_id = \"cam_b\"\nhomography = [[2.0,0.0,0.0],[0.0,2.0,0.0],[0.0,0.0,1.0]]\n",
+        );
 
-        let result = load_homography(&path, "camara_que_no_existe");
+        let homografias = load_homographies(&path).expect("dos camaras validas");
 
-        assert!(result.is_err());
+        assert_eq!(homografias.len(), 2);
+        assert_eq!(homografias[0].0, "cam_a");
+        assert_eq!(homografias[1].0, "cam_b");
+        assert_eq!(homografias[1].1[0][0], 2.0);
+    }
+
+    #[test]
+    fn a_camera_without_homography_is_an_error_that_names_it() {
+        let path = cameras_file("sin_h", "[[cameras]]\ncamera_id = \"cam_sin_h\"\n");
+
+        let err = load_homographies(&path).expect_err("sin homografia");
+
+        assert!(err.contains("cam_sin_h"), "{err}");
+    }
+
+    #[test]
+    fn a_duplicated_camera_and_an_empty_file_are_errors() {
+        let h = "homography = [[1.0,0.0,0.0],[0.0,1.0,0.0],[0.0,0.0,1.0]]\n";
+        let repetida = cameras_file(
+            "repetida",
+            &format!(
+                "[[cameras]]\ncamera_id = \"cam_a\"\n{h}[[cameras]]\ncamera_id = \"cam_a\"\n{h}"
+            ),
+        );
+        let err = load_homographies(&repetida).expect_err("repetida");
+        assert!(err.contains("cam_a"), "{err}");
+
+        let vacia = cameras_file("vacia", "cameras = []\n");
+        assert!(load_homographies(&vacia).is_err());
     }
 }

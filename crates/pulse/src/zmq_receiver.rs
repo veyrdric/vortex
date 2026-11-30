@@ -16,12 +16,11 @@
 
 use std::path::{Path, PathBuf};
 
-use common::homography::Matrix3;
 use common::messages::{CloseReason, EngineStarted, EvidenceEvent, IncidentClosed, IncidentOpened};
 use serde_json::{Value, json};
 use tokio::sync::broadcast;
 
-use crate::state::AppState;
+use crate::state::{AppState, Calibration, calibration_for};
 use crate::zones::{snapshot_a_json_pixeles, zone_name_by_id};
 
 /// Debe coincidir con `vortex::network::PULSE_PUSH_ADDR` (puerto 5558).
@@ -83,22 +82,40 @@ enum BufferAction {
 /// consume el front, con nombre y tipo fijos. `class`, `rule`, `camera_id` e
 /// `incident_id` se reenvian sin transformar; el front todavia no los
 /// muestra. Si la zona ya no esta en `zones.toml`, el nombre es `zona_<id>`.
-fn translate_opened(opened: &IncidentOpened, zones_path: &Path, homography_inv: &Matrix3) -> Value {
-    let zone_display_name = zone_name_by_id(zones_path, opened.zone_id)
-        .unwrap_or_else(|| format!("zona_{}", opened.zone_id));
+fn translate_opened(
+    opened: &IncidentOpened,
+    zones_path: &Path,
+    calibrations: &[Calibration],
+) -> Value {
+    let zone_display_name = zone_name_by_id(
+        zones_path,
+        calibrations.first().map(|c| c.camera_id.as_str()),
+        opened.zone_id,
+    )
+    .unwrap_or_else(|| format!("zona_{}", opened.zone_id));
 
-    // La zona del mensaje es la que evaluo el motor en ese cuadro; se pasa a
-    // pixeles con la homografia actual de PULSE, la misma de `GET /zones`.
-    // Si no se puede, el incidente se entrega igual, sin dibujo.
-    let zone_snapshot = match &opened.zone {
-        Some(zone) => match snapshot_a_json_pixeles(zone, homography_inv) {
-            Ok(json) => json,
-            Err(err) => {
-                tracing::warn!(incident_id = %opened.incident_id, %err, "no se pudo convertir la zona del incidente, va sin zone_snapshot");
-                Value::Null
+    // La zona del mensaje es la que evaluo el motor en ese cuadro, en los
+    // metros de la camara del incidente; se pasa a pixeles con la homografia
+    // de ESA camara, la misma con la que `GET /zones` dibuja su vista. Si no
+    // se puede, el incidente se entrega igual, sin dibujo.
+    let zone_snapshot = match (
+        &opened.zone,
+        calibration_for(calibrations, &opened.camera_id),
+    ) {
+        (Some(zone), Some(calibration)) => {
+            match snapshot_a_json_pixeles(zone, &calibration.homography_inv) {
+                Ok(json) => json,
+                Err(err) => {
+                    tracing::warn!(incident_id = %opened.incident_id, %err, "no se pudo convertir la zona del incidente, va sin zone_snapshot");
+                    Value::Null
+                }
             }
-        },
-        None => {
+        }
+        (Some(_), None) => {
+            tracing::warn!(incident_id = %opened.incident_id, camera_id = %opened.camera_id, "el incidente es de una camara que no esta en cameras.toml, va sin zone_snapshot");
+            Value::Null
+        }
+        (None, _) => {
             tracing::warn!(incident_id = %opened.incident_id, "el incident_opened no trae zone, va sin zone_snapshot");
             Value::Null
         }
@@ -137,10 +154,14 @@ fn translate_closed(closed: &IncidentClosed) -> Value {
 /// Solo las aperturas se agregan a `/incidents`: el ring buffer lista
 /// incidentes, y un cierre no es un incidente nuevo. El cierre marca su
 /// apertura, para que el historial sepa cuales terminaron.
-fn route_message(raw_json: &str, zones_path: &Path, homography_inv: &Matrix3) -> Option<Routed> {
+fn route_message(
+    raw_json: &str,
+    zones_path: &Path,
+    calibrations: &[Calibration],
+) -> Option<Routed> {
     match serde_json::from_str::<EvidenceEvent>(raw_json) {
         Ok(EvidenceEvent::IncidentOpened(opened)) => Some(Routed::Incident {
-            ws_message: translate_opened(&opened, zones_path, homography_inv),
+            ws_message: translate_opened(&opened, zones_path, calibrations),
             buffer: BufferAction::Store,
         }),
         Ok(EvidenceEvent::IncidentClosed(closed)) => Some(Routed::Incident {
@@ -193,7 +214,7 @@ pub fn handle_message(
     ws_tx: &broadcast::Sender<String>,
     state: &AppState,
 ) {
-    let Some(routed) = route_message(raw_json, zones_path, &state.homography_inv) else {
+    let Some(routed) = route_message(raw_json, zones_path, &state.calibrations) else {
         return;
     };
 
@@ -363,8 +384,19 @@ mod tests {
         }
     }
 
-    fn identity() -> Matrix3 {
-        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+    type Matrix3 = common::homography::Matrix3;
+
+    /// Una camara (`cam_industrial_01`, la de `opened`) cuya inversa es `inv`.
+    fn cameras_with_inverse(inv: Matrix3) -> Vec<Calibration> {
+        vec![Calibration {
+            camera_id: "cam_industrial_01".to_string(),
+            homography: inv,
+            homography_inv: inv,
+        }]
+    }
+
+    fn identity() -> Vec<Calibration> {
+        cameras_with_inverse([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
     }
 
     fn closed() -> IncidentClosed {
@@ -380,7 +412,10 @@ mod tests {
             PathBuf::from("/tmp/pulse_zmq_receiver_test_zones.toml"),
             PathBuf::from("/tmp/pulse_zmq_receiver_test_rules.toml"),
             PathBuf::from("config/cameras.toml"),
-            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            vec![(
+                "cam_industrial_01".to_string(),
+                [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            )],
             "http://localhost:3001".to_string(),
         )
         .expect("estado valido")
@@ -490,7 +525,8 @@ mod tests {
         // que el test falla si la conversion no se hace.
         let inv = [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]];
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
-        let (ws_message, _) = incident(route_message(&raw, &one_zone(), &inv));
+        let (ws_message, _) =
+            incident(route_message(&raw, &one_zone(), &cameras_with_inverse(inv)));
 
         assert_eq!(
             ws_message["zone_snapshot"],
@@ -538,7 +574,55 @@ mod tests {
         // Con esta matriz, w = x - 1: el vertice (1, 0) se proyecta al horizonte.
         let inv = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, -1.0]];
         let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
-        let (ws_message, buffer) = incident(route_message(&raw, &one_zone(), &inv));
+        let (ws_message, buffer) =
+            incident(route_message(&raw, &one_zone(), &cameras_with_inverse(inv)));
+
+        assert_eq!(ws_message["zone_snapshot"], Value::Null);
+        assert_eq!(ws_message["track_id"], 7);
+        assert_eq!(buffer, BufferAction::Store);
+    }
+
+    #[test]
+    fn the_snapshot_is_converted_with_the_homography_of_the_incident_camera() {
+        // Dos camaras con escalas distintas: usar siempre la primera daria el
+        // mismo poligono para las dos.
+        let cameras = vec![
+            Calibration {
+                camera_id: "cam_industrial_01".to_string(),
+                homography: identity()[0].homography,
+                homography_inv: [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+            Calibration {
+                camera_id: "cam_industrial_02".to_string(),
+                homography: identity()[0].homography,
+                homography_inv: [[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 1.0]],
+            },
+        ];
+        let mut en_la_segunda = opened(1);
+        en_la_segunda.camera_id = "cam_industrial_02".to_string();
+
+        let (primera, _) = incident(route_message(
+            &serialized(EvidenceEvent::IncidentOpened(opened(1))),
+            &one_zone(),
+            &cameras,
+        ));
+        let (segunda, _) = incident(route_message(
+            &serialized(EvidenceEvent::IncidentOpened(en_la_segunda)),
+            &one_zone(),
+            &cameras,
+        ));
+
+        assert_eq!(primera["zone_snapshot"]["polygon"][1], json!([2.0, 0.0]));
+        assert_eq!(segunda["zone_snapshot"]["polygon"][1], json!([10.0, 0.0]));
+    }
+
+    #[test]
+    fn an_incident_of_an_unknown_camera_gets_a_null_snapshot_and_keeps_the_alert() {
+        let mut desconocida = opened(1);
+        desconocida.camera_id = "cam_que_no_existe".to_string();
+        let raw = serialized(EvidenceEvent::IncidentOpened(desconocida));
+
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone(), &identity()));
 
         assert_eq!(ws_message["zone_snapshot"], Value::Null);
         assert_eq!(ws_message["track_id"], 7);

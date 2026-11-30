@@ -22,8 +22,12 @@ fn unique_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-fn identity() -> common::homography::Matrix3 {
-    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+/// La homografia de la unica camara del fixture (`cam_fixture_01`): identidad.
+fn identity() -> Vec<(String, common::homography::Matrix3)> {
+    vec![(
+        "cam_fixture_01".to_string(),
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+    )]
 }
 
 fn write_fixture_configs(dir: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
@@ -133,7 +137,12 @@ async fn get_zones_returns_valid_json_with_pixel_coordinates() {
     assert_eq!(zones[0]["name"], "Zona Test");
     assert_eq!(zones[0]["risk"], "red");
     // Con homografia identidad, el poligono en pixeles es igual al de metros.
-    assert_eq!(zones[0]["polygon"][2], serde_json::json!([2.0, 2.0]));
+    // El fixture esta escrito con `polygon`: sale como vista de la primera camara.
+    assert_eq!(zones[0]["views"][0]["camera_id"], "cam_fixture_01");
+    assert_eq!(
+        zones[0]["views"][0]["polygon"][2],
+        serde_json::json!([2.0, 2.0])
+    );
 }
 
 /// El dashboard arma su lista de camaras con esto. Si el endpoint no
@@ -796,7 +805,10 @@ async fn zone_snapshot_rig() -> (std::net::SocketAddr, AppState) {
         zones,
         rules,
         cameras,
-        [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]],
+        vec![(
+            "cam_fixture_01".to_string(),
+            [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]],
+        )],
         "http://localhost:3001".to_string(),
     )
     .expect("estado valido");
@@ -829,6 +841,7 @@ async fn incidents_and_the_alert_carry_the_zone_snapshot_equal_to_get_zones() {
 
     let mut opened = incident_opened("0192f0c4-7a3b-7c2d-9e1f-0123456789ab", 1_700_000_000_000);
     opened.zone_id = 1;
+    opened.camera_id = "cam_fixture_01".to_string();
     opened.zone = Some(ZoneSnapshot {
         name: "Zona Test".to_string(),
         risk: common::config::RiskLevel::Red,
@@ -837,7 +850,7 @@ async fn incidents_and_the_alert_carry_the_zone_snapshot_equal_to_get_zones() {
     deliver(&state, &EvidenceEvent::IncidentOpened(opened));
 
     let (_, zones) = get_json(format!("http://{addr}/zones")).await;
-    let live = &zones[0];
+    let live = &zones[0]["views"][0];
     let (status, incidents) = get_json(format!("http://{addr}/incidents")).await;
     assert_eq!(status, 200);
     let in_incidents = &incidents["incidents"][0]["zone_snapshot"];
@@ -846,8 +859,8 @@ async fn incidents_and_the_alert_carry_the_zone_snapshot_equal_to_get_zones() {
         .expect("el alert llega al WebSocket");
 
     for snapshot in [in_incidents, &alert["zone_snapshot"]] {
-        assert_eq!(snapshot["name"], live["name"]);
-        assert_eq!(snapshot["risk"], live["risk"]);
+        assert_eq!(snapshot["name"], zones[0]["name"]);
+        assert_eq!(snapshot["risk"], zones[0]["risk"]);
         assert_eq!(snapshot["polygon"], live["polygon"]);
         assert_eq!(sorted_keys(snapshot), vec!["name", "polygon", "risk"]);
     }
@@ -2057,4 +2070,531 @@ async fn pulse_never_creates_the_database_or_its_directory() {
     assert!(!db_path.with_extension("db-wal").exists());
     assert!(!db_path.with_extension("db-shm").exists());
     assert!(!dir.join("datos").exists(), "ni el directorio");
+}
+
+// --- Zonas por camara (VORTEX-90, ADR-15) ----------------------------------
+
+/// Dos camaras con homografias DISTINTAS (potencias de dos, para que las
+/// cuentas den exactas): en `cam_a` un metro son 2 pixeles, en `cam_b` son 4.
+/// Un test que convierta con la camara equivocada ve la diferencia.
+const TWO_CAMERAS: &str = r#"
+    [[cameras]]
+    camera_id = "cam_a"
+    homography = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [0.0, 0.0, 1.0]]
+
+    [[cameras]]
+    camera_id = "cam_b"
+    homography = [[0.25, 0.0, 0.0], [0.0, 0.25, 0.0], [0.0, 0.0, 1.0]]
+"#;
+
+/// La zona 1 solo en `cam_a`, y la zona 2 compartida (`cam_a` y `cam_b`).
+const VIEWS_ZONES: &str = r#"
+    [[zones]]
+    id = 1
+    name = "Solo A"
+    risk = "red"
+    dwell_time_ms = 500
+    [[zones.views]]
+    camera_id = "cam_a"
+    polygon = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+
+    [[zones]]
+    id = 2
+    name = "Compartida"
+    risk = "yellow"
+    dwell_time_ms = 800
+    [[zones.views]]
+    camera_id = "cam_a"
+    polygon = [[1.0, 1.0], [3.0, 1.0], [3.0, 3.0]]
+    [[zones.views]]
+    camera_id = "cam_b"
+    polygon = [[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]]
+"#;
+
+struct ZonesRig {
+    addr: std::net::SocketAddr,
+    zones_path: PathBuf,
+    state: AppState,
+}
+
+/// PULSE con `TWO_CAMERAS`, las homografias leidas del archivo como en
+/// `main`, y `zones_toml` como `zones.toml`. Todo en un directorio propio:
+/// nunca el `config/` del repo.
+async fn zones_rig(zones_toml: &str) -> ZonesRig {
+    let dir = unique_test_dir("pulse_zone_views");
+    let (zones_path, rules_path, cameras_path) = write_fixture_configs(&dir);
+    std::fs::write(&zones_path, zones_toml).expect("escribir zones.toml");
+    std::fs::write(&cameras_path, TWO_CAMERAS).expect("escribir cameras.toml");
+    let homographies = pulse::cameras::load_homographies(&cameras_path).expect("camaras validas");
+    let state = AppState::new(
+        zones_path.clone(),
+        rules_path,
+        cameras_path,
+        homographies,
+        "http://localhost:3001".to_string(),
+    )
+    .expect("estado valido");
+    let app = pulse::build_router(state.clone(), &[pulse::DEFAULT_ALLOWED_ORIGIN.to_string()])
+        .expect("router valido en test");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("puerto efimero");
+    let addr = listener.local_addr().expect("direccion local");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    ZonesRig {
+        addr,
+        zones_path,
+        state,
+    }
+}
+
+impl ZonesRig {
+    async fn call(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (u16, serde_json::Value) {
+        let mut request =
+            reqwest::Client::new().request(method, format!("http://{}{path}", self.addr));
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let response = request.send().await.expect("request exitoso");
+        let status = response.status().as_u16();
+        let text = response.text().await.expect("cuerpo");
+        (
+            status,
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    async fn get(&self, path: &str) -> (u16, serde_json::Value) {
+        self.call(reqwest::Method::GET, path, None).await
+    }
+
+    async fn put(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        self.call(reqwest::Method::PUT, path, Some(body)).await
+    }
+
+    async fn post(&self, path: &str, body: serde_json::Value) -> (u16, serde_json::Value) {
+        self.call(reqwest::Method::POST, path, Some(body)).await
+    }
+
+    async fn delete(&self, path: &str) -> (u16, serde_json::Value) {
+        self.call(reqwest::Method::DELETE, path, None).await
+    }
+
+    /// `zones.toml` tal como esta en disco, ya parseado.
+    fn file(&self) -> toml::Value {
+        let text = std::fs::read_to_string(&self.zones_path).expect("leer zones.toml");
+        text.parse().expect("el archivo escrito es TOML valido")
+    }
+
+    fn file_zone(&self, id: i64) -> toml::Value {
+        self.file()["zones"]
+            .as_array()
+            .expect("zones")
+            .iter()
+            .find(|z| z["id"].as_integer() == Some(id))
+            .cloned()
+            .expect("zona en el archivo")
+    }
+}
+
+fn view_of<'a>(zone: &'a serde_json::Value, camera_id: &str) -> &'a serde_json::Value {
+    zone["views"]
+        .as_array()
+        .expect("views")
+        .iter()
+        .find(|v| v["camera_id"] == camera_id)
+        .expect("la zona tiene esa vista")
+}
+
+#[tokio::test]
+async fn get_zones_returns_each_view_in_the_pixels_of_its_own_camera() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+
+    let (status, zones) = rig.get("/zones").await;
+
+    assert_eq!(status, 200);
+    let shared = zones
+        .as_array()
+        .expect("array")
+        .iter()
+        .find(|z| z["id"] == 2)
+        .expect("zona 2");
+    assert_eq!(
+        sorted_keys(shared),
+        vec!["dwell_time_ms", "id", "name", "risk", "views"]
+    );
+    assert_eq!(shared["dwell_time_ms"], 800);
+    assert_eq!(
+        sorted_keys(&shared["views"][0]),
+        vec!["camera_id", "polygon"]
+    );
+    // cam_a: x2; cam_b: x4. Con la homografia de la primera para las dos,
+    // `cam_b` saldria como [10.0, 10.0].
+    assert_eq!(
+        view_of(shared, "cam_a")["polygon"][2],
+        serde_json::json!([6.0, 6.0])
+    );
+    assert_eq!(
+        view_of(shared, "cam_b")["polygon"][1],
+        serde_json::json!([24.0, 20.0])
+    );
+}
+
+#[tokio::test]
+async fn get_zones_filters_by_camera_and_keeps_every_view_of_the_zones_it_returns() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+
+    let (_, only_b) = rig.get("/zones?camera_id=cam_b").await;
+    let (_, in_a) = rig.get("/zones?camera_id=cam_a").await;
+
+    let only_b = only_b.as_array().expect("array");
+    assert_eq!(only_b.len(), 1, "la zona 1 no tiene vista en cam_b");
+    assert_eq!(only_b[0]["id"], 2);
+    assert_eq!(
+        only_b[0]["views"].as_array().map(Vec::len),
+        Some(2),
+        "con todas sus vistas, para saber que es compartida"
+    );
+    assert_eq!(in_a.as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn get_zones_of_an_unknown_camera_is_a_404_with_a_fixed_body() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+
+    let (status, body) = rig.get("/zones?camera_id=CAMARA_MARCA").await;
+    let (_, otra) = rig.get("/zones?camera_id=OTRA_MARCA").await;
+    let (vacia, _) = rig.get("/zones?camera_id=").await;
+
+    assert_eq!(status, 404);
+    assert!(!body.to_string().contains("CAMARA_MARCA"), "{body}");
+    assert_eq!(body, otra, "el cuerpo es fijo, no cambia con el valor");
+    assert_eq!(vacia, 404);
+}
+
+#[tokio::test]
+async fn post_creates_a_zone_with_one_view_converted_with_the_camera_it_was_drawn_in() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+
+    let (status, zone) = rig
+        .post(
+            "/zones",
+            serde_json::json!({
+                "name": "Nueva", "risk": "green", "dwell_time_ms": 700,
+                "camera_id": "cam_b",
+                "polygon": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]],
+            }),
+        )
+        .await;
+
+    assert_eq!(status, 201);
+    assert_eq!(zone["id"], 3);
+    assert_eq!(zone["views"].as_array().map(Vec::len), Some(1));
+    assert_eq!(zone["views"][0]["camera_id"], "cam_b");
+    assert_eq!(
+        zone["views"][0]["polygon"][1],
+        serde_json::json!([4.0, 0.0])
+    );
+    // En disco queda en metros de cam_b: 4 pixeles son 1 metro.
+    let on_disk = rig.file_zone(3);
+    assert_eq!(on_disk["views"][0]["camera_id"].as_str(), Some("cam_b"));
+    assert_eq!(on_disk["views"][0]["polygon"][1][0].as_float(), Some(1.0));
+}
+
+#[tokio::test]
+async fn post_without_a_camera_or_with_an_unknown_one_is_a_400_with_a_fixed_body() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+    let base = |camera: serde_json::Value| {
+        let mut body = serde_json::json!({
+            "name": "Z", "risk": "red", "dwell_time_ms": 500,
+            "polygon": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]],
+        });
+        if !camera.is_null() {
+            body["camera_id"] = camera;
+        }
+        body
+    };
+
+    let (sin_camara, cuerpo_sin) = rig.post("/zones", base(serde_json::Value::Null)).await;
+    let (inexistente, cuerpo_inex) = rig
+        .post("/zones", base(serde_json::json!("CAMARA_MARCA")))
+        .await;
+    let (no_texto, _) = rig.post("/zones", base(serde_json::json!(7))).await;
+
+    assert_eq!((sin_camara, inexistente, no_texto), (400, 400, 400));
+    assert_eq!(cuerpo_sin, cuerpo_inex, "mismo cuerpo, no repite el valor");
+    assert!(!cuerpo_inex.to_string().contains("CAMARA_MARCA"));
+    assert_eq!(
+        rig.file()["zones"].as_array().map(Vec::len),
+        Some(2),
+        "no se creo nada"
+    );
+}
+
+#[tokio::test]
+async fn put_zone_changes_only_the_metadata_and_rejects_a_drawing() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+    let before = rig.file_zone(2);
+
+    let (status, zone) = rig
+        .put(
+            "/zones/2",
+            serde_json::json!({"name": "Renombrada", "risk": "red", "dwell_time_ms": 900}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(zone["name"], "Renombrada");
+    assert_eq!(zone["dwell_time_ms"], 900);
+    assert_eq!(zone["views"].as_array().map(Vec::len), Some(2));
+    let after = rig.file_zone(2);
+    assert_eq!(after["views"], before["views"], "los dibujos no cambian");
+    assert_eq!(after["name"].as_str(), Some("Renombrada"));
+
+    for drawing in [
+        serde_json::json!({"polygon": [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]}),
+        serde_json::json!({"views": []}),
+    ] {
+        let mut body = serde_json::json!({"name": "X", "risk": "green", "dwell_time_ms": 100});
+        body.as_object_mut()
+            .expect("objeto")
+            .extend(drawing.as_object().expect("objeto").clone());
+        let (status, _) = rig.put("/zones/2", body).await;
+        assert_eq!(status, 400);
+    }
+    assert_eq!(rig.file_zone(2)["name"].as_str(), Some("Renombrada"));
+}
+
+#[tokio::test]
+async fn putting_a_view_of_another_camera_shares_the_zone() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+
+    let (status, zone) = rig
+        .put(
+            "/zones/1/views/cam_b",
+            serde_json::json!({"polygon": [[8.0, 8.0], [16.0, 8.0], [16.0, 16.0]]}),
+        )
+        .await;
+
+    assert_eq!(status, 201, "la vista es nueva");
+    assert_eq!(zone["views"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        view_of(&zone, "cam_b")["polygon"][1],
+        serde_json::json!([16.0, 8.0])
+    );
+    let on_disk = rig.file_zone(1);
+    let views = on_disk["views"].as_array().expect("views");
+    assert_eq!(views.len(), 2);
+    // 16 pixeles de cam_b son 4 metros.
+    assert_eq!(views[1]["polygon"][1][0].as_float(), Some(4.0));
+    let (_, shared) = rig.get("/zones?camera_id=cam_b").await;
+    assert_eq!(shared.as_array().map(Vec::len), Some(2));
+}
+
+#[tokio::test]
+async fn putting_an_existing_view_redraws_that_camera_and_leaves_the_others() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+    let other_view_before = rig.file_zone(2)["views"][1].clone();
+
+    let (status, zone) = rig
+        .put(
+            "/zones/2/views/cam_a",
+            serde_json::json!({"polygon": [[0.0, 0.0], [20.0, 0.0], [20.0, 20.0]]}),
+        )
+        .await;
+
+    assert_eq!(status, 200, "la vista ya existia");
+    assert_eq!(zone["views"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        view_of(&zone, "cam_a")["polygon"][1],
+        serde_json::json!([20.0, 0.0])
+    );
+    let on_disk = rig.file_zone(2);
+    assert_eq!(on_disk["views"][0]["polygon"][1][0].as_float(), Some(10.0));
+    assert_eq!(on_disk["views"][1], other_view_before, "cam_b no se toco");
+}
+
+#[tokio::test]
+async fn a_view_put_with_a_bad_camera_zone_or_polygon_is_rejected_and_writes_nothing() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+    let before = std::fs::read_to_string(&rig.zones_path).expect("leer");
+    let triangle = serde_json::json!({"polygon": [[0.0, 0.0], [4.0, 0.0], [4.0, 4.0]]});
+
+    let (camara, cuerpo_camara) = rig
+        .put("/zones/1/views/CAMARA_MARCA", triangle.clone())
+        .await;
+    let (zona, cuerpo_zona) = rig.put("/zones/99/views/cam_b", triangle.clone()).await;
+    let (pocos, _) = rig
+        .put(
+            "/zones/1/views/cam_b",
+            serde_json::json!({"polygon": [[0.0, 0.0], [1.0, 1.0]]}),
+        )
+        .await;
+    let many: Vec<serde_json::Value> = (0..21).map(|i| serde_json::json!([i, i])).collect();
+    let (muchos, _) = rig
+        .put(
+            "/zones/1/views/cam_b",
+            serde_json::json!({ "polygon": many }),
+        )
+        .await;
+    let (sin_poligono, _) = rig.put("/zones/1/views/cam_b", serde_json::json!({})).await;
+
+    assert_eq!(
+        (camara, zona, pocos, muchos, sin_poligono),
+        (404, 404, 400, 400, 400)
+    );
+    assert!(!cuerpo_camara.to_string().contains("CAMARA_MARCA"));
+    assert_ne!(cuerpo_camara, cuerpo_zona);
+    assert_eq!(
+        std::fs::read_to_string(&rig.zones_path).expect("leer"),
+        before
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_view_stops_sharing_and_the_last_view_is_a_409() {
+    let rig = zones_rig(VIEWS_ZONES).await;
+
+    let (status, zone) = rig.delete("/zones/2/views/cam_b").await;
+    assert_eq!(status, 200);
+    assert_eq!(zone["views"].as_array().map(Vec::len), Some(1));
+    assert_eq!(zone["views"][0]["camera_id"], "cam_a");
+    assert_eq!(rig.file_zone(2)["views"].as_array().map(Vec::len), Some(1));
+    let (_, only_b) = rig.get("/zones?camera_id=cam_b").await;
+    assert_eq!(only_b.as_array().map(Vec::len), Some(0));
+
+    let (ultima, cuerpo) = rig.delete("/zones/2/views/cam_a").await;
+    assert_eq!(ultima, 409);
+    assert!(cuerpo["error"].is_string());
+    assert_eq!(
+        rig.file_zone(2)["views"].as_array().map(Vec::len),
+        Some(1),
+        "la zona sigue con su vista"
+    );
+
+    let (sin_vista, _) = rig.delete("/zones/1/views/cam_b").await;
+    let (sin_zona, _) = rig.delete("/zones/99/views/cam_a").await;
+    assert_eq!((sin_vista, sin_zona), (404, 404));
+
+    // Para quitar la ultima vista se borra la zona.
+    let (borrada, _) = rig.delete("/zones/2").await;
+    assert_eq!(borrada, 204);
+}
+
+#[tokio::test]
+async fn a_file_from_before_adr_15_is_served_in_the_first_camera_and_keeps_every_zone_when_written()
+{
+    let rig = zones_rig(
+        r#"
+        [[zones]]
+        id = 1
+        name = "Vieja uno"
+        risk = "red"
+        dwell_time_ms = 500
+        polygon = [[0.0, 0.0], [2.0, 0.0], [2.0, 2.0], [0.0, 2.0]]
+
+        [[zones]]
+        id = 2
+        name = "Vieja dos"
+        risk = "green"
+        dwell_time_ms = 600
+        polygon = [[1.0, 1.0], [3.0, 1.0], [3.0, 3.0]]
+
+        [[zones]]
+        id = 3
+        name = "Nueva"
+        risk = "yellow"
+        dwell_time_ms = 700
+        [[zones.views]]
+        camera_id = "cam_b"
+        polygon = [[1.0, 1.0], [2.0, 1.0], [2.0, 2.0]]
+    "#,
+    )
+    .await;
+
+    let (_, zones) = rig.get("/zones").await;
+    let zones = zones.as_array().expect("array");
+    assert_eq!(zones.len(), 3);
+    assert_eq!(
+        zones[0]["views"][0]["camera_id"], "cam_a",
+        "la primera de cameras.toml"
+    );
+    assert_eq!(
+        zones[0]["views"][0]["polygon"][2],
+        serde_json::json!([4.0, 4.0])
+    );
+    assert_eq!(zones[2]["views"][0]["camera_id"], "cam_b");
+
+    // Cualquier escritura reescribe todo el archivo.
+    let (status, _) = rig
+        .put(
+            "/zones/3",
+            serde_json::json!({"name": "Nueva", "risk": "red", "dwell_time_ms": 700}),
+        )
+        .await;
+    assert_eq!(status, 200);
+
+    let file = rig.file();
+    let written = file["zones"].as_array().expect("zones");
+    assert_eq!(written.len(), 3, "no se perdio ninguna");
+    for zone in written {
+        assert!(zone.get("polygon").is_none(), "sin polygon arriba: {zone}");
+        assert!(zone["views"].as_array().is_some_and(|v| !v.is_empty()));
+    }
+    assert_eq!(written[0]["views"][0]["camera_id"].as_str(), Some("cam_a"));
+    assert_eq!(
+        written[1]["views"][0]["polygon"][2][0].as_float(),
+        Some(3.0)
+    );
+}
+
+#[tokio::test]
+async fn the_incident_zone_snapshot_is_converted_with_the_camera_of_the_incident() {
+    use common::messages::{EvidenceEvent, ZoneSnapshot};
+    let rig = zones_rig(VIEWS_ZONES).await;
+    let mut rx = rig.state.ws_tx.subscribe();
+    let snapshot = || ZoneSnapshot {
+        name: "Compartida".to_string(),
+        risk: common::config::RiskLevel::Yellow,
+        polygon: vec![(1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+    };
+
+    for (camera_id, incident_id) in [("cam_a", "inc-en-a"), ("cam_b", "inc-en-b")] {
+        let mut opened = incident_opened(incident_id, 1_700_000_000_000);
+        opened.zone_id = 2;
+        opened.camera_id = camera_id.to_string();
+        opened.zone = Some(snapshot());
+        deliver(&rig.state, &EvidenceEvent::IncidentOpened(opened));
+    }
+
+    let mut by_camera = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let alert = next_message(&mut rx, std::time::Duration::from_secs(2))
+            .await
+            .expect("el alert llega");
+        by_camera.insert(
+            alert["camera_id"].as_str().expect("camera_id").to_string(),
+            alert["zone_snapshot"]["polygon"][0].clone(),
+        );
+    }
+    assert_eq!(by_camera["cam_a"], serde_json::json!([2.0, 0.0]));
+    assert_eq!(by_camera["cam_b"], serde_json::json!([4.0, 0.0]));
+
+    // Una camara que no esta en cameras.toml: el alert sale igual, sin dibujo.
+    let mut unknown = incident_opened("inc-en-x", 1_700_000_000_000);
+    unknown.zone_id = 2;
+    unknown.camera_id = "cam_x".to_string();
+    unknown.zone = Some(snapshot());
+    deliver(&rig.state, &EvidenceEvent::IncidentOpened(unknown));
+    let alert = next_message(&mut rx, std::time::Duration::from_secs(2))
+        .await
+        .expect("el alert llega");
+    assert!(alert["zone_snapshot"].is_null());
+    assert_eq!(alert["zone"], "Compartida");
 }
