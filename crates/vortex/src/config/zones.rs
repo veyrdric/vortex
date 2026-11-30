@@ -45,6 +45,33 @@ pub fn load_zones_from_file(path: &Path, camera_ids: &[String]) -> Result<Vec<Ri
     load_zones_from_toml_str(&contents, camera_ids)
 }
 
+/// Lo que la carga acepta pero el operador deberia corregir. Se separa de
+/// `tracing` para que sea un dato que los tests pueden comparar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ZoneWarning {
+    /// Zona con `polygon` y sin `views`: se cargo como una vista en `camera_id`.
+    LegacyPolygon { zone_id: u32, camera_id: String },
+    /// Vista de una camara que no esta en `cameras.toml`: no se evalua.
+    UnknownCamera { zone_id: u32, camera_id: String },
+}
+
+impl ZoneWarning {
+    fn log(&self) {
+        match self {
+            ZoneWarning::LegacyPolygon { zone_id, camera_id } => tracing::warn!(
+                zona = zone_id,
+                camara = %camera_id,
+                "zona escrita con 'polygon' y sin 'views': se carga como una vista en la primera camara de cameras.toml"
+            ),
+            ZoneWarning::UnknownCamera { zone_id, camera_id } => tracing::warn!(
+                zona = zone_id,
+                camara = %camera_id,
+                "vista de una camara que no esta en cameras.toml: se carga pero no se evalua"
+            ),
+        }
+    }
+}
+
 /// Carga las zonas de riesgo desde un string TOML ya leido (util para tests).
 ///
 /// Los errores dicen QUE esta mal, nunca citan el contenido del archivo.
@@ -52,6 +79,17 @@ pub fn load_zones_from_toml_str(
     toml_str: &str,
     camera_ids: &[String],
 ) -> Result<Vec<RiskZone>, String> {
+    let (zones, warnings) = parse_zones(toml_str, camera_ids)?;
+    for warning in &warnings {
+        warning.log();
+    }
+    Ok(zones)
+}
+
+fn parse_zones(
+    toml_str: &str,
+    camera_ids: &[String],
+) -> Result<(Vec<RiskZone>, Vec<ZoneWarning>), String> {
     let value =
         toml::Value::from_str(toml_str).map_err(|e| format!("TOML invalido: {}", e.message()))?;
 
@@ -63,19 +101,25 @@ pub fn load_zones_from_toml_str(
     // el archivo real —vacio—. Ausente => lista vacia; presente pero con el
     // tipo equivocado => si es un error de config.
     let Some(raw) = value.get("zones") else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let raw_zones = raw.as_array().ok_or_else(|| {
         "config de zonas invalida: 'zones' debe ser un array de tablas [[zones]]".to_string()
     })?;
 
-    raw_zones
+    let mut warnings = Vec::new();
+    let zones = raw_zones
         .iter()
-        .map(|zone| parse_zone(zone, camera_ids))
-        .collect()
+        .map(|zone| parse_zone(zone, camera_ids, &mut warnings))
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok((zones, warnings))
 }
 
-fn parse_zone(value: &toml::Value, camera_ids: &[String]) -> Result<RiskZone, String> {
+fn parse_zone(
+    value: &toml::Value,
+    camera_ids: &[String],
+    warnings: &mut Vec<ZoneWarning>,
+) -> Result<RiskZone, String> {
     let id = value
         .get("id")
         .and_then(|v| v.as_integer())
@@ -99,7 +143,7 @@ fn parse_zone(value: &toml::Value, camera_ids: &[String]) -> Result<RiskZone, St
         .ok_or_else(|| "zona invalida: falta 'dwell_time_ms'".to_string())?
         as u64;
 
-    let views = parse_views(value, id, camera_ids)?;
+    let views = parse_views(value, id, camera_ids, warnings)?;
 
     Ok(RiskZone {
         id,
@@ -116,6 +160,7 @@ fn parse_views(
     value: &toml::Value,
     zone_id: u32,
     camera_ids: &[String],
+    warnings: &mut Vec<ZoneWarning>,
 ) -> Result<Vec<ZoneView>, String> {
     let legacy_polygon = value.get("polygon");
     let raw_views = value.get("views");
@@ -137,11 +182,10 @@ fn parse_views(
                     "zona {zone_id} invalida: 'polygon' sin 'views' necesita al menos una camara en cameras.toml"
                 )
             })?;
-            tracing::warn!(
-                zona = zone_id,
-                camara = %first,
-                "zona escrita con 'polygon' y sin 'views': se carga como una vista en la primera camara de cameras.toml"
-            );
+            warnings.push(ZoneWarning::LegacyPolygon {
+                zone_id,
+                camera_id: first.clone(),
+            });
             vec![ZoneView {
                 camera_id: first.clone(),
                 polygon: parse_polygon(polygon)?,
@@ -171,11 +215,10 @@ fn parse_views(
             ));
         }
         if !camera_ids.contains(&view.camera_id) {
-            tracing::warn!(
-                zona = zone_id,
-                camara = %view.camera_id,
-                "vista de una camara que no esta en cameras.toml: se carga pero no se evalua"
-            );
+            warnings.push(ZoneWarning::UnknownCamera {
+                zone_id,
+                camera_id: view.camera_id.clone(),
+            });
         }
     }
 
@@ -295,16 +338,21 @@ mod tests {
 
     #[test]
     fn a_legacy_zone_warns_once_naming_its_id() {
-        // `tracing_test` no esta en el proyecto: se captura con un subscriber
-        // propio que acumula los mensajes de nivel WARN.
-        let logs = capture_warnings(|| {
-            load_zones_from_toml_str(LEGACY_ZONES_TOML, &cameras()).expect("TOML valido");
-        });
+        let (_, warnings) = parse_zones(LEGACY_ZONES_TOML, &cameras()).expect("TOML valido");
 
-        let legacy: Vec<&String> = logs.iter().filter(|l| l.contains("polygon")).collect();
-        assert_eq!(legacy.len(), 2, "un warn por zona: {logs:?}");
-        assert!(legacy[0].contains("zona=1"), "{legacy:?}");
-        assert!(legacy[1].contains("zona=2"), "{legacy:?}");
+        assert_eq!(
+            warnings,
+            vec![
+                ZoneWarning::LegacyPolygon {
+                    zone_id: 1,
+                    camera_id: "cam_a".to_string()
+                },
+                ZoneWarning::LegacyPolygon {
+                    zone_id: 2,
+                    camera_id: "cam_a".to_string()
+                },
+            ]
+        );
     }
 
     #[test]
@@ -336,16 +384,15 @@ mod tests {
             camera_id = "cam_borrada"
             polygon = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
         "#;
-        let mut zones = Vec::new();
-        let logs = capture_warnings(|| {
-            zones = load_zones_from_toml_str(toml, &cameras()).expect("no invalida el archivo");
-        });
+        let (zones, warnings) = parse_zones(toml, &cameras()).expect("no invalida el archivo");
 
         assert_eq!(zones[0].views[0].camera_id, "cam_borrada");
-        assert!(
-            logs.iter()
-                .any(|l| l.contains("no esta en cameras.toml") && l.contains("zona=4")),
-            "{logs:?}"
+        assert_eq!(
+            warnings,
+            vec![ZoneWarning::UnknownCamera {
+                zone_id: 4,
+                camera_id: "cam_borrada".to_string()
+            }]
         );
     }
 
@@ -525,37 +572,5 @@ mod tests {
         assert!(load_camera_ids(&path).is_err());
         assert!(load_camera_ids(&dir.join("no_existe.toml")).is_err());
         std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// Corre `f` y devuelve los eventos WARN que emitio, como texto con sus
-    /// campos (`zona=1 ...`).
-    fn capture_warnings(f: impl FnOnce()) -> Vec<String> {
-        use std::sync::{Arc, Mutex};
-        use tracing::field::{Field, Visit};
-        use tracing::{Event, Level, Subscriber};
-        use tracing_subscriber::layer::{Context, Layer};
-        use tracing_subscriber::prelude::*;
-
-        struct Collect(Arc<Mutex<Vec<String>>>);
-        struct Text(String);
-        impl Visit for Text {
-            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-                self.0.push_str(&format!("{}={:?} ", field.name(), value));
-            }
-        }
-        impl<S: Subscriber> Layer<S> for Collect {
-            fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
-                if *event.metadata().level() == Level::WARN {
-                    let mut text = Text(String::new());
-                    event.record(&mut text);
-                    self.0.lock().expect("lock").push(text.0);
-                }
-            }
-        }
-
-        let logs = Arc::new(Mutex::new(Vec::new()));
-        let subscriber = tracing_subscriber::registry().with(Collect(Arc::clone(&logs)));
-        tracing::subscriber::with_default(subscriber, f);
-        logs.lock().expect("lock").clone()
     }
 }

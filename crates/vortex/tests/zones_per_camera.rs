@@ -367,6 +367,56 @@ fn frames_of_a_do_not_touch_cam_b_when_a_clock_is_10_s_behind() {
     frames_of_a_leave_cam_b_untouched(-10_000);
 }
 
+/// Lo mismo para una entidad de B que todavia NO esta enclavada: es la que
+/// `mark_absent` puede devolver a `Safe` (el enclavamiento es terminal y no
+/// cambia), asi que es la que delata un barrido de ausencia que mira otra camara.
+fn frames_of_a_do_not_mark_cam_b_absent(skew_ms: i64) {
+    let mut motor = Motor::new();
+    let b_start = 100_000u64;
+    let mut index = 0;
+    // Hasta que la entidad de B salga de Safe, sin llegar a EmergencyStop.
+    let before = loop {
+        motor.step(&frame(
+            B,
+            index,
+            b_start + index * 33,
+            &[(1, IN_ZONE_2_AS_SEEN_BY_B)],
+        ));
+        index += 1;
+        let state = motor.state(B, 1).expect("la entidad existe");
+        if !matches!(state, RiskState::Safe) {
+            break state;
+        }
+        assert!(index < 60, "la entidad nunca salio de Safe");
+    };
+    assert!(
+        !matches!(before, RiskState::EmergencyStop { .. }),
+        "precondicion: la entidad de B no esta enclavada, estado={before:?}"
+    );
+    let b_last_ms = b_start + (index - 1) * 33;
+
+    let a_start = (b_last_ms as i64 + skew_ms) as u64;
+    for i in 0..10u64 {
+        motor.step(&frame(A, i, a_start + 100 + i * 100, &[]));
+    }
+
+    assert_eq!(
+        motor.state(B, 1),
+        Some(before),
+        "A no puede marcar ausente a una entidad de B (desfase {skew_ms})"
+    );
+}
+
+#[test]
+fn frames_of_a_do_not_mark_cam_b_absent_with_aligned_clocks() {
+    frames_of_a_do_not_mark_cam_b_absent(0);
+}
+
+#[test]
+fn frames_of_a_do_not_mark_cam_b_absent_when_a_clock_is_10_s_ahead() {
+    frames_of_a_do_not_mark_cam_b_absent(10_000);
+}
+
 #[test]
 fn b_still_cleans_and_closes_its_own_entities_with_its_own_clock() {
     // El contrapeso: lo que A no puede hacer, B si lo hace con SU reloj.
