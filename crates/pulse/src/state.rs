@@ -299,6 +299,7 @@ impl AppState {
                 incident_id: incident_id.to_string(),
                 timestamp_ms,
                 reason,
+                violations: Vec::new(),
             };
             mark_closed(opened, &closed);
             closes.push(closed);
@@ -338,6 +339,12 @@ fn mark_closed(opened: &mut Map<String, Value>, closed: &IncidentClosed) {
         json!(closed.timestamp_ms),
     );
     opened.insert("close_reason".to_string(), json!(closed.reason));
+    // El cierre trae todas las faltas vistas durante el incidente, y la
+    // apertura solo las del primer cuadro. Un cierre sin faltas (los que
+    // decide PULSE al ver `engine_started`) deja las de la apertura.
+    if !closed.violations.is_empty() {
+        opened.insert("violations".to_string(), json!(closed.violations));
+    }
 }
 
 #[cfg(test)]
@@ -373,6 +380,7 @@ mod tests {
             incident_id: incident_id.to_string(),
             timestamp_ms: 1_234_569_890,
             reason: CloseReason::LeftZone,
+            violations: Vec::new(),
         }
     }
 
@@ -446,11 +454,13 @@ mod tests {
                     incident_id: "viejo".to_string(),
                     timestamp_ms: 1_234_600_000,
                     reason: CloseReason::EngineRestarted,
+                    violations: Vec::new(),
                 },
                 IncidentClosed {
                     incident_id: "nuevo".to_string(),
                     timestamp_ms: 1_234_600_000,
                     reason: CloseReason::EngineRestarted,
+                    violations: Vec::new(),
                 },
             ],
             "de la apertura mas vieja a la mas nueva, sin la que ya estaba cerrada"

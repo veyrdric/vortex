@@ -548,6 +548,7 @@ fn close_orphans(
             incident_id: incident_id.clone(),
             timestamp_ms: started.timestamp_ms,
             reason: CloseReason::EngineRestarted,
+            violations: Vec::new(),
         });
         let result = serde_json::to_string(&closed)
             .context("no se pudo serializar el cierre")
@@ -894,6 +895,92 @@ mod tests {
                 Some("left_zone".to_string())
             )]
         );
+    }
+
+    #[test]
+    fn violations_are_an_event_and_stay_in_the_signed_line() {
+        // ADR-16: la apertura y el cierre traen `violations`. Se clasifican
+        // como eventos (no como mensajes mal formados) y la linea firmada
+        // conserva el campo, cubierto por la firma.
+        const OPENED_WITH: &str = r#"{"type":"incident_opened","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","track_id":7,"zone_id":1,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000,"violations":["no_helmet","no_vest"]}"#;
+        const CLOSED_WITH: &str = r#"{"type":"incident_closed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","timestamp_ms":1700000002000,"reason":"left_zone","violations":["no_helmet","no_vest","no_mask"]}"#;
+
+        let opened: Value = serde_json::from_str(OPENED_WITH).expect("JSON");
+        match classify(&opened) {
+            Signed::Event(EvidenceEvent::IncidentOpened(o)) => {
+                assert_eq!(o.violations, vec!["no_helmet", "no_vest"]);
+            }
+            _ => panic!("la apertura con violations tiene que ser un evento"),
+        }
+        let closed: Value = serde_json::from_str(CLOSED_WITH).expect("JSON");
+        assert!(matches!(
+            classify(&closed),
+            Signed::Event(EvidenceEvent::IncidentClosed(_))
+        ));
+
+        let log_path = fresh_log_path("con_violations.jsonl");
+        let (db, db_path) = fresh_db("con_violations.db");
+        let secret = b"clave-de-test";
+        for raw in [OPENED_WITH, CLOSED_WITH] {
+            process_event(
+                raw,
+                &log_path,
+                secret,
+                Some(&db),
+                &UnknownTypeWarnings::new(),
+                &mut ClipQueue::new(),
+            )
+            .expect("mensaje valido");
+        }
+
+        let lines = written_lines(&log_path);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(
+            lines[0]["violations"],
+            serde_json::json!(["no_helmet", "no_vest"])
+        );
+        assert_eq!(
+            lines[1]["violations"],
+            serde_json::json!(["no_helmet", "no_vest", "no_mask"])
+        );
+        for line in &lines {
+            assert!(blackbox::integrity::verify_entry(line, secret).expect("linea bien formada"));
+        }
+        assert_eq!(db_rows(&db_path).len(), 1, "la base guarda el incidente");
+
+        // La firma cubre el campo: si alguien lo cambia, la linea no verifica.
+        let mut tampered = lines[0].clone();
+        tampered["violations"] = serde_json::json!(["no_vest"]);
+        assert!(
+            !blackbox::integrity::verify_entry(&tampered, secret).expect("linea bien formada"),
+            "cambiar violations rompe la firma"
+        );
+    }
+
+    #[test]
+    fn a_line_from_before_violations_still_parses_and_verifies() {
+        // `OPENED` y `CLOSED` son el formato de antes de VORTEX-91.
+        for raw in [OPENED, CLOSED] {
+            let message: Value = serde_json::from_str(raw).expect("JSON");
+            assert!(matches!(classify(&message), Signed::Event(_)), "{raw}");
+        }
+        let log_path = fresh_log_path("sin_violations.jsonl");
+        let secret = b"clave-de-test";
+        for raw in [OPENED, CLOSED] {
+            process_event(
+                raw,
+                &log_path,
+                secret,
+                None,
+                &UnknownTypeWarnings::new(),
+                &mut ClipQueue::new(),
+            )
+            .expect("mensaje valido");
+        }
+        for line in written_lines(&log_path) {
+            assert!(line.get("violations").is_none());
+            assert!(blackbox::integrity::verify_entry(&line, secret).expect("linea bien formada"));
+        }
     }
 
     #[test]

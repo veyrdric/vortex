@@ -515,6 +515,7 @@ mod tests {
             command: "emergency_stop".to_string(),
             timestamp_ms: 1_700_000_000_000,
             zone: None,
+            violations: Vec::new(),
         }
     }
 
@@ -523,6 +524,7 @@ mod tests {
             incident_id: id.to_string(),
             timestamp_ms,
             reason,
+            violations: Vec::new(),
         }
     }
 
@@ -597,6 +599,7 @@ mod tests {
             command: "warning".to_string(),
             timestamp_ms: 1_793_888_662_151,
             zone: None,
+            violations: Vec::new(),
         };
 
         assert_eq!(
