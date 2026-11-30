@@ -161,12 +161,23 @@ fn owner_of(garment_box: &[f64; 4], people: &[usize], detections: &[Detection]) 
     best.map(|(person, _, _)| person)
 }
 
+/// `true` si dos cajas miran el mismo objeto: su interseccion sobre la union
+/// llega a `PPE_MIN_OVERLAP`. Una mascarilla de la cara de A y un `no_mask`
+/// grande de B se tocan, pero no son lo mismo.
+fn same_object(a: &Detection, b: &Detection) -> bool {
+    let inter = intersection_area(&a.bbox, &b.bbox);
+    let union = area(&a.bbox) + area(&b.bbox) - inter;
+    union > 0.0 && inter / union >= PPE_MIN_OVERLAP
+}
+
 /// Asocia las cajas de prenda de un cuadro con sus personas y devuelve un
 /// `Role` por deteccion, en el mismo orden que `detections`.
 ///
 /// Si a una persona se le asignan una caja positiva y una negativa de la
-/// misma prenda, gana la de mayor confianza; con la misma confianza gana la
-/// negativa, que es el lado seguro.
+/// misma prenda sobre el mismo objeto (se superponen al menos `PPE_MIN_OVERLAP`
+/// de la union), gana la de mayor confianza; con la misma confianza gana la
+/// negativa, que es el lado seguro. Si no son el mismo objeto, no compiten y
+/// la falta gana.
 pub fn associate(detections: &[Detection]) -> Vec<Role> {
     let people: Vec<usize> = detections
         .iter()
@@ -190,8 +201,9 @@ pub fn associate(detections: &[Detection]) -> Vec<Role> {
         })
         .collect();
 
-    // Mejor caja asignada por (persona, prenda): confianza y si es negativa.
-    let mut best: std::collections::HashMap<(usize, usize), (f32, bool)> =
+    // Cajas asignadas por (persona, prenda): indice de la deteccion y si es
+    // negativa.
+    let mut assigned: std::collections::HashMap<(usize, usize), Vec<(usize, bool)>> =
         std::collections::HashMap::new();
 
     for (index, detection) in detections.iter().enumerate() {
@@ -203,23 +215,32 @@ pub fn associate(detections: &[Detection]) -> Vec<Role> {
         match owner_of(&detection.bbox, &people, detections) {
             Some(person) => {
                 roles[index] = Role::Assigned;
-                let candidate = (detection.confidence, negative);
-                best.entry((person, garment))
-                    .and_modify(|current| {
-                        if candidate.0 > current.0 || (candidate.0 == current.0 && candidate.1) {
-                            *current = candidate;
-                        }
-                    })
-                    .or_insert(candidate);
+                assigned
+                    .entry((person, garment))
+                    .or_default()
+                    .push((index, negative));
             }
             None if negative => roles[index] = Role::Loose,
             None => roles[index] = Role::Ignored,
         }
     }
 
-    for ((person, garment), (_, negative)) in best {
+    for ((person, garment), boxes) in assigned {
+        // Una falta sigue en pie salvo que una caja positiva *del mismo
+        // objeto* la gane. Una positiva que cayo en esta persona por el
+        // desempate de caja chica pero mira otra cara no compite: la falta
+        // deducida entra sola (ADR-16, decision 3 y enmienda).
+        let missing = boxes.iter().any(|&(negative_index, negative)| {
+            negative
+                && !boxes.iter().any(|&(positive_index, other_negative)| {
+                    !other_negative
+                        && same_object(&detections[positive_index], &detections[negative_index])
+                        && detections[positive_index].confidence
+                            > detections[negative_index].confidence
+                })
+        });
         if let Role::Person(observed) = &mut roles[person] {
-            observed[garment] = Some(if negative {
+            observed[garment] = Some(if missing {
                 PpeStatus::Missing
             } else {
                 PpeStatus::Present
@@ -579,5 +600,38 @@ mod tests {
         assert!(!is_violation(EntityClass::Person));
         assert!(violation_rank("no_helmet") < violation_rank("no_coat"));
         assert_eq!(violation_rank("person"), GARMENT_COUNT);
+    }
+
+    #[test]
+    fn a_positive_of_another_person_does_not_cancel_the_assigned_missing() {
+        // A adelante (caja grande) con mask en su cara; B detras (caja mas
+        // chica) con no_mask de la caja de B. La cara de A cae entera en B.
+        let a = [100.0, 300.0, 300.0, 800.0];
+        let b = [120.0, 250.0, 280.0, 560.0];
+        let face_a = [150.0, 300.0, 250.0, 380.0];
+        let roles = associate(&[
+            det(1, "person", 0.9, a),
+            det(2, "person", 0.9, b),
+            det(3, "mask", 0.95, face_a),
+            det(4, "no_mask", 0.90, b),
+        ]);
+        assert_eq!(roles[2], Role::Assigned);
+        assert_eq!(roles[3], Role::Assigned);
+        assert_eq!(observed(&roles[1])[MASK], Some(PpeStatus::Missing));
+    }
+
+    #[test]
+    fn a_helmet_on_another_head_does_not_cancel_a_no_helmet() {
+        let a = [100.0, 300.0, 300.0, 800.0];
+        let b = [120.0, 250.0, 280.0, 560.0];
+        let head_a = [150.0, 300.0, 250.0, 380.0];
+        let head_b = [160.0, 250.0, 240.0, 320.0];
+        let roles = associate(&[
+            det(1, "person", 0.9, a),
+            det(2, "person", 0.9, b),
+            det(3, "helmet", 0.95, head_b),
+            det(4, "no_helmet", 0.80, head_a),
+        ]);
+        assert_eq!(observed(&roles[1])[HELMET], Some(PpeStatus::Missing));
     }
 }
