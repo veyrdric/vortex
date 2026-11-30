@@ -39,6 +39,11 @@
 //! cargo run -p vision-mock -- compliant
 //! cargo run -p vision-mock -- flickering
 //! cargo run -p vision-mock -- stress
+//!
+//! # Dos camaras a la vez: cada mock con su camera_id y sus puertos
+//! cargo run -p vision-mock -- intruder --camera-id cam_industrial_01
+//! cargo run -p vision-mock -- intruder --camera-id cam_industrial_02 \
+//!     --zmq-port 5563 --http-port 3002
 //! ```
 //!
 //! ## Zona de riesgo simulada (en píxeles para frame 1920x1080)
@@ -63,20 +68,117 @@ use common::detection::{Detection, Frame};
 
 // ─── CONSTANTES ──────────────────────────────────────────────────────────────
 
-/// Dirección donde el mock bindea. VORTEX debe conectarse a esta misma dirección.
-/// Nota: tcp:// es más portable que ipc:// entre terminales distintas.
-const SOCKET_ADDR: &str = "tcp://*:5557";
+/// Puerto donde el mock bindea por defecto. VORTEX debe conectarse a esa
+/// misma dirección. Nota: tcp:// es más portable que ipc:// entre terminales
+/// distintas.
+const DEFAULT_ZMQ_PORT: u16 = 5557;
 
-/// Dirección que VORTEX usa para conectarse (espejo de SOCKET_ADDR)
-const VORTEX_CONNECT_ADDR: &str = "tcp://localhost:5557";
-
-/// Dirección donde escucha el servidor HTTP de control de escenarios.
-const HTTP_ADDR: &str = "0.0.0.0:3001";
+/// Puerto por defecto del servidor HTTP de control de escenarios.
+const DEFAULT_HTTP_PORT: u16 = 3001;
 
 const FPS: u64 = 30;
 const FRAME_WIDTH: u32 = 1920;
 const FRAME_HEIGHT: u32 = 1080;
-const CAMERA_ID: &str = "cam_industrial_01";
+const DEFAULT_CAMERA_ID: &str = "cam_industrial_01";
+
+// ─── CONFIGURACION (argumentos y variables de entorno) ───────────────────────
+
+/// Cámara y puertos de ESTE proceso. Para correr dos mocks a la vez (dos
+/// cámaras) cada uno necesita su `camera_id` y sus dos puertos: el de ZeroMQ
+/// y el del servidor HTTP de control.
+///
+/// Cada valor se elige con un argumento o con una variable de entorno; el
+/// argumento gana. El escenario inicial sigue siendo el primer argumento
+/// posicional.
+///
+/// | Argumento             | Variable                 | Por defecto         |
+/// |-----------------------|--------------------------|---------------------|
+/// | `--camera-id <id>`    | `VISION_MOCK_CAMERA_ID`  | `cam_industrial_01` |
+/// | `--zmq-port <puerto>` | `VISION_MOCK_ZMQ_PORT`   | `5557`              |
+/// | `--http-port <puerto>`| `VISION_MOCK_HTTP_PORT`  | `3001`              |
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MockConfig {
+    scenario: Option<String>,
+    camera_id: String,
+    zmq_port: u16,
+    http_port: u16,
+}
+
+impl MockConfig {
+    /// `args` sin el nombre del programa; `env` consulta una variable.
+    fn parse(args: &[String], env: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let mut scenario = None;
+        let mut camera_id = None;
+        let mut zmq_port = None;
+        let mut http_port = None;
+
+        let mut iter = args.iter();
+        while let Some(arg) = iter.next() {
+            let mut value_of = |flag: &str| {
+                iter.next()
+                    .cloned()
+                    .ok_or_else(|| format!("{flag} necesita un valor"))
+            };
+            match arg.as_str() {
+                "--camera-id" => camera_id = Some(value_of("--camera-id")?),
+                "--zmq-port" => zmq_port = Some(value_of("--zmq-port")?),
+                "--http-port" => http_port = Some(value_of("--http-port")?),
+                flag if flag.starts_with("--") => {
+                    return Err(format!("argumento desconocido: {flag}"));
+                }
+                other if scenario.is_none() => scenario = Some(other.to_string()),
+                other => return Err(format!("argumento de mas: {other}")),
+            }
+        }
+
+        let camera_id = camera_id
+            .or_else(|| env("VISION_MOCK_CAMERA_ID"))
+            .unwrap_or_else(|| DEFAULT_CAMERA_ID.to_string());
+        if camera_id.trim().is_empty() {
+            return Err("el camera_id no puede estar vacio".to_string());
+        }
+
+        Ok(Self {
+            scenario,
+            camera_id,
+            zmq_port: parse_port(
+                "--zmq-port",
+                zmq_port.or_else(|| env("VISION_MOCK_ZMQ_PORT")),
+                DEFAULT_ZMQ_PORT,
+            )?,
+            http_port: parse_port(
+                "--http-port",
+                http_port.or_else(|| env("VISION_MOCK_HTTP_PORT")),
+                DEFAULT_HTTP_PORT,
+            )?,
+        })
+    }
+
+    /// Dirección donde el mock bindea el socket PUSH.
+    fn socket_addr(&self) -> String {
+        format!("tcp://*:{}", self.zmq_port)
+    }
+
+    /// Dirección a la que se conecta VORTEX (espejo de `socket_addr`).
+    fn vortex_connect_addr(&self) -> String {
+        format!("tcp://localhost:{}", self.zmq_port)
+    }
+
+    fn http_addr(&self) -> String {
+        format!("0.0.0.0:{}", self.http_port)
+    }
+}
+
+fn parse_port(name: &str, raw: Option<String>, default: u16) -> Result<u16, String> {
+    match raw {
+        None => Ok(default),
+        Some(text) => text
+            .parse::<u16>()
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| format!("{name}: el puerto debe ser un numero entre 1 y 65535")),
+    }
+}
 
 // Coordenadas de la zona de riesgo simulada en PÍXELES (antes de homografía)
 // Debe coincidir con la zona definida en config/zones.toml
@@ -343,11 +445,16 @@ fn tiny_noise() -> f32 {
 
 /// Construye y envía un Frame por ZeroMQ.
 /// Retorna false si el envío falla.
-fn enviar_frame(socket: &zmq::Socket, frame_id: u64, detections: Vec<Detection>) -> bool {
+fn enviar_frame(
+    socket: &zmq::Socket,
+    camera_id: &str,
+    frame_id: u64,
+    detections: Vec<Detection>,
+) -> bool {
     let frame = Frame {
         frame_id,
         timestamp_ms: timestamp_ms(),
-        camera_id: CAMERA_ID.to_string(),
+        camera_id: camera_id.to_string(),
         frame_width: FRAME_WIDTH,
         frame_height: FRAME_HEIGHT,
         detections,
@@ -368,7 +475,7 @@ fn detection_in_zone(d: &Detection) -> bool {
     (ZONE_X_MIN..=ZONE_X_MAX).contains(&cx) && (ZONE_Y_MIN..=ZONE_Y_MAX).contains(&py)
 }
 
-fn imprimir_banner(scenario_inicial: Scenario) {
+fn imprimir_banner(scenario_inicial: Scenario, config: &MockConfig) {
     println!("\n\x1b[1;36m╔══════════════════════════════════════════════╗\x1b[0m");
     println!("\x1b[1;36m║     VISION MOCK  —  Simulador de Pipeline    ║\x1b[0m");
     println!("\x1b[1;36m╚══════════════════════════════════════════════╝\x1b[0m");
@@ -376,14 +483,21 @@ fn imprimir_banner(scenario_inicial: Scenario) {
         "  Escenario inicial : \x1b[1;33m{}\x1b[0m",
         scenario_inicial.as_str()
     );
-    println!("  Socket ZeroMQ     : \x1b[1;33m{}\x1b[0m", SOCKET_ADDR);
+    println!(
+        "  Camara            : \x1b[1;33m{}\x1b[0m",
+        config.camera_id
+    );
+    println!(
+        "  Socket ZeroMQ     : \x1b[1;33m{}\x1b[0m",
+        config.socket_addr()
+    );
     println!(
         "  VORTEX en         : \x1b[1;33m{}\x1b[0m",
-        VORTEX_CONNECT_ADDR
+        config.vortex_connect_addr()
     );
     println!(
         "  Control HTTP      : \x1b[1;33mhttp://{}\x1b[0m",
-        HTTP_ADDR
+        config.http_addr()
     );
     println!("  FPS               : \x1b[1;33m{}\x1b[0m", FPS);
     println!();
@@ -430,7 +544,7 @@ fn print_status(frame_id: u64, activo: Scenario, detections: &[Detection]) {
 /// proposito (usa `thread::sleep` para el pacing de FPS): este es un hilo OS
 /// dedicado, no el hot path de decision de VORTEX, asi que no aplica la
 /// regla de "siempre tokio::time" del motor de produccion.
-fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>) {
+fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>, config: MockConfig) {
     let ctx = zmq::Context::new();
     let socket = match ctx.socket(zmq::PUSH) {
         Ok(socket) => socket,
@@ -445,13 +559,14 @@ fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>) {
     // High-water mark: si no hay receptor, bufferear hasta 1000 mensajes
     socket.set_sndhwm(1000).ok();
 
-    if let Err(err) = socket.bind(SOCKET_ADDR) {
+    let socket_addr = config.socket_addr();
+    if let Err(err) = socket.bind(&socket_addr) {
         eprintln!(
             "\x1b[1;31m✗ Error al bindear en {}: {}\x1b[0m",
-            SOCKET_ADDR, err
+            socket_addr, err
         );
         eprintln!("  Posible causa: otro proceso ya está usando ese puerto.");
-        eprintln!("  Intentá: lsof -i :5557");
+        eprintln!("  Intentá: lsof -i :{}", config.zmq_port);
         std::process::exit(1);
     }
 
@@ -465,7 +580,7 @@ fn run_zmq_loop(shared_scenario: Arc<RwLock<Scenario>>) {
         let detections = sim.tick(activo);
 
         if activo != Scenario::Stopped {
-            let sent = enviar_frame(&socket, frame_id, detections.clone());
+            let sent = enviar_frame(&socket, &config.camera_id, frame_id, detections.clone());
             if !sent && !missing_receiver_warned {
                 println!(
                     "\n  \x1b[1;33m⚠ Ningún receptor conectado aún (normal si VORTEX no está corriendo)\x1b[0m"
@@ -528,8 +643,18 @@ async fn stop_scenario(State(state): State<AppState>) -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() {
-    let args: Vec<String> = std::env::args().collect();
-    let scenario_inicial = match args.get(1) {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let config = match MockConfig::parse(&args, |name| std::env::var(name).ok()) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("\x1b[1;31m✗ {err}\x1b[0m");
+            eprintln!(
+                "  Uso: vision-mock [escenario] [--camera-id <id>] [--zmq-port <p>] [--http-port <p>]"
+            );
+            std::process::exit(2);
+        }
+    };
+    let scenario_inicial = match config.scenario.as_deref() {
         Some(arg) => Scenario::from_str_opt(arg).unwrap_or_else(|| {
             eprintln!(
                 "\x1b[1;33m⚠ Escenario desconocido: '{}', arrancando en 'intruder'\x1b[0m",
@@ -542,13 +667,14 @@ async fn main() {
 
     let shared_scenario = Arc::new(RwLock::new(scenario_inicial));
 
-    imprimir_banner(scenario_inicial);
+    imprimir_banner(scenario_inicial, &config);
 
     // El socket ZeroMQ es sincronico/bloqueante (bindings en C sobre libzmq)
     // y corre para siempre: vive en su propio hilo OS, no en el executor de
     // Tokio (que queda libre para el servidor HTTP).
     let zmq_scenario = Arc::clone(&shared_scenario);
-    thread::spawn(move || run_zmq_loop(zmq_scenario));
+    let zmq_config = config.clone();
+    thread::spawn(move || run_zmq_loop(zmq_scenario, zmq_config));
 
     let app_state = AppState {
         scenario: shared_scenario,
@@ -558,12 +684,13 @@ async fn main() {
         .route("/scenario/stop", post(stop_scenario))
         .with_state(app_state);
 
-    let listener = match tokio::net::TcpListener::bind(HTTP_ADDR).await {
+    let http_addr = config.http_addr();
+    let listener = match tokio::net::TcpListener::bind(&http_addr).await {
         Ok(listener) => listener,
         Err(err) => {
             eprintln!(
                 "\x1b[1;31m✗ No se pudo bindear el servidor HTTP en {}: {}\x1b[0m",
-                HTTP_ADDR, err
+                http_addr, err
             );
             std::process::exit(1);
         }
@@ -580,6 +707,80 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn args(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn config_defaults_match_the_single_camera_setup() {
+        let config = MockConfig::parse(&[], no_env).expect("config");
+
+        assert_eq!(config.camera_id, "cam_industrial_01");
+        assert_eq!(config.socket_addr(), "tcp://*:5557");
+        assert_eq!(config.vortex_connect_addr(), "tcp://localhost:5557");
+        assert_eq!(config.http_addr(), "0.0.0.0:3001");
+        assert_eq!(config.scenario, None);
+    }
+
+    #[test]
+    fn config_reads_camera_and_ports_from_arguments() {
+        let config = MockConfig::parse(
+            &args(&[
+                "compliant",
+                "--camera-id",
+                "cam_industrial_02",
+                "--zmq-port",
+                "5563",
+                "--http-port",
+                "3002",
+            ]),
+            no_env,
+        )
+        .expect("config");
+
+        assert_eq!(config.scenario.as_deref(), Some("compliant"));
+        assert_eq!(config.camera_id, "cam_industrial_02");
+        assert_eq!(config.zmq_port, 5563);
+        assert_eq!(config.http_port, 3002);
+    }
+
+    #[test]
+    fn config_reads_the_environment_and_arguments_win() {
+        let env = |name: &str| match name {
+            "VISION_MOCK_CAMERA_ID" => Some("cam_de_env".to_string()),
+            "VISION_MOCK_ZMQ_PORT" => Some("5570".to_string()),
+            _ => None,
+        };
+
+        let from_env = MockConfig::parse(&[], env).expect("config");
+        assert_eq!(from_env.camera_id, "cam_de_env");
+        assert_eq!(from_env.zmq_port, 5570);
+
+        let overridden =
+            MockConfig::parse(&args(&["--camera-id", "cam_arg"]), env).expect("config");
+        assert_eq!(overridden.camera_id, "cam_arg");
+        assert_eq!(overridden.zmq_port, 5570);
+    }
+
+    #[test]
+    fn config_rejects_bad_values() {
+        for bad in [
+            args(&["--zmq-port", "0"]),
+            args(&["--zmq-port", "70000"]),
+            args(&["--http-port", "abc"]),
+            args(&["--camera-id"]),
+            args(&["--camera-id", " "]),
+            args(&["--otra-cosa"]),
+            args(&["intruder", "compliant"]),
+        ] {
+            assert!(MockConfig::parse(&bad, no_env).is_err(), "{bad:?}");
+        }
+    }
 
     fn test_state() -> AppState {
         AppState {
