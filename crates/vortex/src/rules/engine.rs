@@ -346,7 +346,10 @@ mod tests {
         RiskZone {
             id,
             name: "zona_test".to_string(),
-            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            views: vec![common::config::ZoneView {
+                camera_id: "cam_test".to_string(),
+                polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            }],
             risk,
             dwell_time_ms: 500,
         }

@@ -10,6 +10,7 @@ use vortex::config::watcher::{ConfigWatcher, SharedConfig};
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
 use vortex::incidents::IncidentTracker;
+use vortex::pipeline::EntityKey;
 use vortex::{network, pipeline};
 
 #[tokio::main]
@@ -37,8 +38,9 @@ async fn main() {
     let config_dir = Path::new("config");
     let rules_path = config_dir.join("rules.toml");
     let zones_path = config_dir.join("zones.toml");
+    let cameras_path = config_dir.join("cameras.toml");
 
-    let shared = match SharedConfig::load(&rules_path, &zones_path) {
+    let shared = match SharedConfig::load(&rules_path, &zones_path, &cameras_path) {
         Ok(shared) => Arc::new(shared),
         Err(err) => {
             tracing::error!(error = %err, "no se pudo cargar la configuracion inicial");
@@ -46,13 +48,14 @@ async fn main() {
         }
     };
 
-    let _watcher = match ConfigWatcher::start(rules_path, zones_path, Arc::clone(&shared)) {
-        Ok(watcher) => watcher,
-        Err(err) => {
-            tracing::error!(%err, "no se pudo iniciar el file watcher de config/");
-            std::process::exit(1);
-        }
-    };
+    let _watcher =
+        match ConfigWatcher::start(rules_path, zones_path, cameras_path, Arc::clone(&shared)) {
+            Ok(watcher) => watcher,
+            Err(err) => {
+                tracing::error!(%err, "no se pudo iniciar el file watcher de config/");
+                std::process::exit(1);
+            }
+        };
 
     let homography = match compute(
         &pipeline::CALIBRATION_PIXEL_POINTS,
@@ -113,8 +116,8 @@ async fn main() {
         tokio::sync::mpsc::channel::<String>(network::FRAME_CHANNEL_CAPACITY);
     network::spawn_pull_receiver(ctx.clone(), ingest_addr.clone(), frame_tx);
 
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
-    let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms: HashMap<EntityKey, u64> = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
     tracing::info!(addr = %ingest_addr, "motor VORTEX iniciado, esperando frames");

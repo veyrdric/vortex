@@ -13,11 +13,11 @@ use vortex::config::watcher::SharedConfig;
 use vortex::config::zones::load_zones_from_toml_str;
 use vortex::fsm::states::{RiskState, TrackedEntity};
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::rtree::ZoneIndex;
+use vortex::geometry::rtree::ZonesByCamera;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, EXIT_GRACE_MS,
-    STALE_ENTITY_TIMEOUT_MS,
+    EntityKey, STALE_ENTITY_TIMEOUT_MS,
 };
 use vortex::rules::engine::RuleEngine;
 
@@ -27,8 +27,30 @@ const TEST_ZONES_TOML: &str = r#"
     name = "zona_test_rojo"
     risk = "red"
     dwell_time_ms = 500
+
+    [[zones.views]]
+    camera_id = "cam_test"
+    polygon = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
+
+    [[zones.views]]
+    camera_id = "cam_industrial_01"
+    polygon = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
+
+    [[zones.views]]
+    camera_id = "cam_industrial_02"
     polygon = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
 "#;
+
+const TEST_CAMERAS: [&str; 3] = ["cam_test", "cam_industrial_01", "cam_industrial_02"];
+
+fn test_cameras() -> Vec<String> {
+    TEST_CAMERAS.iter().map(|c| c.to_string()).collect()
+}
+
+/// La clave de una entidad en el motor: `(camera_id, track_id)`.
+fn key(camera_id: &str, track_id: u64) -> EntityKey {
+    (camera_id.to_string(), track_id)
+}
 
 const TEST_RULES_TOML: &str = r#"
     [[rules]]
@@ -49,11 +71,12 @@ fn test_shared_config() -> SharedConfig {
 }
 
 fn shared_config_with_rules(rules_toml: &str) -> SharedConfig {
-    let zones = load_zones_from_toml_str(TEST_ZONES_TOML).expect("zonas de test validas");
+    let cameras = test_cameras();
+    let zones = load_zones_from_toml_str(TEST_ZONES_TOML, &cameras).expect("zonas de test validas");
     let rules = RuleEngine::from_toml_str(rules_toml).expect("reglas de test validas");
     SharedConfig {
         rules: RwLock::new(rules),
-        zones: RwLock::new(ZoneIndex::nuevo(zones)),
+        zones: RwLock::new(ZonesByCamera::nuevo(&zones, &cameras)),
     }
 }
 
@@ -106,7 +129,7 @@ fn intruder_without_helmet_triggers_emergency_stop_end_to_end() {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
         exit_grace_ms: EXIT_GRACE_MS,
     };
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
@@ -147,7 +170,7 @@ fn first_emergency_stop_event(shared: &SharedConfig, camera_id: &str) -> serde_j
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
         exit_grace_ms: EXIT_GRACE_MS,
     };
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
@@ -181,8 +204,8 @@ struct Motor {
     shared: SharedConfig,
     homography: Matrix3,
     hysteresis_rules: HysteresisRules,
-    entities: HashMap<u64, TrackedEntity>,
-    last_seen_ms: HashMap<u64, u64>,
+    entities: HashMap<EntityKey, TrackedEntity>,
+    last_seen_ms: HashMap<EntityKey, u64>,
     incidents: IncidentTracker,
 }
 
@@ -355,7 +378,7 @@ fn an_entity_that_stops_being_seen_closes_with_entity_lost() {
     assert_eq!(closed[0]["reason"], "entity_lost");
     assert_eq!(closed[0]["timestamp_ms"], last_auth);
     assert!(
-        !motor.entities.contains_key(&1),
+        !motor.entities.contains_key(&key("cam_test", 1)),
         "el barrido de rancias ya la borro"
     );
 }
@@ -500,7 +523,7 @@ fn compliant_worker_with_helmet_never_triggers_a_command() {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
         exit_grace_ms: EXIT_GRACE_MS,
     };
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
@@ -535,7 +558,7 @@ fn stale_entity_is_removed_after_2_seconds_of_silence() {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
         exit_grace_ms: EXIT_GRACE_MS,
     };
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
@@ -548,7 +571,7 @@ fn stale_entity_is_removed_after_2_seconds_of_silence() {
         &hysteresis_rules,
         &mut incidents,
     );
-    assert!(entities.contains_key(&1));
+    assert!(entities.contains_key(&key("cam_test", 1)));
 
     // Otra entidad (track_id distinto) llega 2.5s despues, dandole al motor
     // un "ahora" mas alla del timeout de inactividad. La entidad 1 no vuelve
@@ -564,10 +587,10 @@ fn stale_entity_is_removed_after_2_seconds_of_silence() {
     );
 
     assert!(
-        !entities.contains_key(&1),
+        !entities.contains_key(&key("cam_test", 1)),
         "la entidad 1 deberia haberse limpiado tras 2s de inactividad"
     );
-    assert!(entities.contains_key(&2));
+    assert!(entities.contains_key(&key("cam_test", 2)));
 }
 
 #[test]
@@ -578,7 +601,7 @@ fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
         exit_grace_ms: EXIT_GRACE_MS,
     };
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
@@ -593,7 +616,7 @@ fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
         &mut incidents,
     );
     assert!(matches!(
-        entities.get(&1).map(|e| e.state),
+        entities.get(&key("cam_test", 1)).map(|e| e.state),
         Some(RiskState::Critical { .. })
     ));
 
@@ -611,12 +634,12 @@ fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
     );
 
     assert!(
-        entities.contains_key(&1),
+        entities.contains_key(&key("cam_test", 1)),
         "la entidad no deberia haberse eliminado todavia (no pasaron los 2s de limpieza)"
     );
     assert!(
         matches!(
-            entities.get(&1).map(|e| e.state),
+            entities.get(&key("cam_test", 1)).map(|e| e.state),
             Some(RiskState::Critical { .. })
         ),
         "una ausencia de 33 ms esta dentro de la gracia: no corresponde des-escalar"
@@ -636,7 +659,7 @@ fn an_absent_entity_de_escalates_once_it_exceeds_the_grace_but_not_before() {
 
     assert!(
         !matches!(
-            entities.get(&1).map(|e| e.state),
+            entities.get(&key("cam_test", 1)).map(|e| e.state),
             Some(RiskState::Critical { .. })
         ),
         "pasada la gracia el estado debe re-evaluarse, no quedar congelado en Critical"
@@ -653,7 +676,7 @@ fn frame_messages_from_two_cameras_carry_their_own_camera_id() {
         critical_timeout_ms: CRITICAL_TIMEOUT_MS,
         exit_grace_ms: EXIT_GRACE_MS,
     };
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
     let mut last_seen_ms = HashMap::new();
     let mut incidents = IncidentTracker::new();
 
@@ -708,12 +731,18 @@ fn interleaved_frames_from_two_cameras_do_not_reset_each_others_entities() {
 
     assert!(
         matches!(
-            motor.entities.get(&1).map(|e| e.state),
+            motor
+                .entities
+                .get(&key("cam_industrial_01", 1))
+                .map(|e| e.state),
             Some(RiskState::EmergencyStop { .. })
         ),
         "la entidad de la camara 1 debe madurar hasta EmergencyStop pese a los cuadros \
          intercalados de la camara 2; quedo en {:?}",
-        motor.entities.get(&1).map(|e| e.state)
+        motor
+            .entities
+            .get(&key("cam_industrial_01", 1))
+            .map(|e| e.state)
     );
     assert_eq!(of_type(&events, "incident_opened").len(), 1, "{events:?}");
     assert!(
@@ -879,6 +908,9 @@ const TEST_ZONES_TOML_DEGRADADA_A_AMARILLA: &str = r#"
     name = "zona_test_rojo"
     risk = "yellow"
     dwell_time_ms = 500
+
+    [[zones.views]]
+    camera_id = "cam_test"
     polygon = [[2.0, 1.0], [6.0, 1.0], [6.0, 3.5], [2.0, 3.5]]
 "#;
 
@@ -888,7 +920,11 @@ fn run_frames(motor: &mut Motor, desde_frame: u64, n: u64) -> RiskState {
     for frame_id in desde_frame..desde_frame + n {
         motor.step(&inside(frame_id, frame_id * 33));
     }
-    motor.entities.get(&1).expect("la entidad sigue viva").state
+    motor
+        .entities
+        .get(&key("cam_test", 1))
+        .expect("la entidad sigue viva")
+        .state
 }
 
 /// El bug: borrar la zona desde el dashboard dejaba a la entidad marcada como
@@ -908,7 +944,8 @@ fn deleting_the_zone_releases_an_entity_already_latched_in_emergency_stop() {
 
     // El operador borra la zona (equivale al DELETE /zones/:id de PULSE mas el
     // hot-reload del watcher).
-    *motor.shared.zones.write().expect("lock de zonas") = ZoneIndex::nuevo(Vec::new());
+    *motor.shared.zones.write().expect("lock de zonas") =
+        ZonesByCamera::nuevo(&[], &test_cameras());
 
     // La entidad NO se mueve: sigue detectada en el mismo lugar, frame a frame.
     let state = run_frames(&mut motor, 20, 5);
@@ -931,9 +968,10 @@ fn downgrading_the_zone_to_yellow_also_releases_the_latch() {
         "precondicion"
     );
 
-    let zones =
-        load_zones_from_toml_str(TEST_ZONES_TOML_DEGRADADA_A_AMARILLA).expect("zonas validas");
-    *motor.shared.zones.write().expect("lock de zonas") = ZoneIndex::nuevo(zones);
+    let zones = load_zones_from_toml_str(TEST_ZONES_TOML_DEGRADADA_A_AMARILLA, &test_cameras())
+        .expect("zonas validas");
+    *motor.shared.zones.write().expect("lock de zonas") =
+        ZonesByCamera::nuevo(&zones, &test_cameras());
 
     // Se suelta el enclave y la FSM re-evalua desde Safe: como la entidad
     // sigue dentro de la (ahora) zona amarilla, arranca de nuevo en Approaching.
@@ -963,7 +1001,11 @@ fn latch_is_not_released_while_its_red_zone_still_exists() {
 
     assert!(
         matches!(
-            motor.entities.get(&1).expect("la entidad sigue viva").state,
+            motor
+                .entities
+                .get(&key("cam_test", 1))
+                .expect("la entidad sigue viva")
+                .state,
             RiskState::EmergencyStop { .. }
         ),
         "el paro de emergencia no debe rearmarse solo porque la entidad se fue"

@@ -16,7 +16,7 @@ use axum::Json;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use common::config::{RiskLevel, RiskZone};
+use common::config::{RiskLevel, RiskZone, ZoneView};
 use common::messages::ZoneSnapshot;
 use serde_json::{Value, json};
 
@@ -124,22 +124,60 @@ fn parse_zone(value: &toml::Value) -> Result<RiskZone, String> {
         format!("zona invalida: 'dwell_time_ms' ({tiempo_raw}) debe ser un entero no negativo")
     })?;
     validate_dwell_time_ms(dwell_time_ms)?;
-    let polygon = value
-        .get("polygon")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| "zona invalida: falta 'polygon'".to_string())?
-        .iter()
-        .map(parse_point)
-        .collect::<Result<Vec<_>, String>>()?;
-    validate_vertex_count(polygon.len())?;
+    // VORTEX-89: PULSE todavia no conoce las camaras de una zona (la API por
+    // camara es VORTEX-90). Una zona con `polygon` se lee como una vista sin
+    // camara (`LEGACY_VIEW_CAMERA`) y se vuelve a escribir igual; una con
+    // `views` conserva todas, para que reescribir el archivo no las pierda.
+    let views = match (value.get("polygon"), value.get("views")) {
+        (Some(polygon), None) => vec![ZoneView {
+            camera_id: LEGACY_VIEW_CAMERA.to_string(),
+            polygon: parse_polygon(polygon)?,
+        }],
+        (None, Some(views)) => views
+            .as_array()
+            .ok_or_else(|| "zona invalida: 'views' debe ser un array".to_string())?
+            .iter()
+            .map(|view| {
+                Ok(ZoneView {
+                    camera_id: view
+                        .get("camera_id")
+                        .and_then(|v| v.as_str())
+                        .ok_or_else(|| "zona invalida: una vista no tiene 'camera_id'".to_string())?
+                        .to_string(),
+                    polygon: parse_polygon(view.get("polygon").ok_or_else(|| {
+                        "zona invalida: una vista no tiene 'polygon'".to_string()
+                    })?)?,
+                })
+            })
+            .collect::<Result<Vec<_>, String>>()?,
+        _ => return Err("zona invalida: se espera 'polygon' o 'views', no los dos".to_string()),
+    };
+    if views.is_empty() {
+        return Err("zona invalida: 'views' esta vacio".to_string());
+    }
 
     Ok(RiskZone {
         id,
         name,
-        polygon,
+        views,
         risk,
         dwell_time_ms,
     })
+}
+
+/// `camera_id` de la vista de una zona escrita con `polygon` (sin camara).
+/// Solo existe dentro de PULSE hasta VORTEX-90; nunca se escribe a disco.
+const LEGACY_VIEW_CAMERA: &str = "";
+
+fn parse_polygon(value: &toml::Value) -> Result<Vec<(f64, f64)>, String> {
+    let polygon = value
+        .as_array()
+        .ok_or_else(|| "zona invalida: 'polygon' debe ser un array".to_string())?
+        .iter()
+        .map(parse_point)
+        .collect::<Result<Vec<_>, String>>()?;
+    validate_vertex_count(polygon.len())?;
+    Ok(polygon)
 }
 
 pub fn load_zones(path: &Path) -> Result<Vec<RiskZone>, String> {
@@ -164,21 +202,44 @@ fn zone_to_toml_block(z: &RiskZone) -> String {
     // decimal (0.0, no 0), asi que TOML lo relee como float. Con {} un valor
     // entero como 0.0 se imprimiria "0" y TOML lo interpretaria como entero,
     // rompiendo `as_float()` al releer.
-    let poligono_str = z
-        .polygon
-        .iter()
-        .map(|(x, y)| format!("  [{x:?}, {y:?}],"))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let poligono_str = |polygon: &[(f64, f64)]| {
+        polygon
+            .iter()
+            .map(|(x, y)| format!("  [{x:?}, {y:?}],"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
 
-    format!(
-        "[[zones]]\nid = {}\nname = \"{}\"\nrisk = \"{}\"\ndwell_time_ms = {}\npolygon = [\n{}\n]\n",
+    let encabezado = format!(
+        "[[zones]]\nid = {}\nname = \"{}\"\nrisk = \"{}\"\ndwell_time_ms = {}\n",
         z.id,
         escape_toml_string(&z.name),
         risk_level_str(z.risk),
         z.dwell_time_ms,
-        poligono_str
-    )
+    );
+
+    // Una zona leida con `polygon` (sin camara) se escribe igual que antes.
+    if let [vista] = z.views.as_slice()
+        && vista.camera_id == LEGACY_VIEW_CAMERA
+    {
+        return format!(
+            "{encabezado}polygon = [\n{}\n]\n",
+            poligono_str(&vista.polygon)
+        );
+    }
+
+    let vistas: String = z
+        .views
+        .iter()
+        .map(|v| {
+            format!(
+                "\n[[zones.views]]\ncamera_id = \"{}\"\npolygon = [\n{}\n]\n",
+                escape_toml_string(&v.camera_id),
+                poligono_str(&v.polygon)
+            )
+        })
+        .collect();
+    format!("{encabezado}{vistas}")
 }
 
 fn save_zones(path: &Path, zones: &[RiskZone]) -> Result<(), String> {
@@ -214,7 +275,10 @@ fn zona_a_json_pixeles(
     z: &RiskZone,
     homography_inv: &homography::Matrix3,
 ) -> Result<Value, String> {
-    let polygon_px = poligono_a_pixeles(&z.polygon, homography_inv).map_err(|(x, y)| {
+    // Sin API por camara (VORTEX-90): cada zona sale con el poligono de su
+    // primera vista.
+    let polygon = z.views.first().map_or(&[][..], |v| v.polygon.as_slice());
+    let polygon_px = poligono_a_pixeles(polygon, homography_inv).map_err(|(x, y)| {
         format!(
             "zona {}: el vertice ({x}, {y}) se proyecta al horizonte al pasar a pixeles",
             z.id
@@ -339,7 +403,10 @@ fn zone_from_body(
     Ok(RiskZone {
         id,
         name,
-        polygon: poligono_mundo,
+        views: vec![ZoneView {
+            camera_id: LEGACY_VIEW_CAMERA.to_string(),
+            polygon: poligono_mundo,
+        }],
         risk,
         dwell_time_ms,
     })
@@ -393,6 +460,13 @@ pub async fn put_zone(
         Err(err) => return error_response(StatusCode::BAD_REQUEST, err),
     };
 
+    // El PUT redibuja la primera vista; las otras vistas de la zona (si el
+    // archivo las tiene) quedan como estaban.
+    let mut updated_zone = updated_zone;
+    let mut views = zones[indice].views.clone();
+    views[0].polygon = updated_zone.views.remove(0).polygon;
+    updated_zone.views = views;
+
     zones[indice] = updated_zone.clone();
     if let Err(err) = save_zones(&state.zones_path, &zones) {
         return error_response(StatusCode::INTERNAL_SERVER_ERROR, err);
@@ -433,7 +507,10 @@ mod tests {
         RiskZone {
             id: 1,
             name: "Zona Test".to_string(),
-            polygon: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+            views: vec![ZoneView {
+                camera_id: LEGACY_VIEW_CAMERA.to_string(),
+                polygon: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+            }],
             risk: RiskLevel::Red,
             dwell_time_ms: 500,
         }
@@ -475,9 +552,53 @@ mod tests {
         assert_eq!(releidas[0].name, "Zona Test");
         assert_eq!(releidas[0].risk, RiskLevel::Red);
         assert_eq!(
-            releidas[0].polygon,
+            releidas[0].views[0].polygon,
             vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)]
         );
+    }
+
+    #[test]
+    fn a_zone_with_views_keeps_every_view_when_the_file_is_rewritten() {
+        // VORTEX-89: PULSE todavia no edita vistas por camara, pero reescribir
+        // el archivo (por ejemplo al borrar OTRA zona) no puede perderlas.
+        let dir = std::env::temp_dir().join(format!("pulse_zones_views_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("zones.toml");
+        fs::write(
+            &path,
+            r#"
+                [[zones]]
+                id = 2
+                name = "Compartida"
+                risk = "yellow"
+                dwell_time_ms = 500
+
+                [[zones.views]]
+                camera_id = "cam_a"
+                polygon = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0]]
+
+                [[zones.views]]
+                camera_id = "cam_b"
+                polygon = [[5.0, 5.0], [6.0, 5.0], [6.0, 6.0]]
+            "#,
+        )
+        .expect("escribir");
+
+        let zones = load_zones(&path).expect("leer zonas");
+        let json = zona_a_json_pixeles(&zones[0], &IDENTITY).expect("json");
+        assert_eq!(
+            json["polygon"][0],
+            json!([0.0, 0.0]),
+            "sale la primera vista"
+        );
+
+        save_zones(&path, &zones).expect("guardar");
+        let releidas = load_zones(&path).expect("releer");
+
+        assert_eq!(releidas[0].views.len(), 2);
+        assert_eq!(releidas[0].views[1].camera_id, "cam_b");
+        assert_eq!(releidas[0].views[1].polygon[0], (5.0, 5.0));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -555,7 +676,7 @@ mod tests {
         assert_eq!(zone.id, 9);
         assert_eq!(zone.risk, RiskLevel::Yellow);
         assert_eq!(
-            zone.polygon,
+            zone.views[0].polygon,
             vec![(0.0, 0.0), (5.0, 0.0), (5.0, 5.0), (0.0, 5.0)]
         );
     }

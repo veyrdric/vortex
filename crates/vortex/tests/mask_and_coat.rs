@@ -13,7 +13,7 @@ use common::messages::{EvidenceEvent, IncidentOpened};
 use vortex::config::watcher::SharedConfig;
 use vortex::config::zones::load_zones_from_toml_str;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::rtree::ZoneIndex;
+use vortex::geometry::rtree::ZonesByCamera;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, EXIT_GRACE_MS,
@@ -47,13 +47,18 @@ const RULES: &str = r#"
 // 192 px por metro: la zona (0,0)-(2,2) m ocupa los primeros 384 px.
 const BOX_IN_ZONE: [f64; 4] = [100.0, 100.0, 200.0, 300.0];
 
+fn cameras() -> Vec<String> {
+    vec!["cam_test".to_string()]
+}
+
 /// Corre 90 cuadros (3 s) de una sola deteccion de `class_name` dentro de la
 /// zona roja y devuelve las aperturas de incidente (cada una lleva el comando de su regla).
 fn run_class(class_name: &str) -> Vec<IncidentOpened> {
     let config = SharedConfig {
         rules: RwLock::new(RuleEngine::from_toml_str(RULES).expect("reglas validas")),
-        zones: RwLock::new(ZoneIndex::nuevo(
-            load_zones_from_toml_str(RED_ZONE).expect("zonas validas"),
+        zones: RwLock::new(ZonesByCamera::nuevo(
+            &load_zones_from_toml_str(RED_ZONE, &cameras()).expect("zonas validas"),
+            &cameras(),
         )),
     };
     let projection = FloorProjection {

@@ -2,8 +2,10 @@
 //! (ADR-14, seccion 4 bis).
 //!
 //! Un incidente es una persona, en una zona, incumpliendo una regla. Se
-//! identifica por `(track_id, zone_id, regla)` y existe mientras la regla
-//! siga autorizando un comando para esa combinacion:
+//! identifica por `(camera_id, track_id, zone_id, regla)` y existe mientras la
+//! regla siga autorizando un comando para esa combinacion. La camara es parte
+//! de la clave porque una entidad es un track de una camara (ADR-15): una
+//! persona vista por dos camaras en una zona compartida abre dos incidentes.
 //!
 //! - abre la primera vez que `RuleEngine::evaluate_with_rule` autoriza un
 //!   comando para la combinacion;
@@ -19,8 +21,9 @@
 //! es `entity_lost` si el barrido de rancias ya borro la entidad, y
 //! `left_zone` si sigue rastreada.
 //!
-//! Que la persona falte en un cuadro no cierra nada: con varias camaras, el
-//! cuadro de una no dice nada de lo que ve la otra (VORTEX-26). Pasar de una
+//! Que la persona falte en un cuadro no cierra nada, y el cuadro de una camara
+//! solo puede cerrar incidentes de esa camara: su `timestamp_ms` es el reloj
+//! de esa camara y no dice nada de lo que ve la otra (VORTEX-26, VORTEX-89). Pasar de una
 //! zona amarilla a una roja son dos incidentes, porque cambia la clave.
 //!
 //! Los incidentes viven solo en esta memoria. Si VORTEX se cae con uno
@@ -40,11 +43,12 @@ use common::messages::{CloseReason, IncidentClosed, IncidentOpened, ZoneSnapshot
 use uuid::Uuid;
 
 use crate::fsm::states::TrackedEntity;
-use crate::pipeline::STALE_ENTITY_TIMEOUT_MS;
+use crate::pipeline::{EntityKey, STALE_ENTITY_TIMEOUT_MS};
 
 /// Lo que identifica a un incidente.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct IncidentKey {
+    camera_id: String,
     track_id: u64,
     zone_id: u32,
     rule: String,
@@ -66,6 +70,9 @@ pub struct Authorization<'a> {
     /// autorizacion: si se releyera despues, una recarga en caliente
     /// intermedia haria que el incidente guarde una zona que no evaluo.
     pub zone: &'a RiskZone,
+    /// El poligono de la vista de `zone` en la camara `camera_id`: el que el
+    /// motor uso en este cuadro y el que se guarda en la copia del incidente.
+    pub polygon: &'a [(f64, f64)],
     pub camera_id: &'a str,
     pub class: &'a str,
     pub rule: &'a str,
@@ -112,6 +119,7 @@ impl IncidentTracker {
     /// cuadro.
     pub fn on_authorized(&mut self, auth: Authorization<'_>) -> Option<IncidentOpened> {
         let key = IncidentKey {
+            camera_id: auth.camera_id.to_string(),
             track_id: auth.track_id,
             zone_id: auth.zone_id,
             rule: auth.rule.to_string(),
@@ -155,7 +163,7 @@ impl IncidentTracker {
             zone: Some(ZoneSnapshot {
                 name: auth.zone.name.clone(),
                 risk: auth.zone.risk,
-                polygon: auth.zone.polygon.clone(),
+                polygon: auth.polygon.to_vec(),
             }),
         })
     }
@@ -171,15 +179,21 @@ impl IncidentTracker {
     pub fn sweep(
         &mut self,
         now_ms: u64,
-        entities: &HashMap<u64, TrackedEntity>,
+        camera_id: &str,
+        entities: &HashMap<EntityKey, TrackedEntity>,
     ) -> Vec<IncidentClosed> {
         let mut closed = std::mem::take(&mut self.pending_closed);
 
         self.open.retain(|key, incident| {
+            // `now_ms` es el reloj de la camara del cuadro: no dice nada de
+            // los incidentes de otra camara.
+            if key.camera_id != camera_id {
+                return true;
+            }
             if !expired(incident.last_authorized_ms, now_ms) {
                 return true;
             }
-            let reason = if entities.contains_key(&key.track_id) {
+            let reason = if entities.contains_key(&(key.camera_id.clone(), key.track_id)) {
                 CloseReason::LeftZone
             } else {
                 CloseReason::EntityLost
@@ -206,13 +220,19 @@ mod tests {
     use super::*;
     use crate::fsm::states::EntityClass;
 
+    const CAM: &str = "cam_industrial_01";
+    const TEST_POLYGON: [(f64, f64); 4] = [(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
+
     /// La zona que las autorizaciones de estos tests dicen haber evaluado.
     fn test_zone() -> &'static RiskZone {
         static ZONE: std::sync::OnceLock<RiskZone> = std::sync::OnceLock::new();
         ZONE.get_or_init(|| RiskZone {
             id: 3,
             name: "Prensa 3".to_string(),
-            polygon: vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)],
+            views: vec![common::config::ZoneView {
+                camera_id: CAM.to_string(),
+                polygon: TEST_POLYGON.to_vec(),
+            }],
             risk: common::config::RiskLevel::Red,
             dwell_time_ms: 1000,
         })
@@ -223,7 +243,8 @@ mod tests {
             track_id,
             zone_id,
             zone: test_zone(),
-            camera_id: "cam_industrial_01",
+            polygon: &TEST_POLYGON,
+            camera_id: CAM,
             class: "no_helmet",
             rule,
             command: "emergency_stop",
@@ -231,11 +252,85 @@ mod tests {
         }
     }
 
-    fn alive(track_ids: &[u64]) -> HashMap<u64, TrackedEntity> {
+    fn alive(track_ids: &[u64]) -> HashMap<EntityKey, TrackedEntity> {
+        alive_in(CAM, track_ids)
+    }
+
+    fn alive_in(camera_id: &str, track_ids: &[u64]) -> HashMap<EntityKey, TrackedEntity> {
         track_ids
             .iter()
-            .map(|&id| (id, TrackedEntity::new(id, EntityClass::NoHelmet)))
+            .map(|&id| {
+                (
+                    (camera_id.to_string(), id),
+                    TrackedEntity::new(id, EntityClass::NoHelmet),
+                )
+            })
             .collect()
+    }
+
+    fn auth_in<'a>(camera_id: &'a str, track_id: u64, timestamp_ms: u64) -> Authorization<'a> {
+        Authorization {
+            camera_id,
+            ..auth(track_id, 3, "no_helmet_red_emergency", timestamp_ms)
+        }
+    }
+
+    #[test]
+    fn the_same_track_and_zone_in_two_cameras_are_two_incidents() {
+        let mut tracker = IncidentTracker::new();
+
+        let a = tracker
+            .on_authorized(auth_in("cam_a", 1, 1000))
+            .expect("abre en A");
+        let b = tracker
+            .on_authorized(auth_in("cam_b", 1, 1000))
+            .expect("abre en B");
+
+        assert_ne!(a.incident_id, b.incident_id);
+        assert_eq!((a.zone_id, b.zone_id), (3, 3));
+        assert_eq!(
+            (a.camera_id.as_str(), b.camera_id.as_str()),
+            ("cam_a", "cam_b")
+        );
+        assert_eq!(tracker.open_count(), 2);
+        // Una autorizacion nueva de A mantiene el de A y no abre otro.
+        assert!(tracker.on_authorized(auth_in("cam_a", 1, 1100)).is_none());
+        assert_eq!(tracker.open_count(), 2);
+    }
+
+    #[test]
+    fn a_sweep_of_one_camera_never_closes_the_incident_of_another() {
+        for skew in [-10_000i64, 0, 10_000] {
+            let mut tracker = IncidentTracker::new();
+            tracker
+                .on_authorized(auth_in("cam_b", 1, 100_000))
+                .expect("abre en B");
+
+            // Los cuadros de A van muy por delante (o por detras) del reloj de B.
+            let now_a = (100_000 + STALE_ENTITY_TIMEOUT_MS * 5) as i64 + skew;
+            let closed = tracker.sweep(now_a as u64, "cam_a", &alive_in("cam_a", &[]));
+
+            assert!(closed.is_empty(), "desfase {skew}: cerro algo de B");
+            assert_eq!(tracker.open_count(), 1);
+        }
+    }
+
+    #[test]
+    fn the_close_reason_looks_for_the_entity_in_its_own_camera() {
+        let mut tracker = IncidentTracker::new();
+        tracker
+            .on_authorized(auth_in("cam_a", 1, 1000))
+            .expect("abre");
+
+        // El track 1 existe, pero en la camara B: para A la entidad se perdio.
+        let closed = tracker.sweep(
+            1000 + STALE_ENTITY_TIMEOUT_MS + 1,
+            "cam_a",
+            &alive_in("cam_b", &[1]),
+        );
+
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].reason, CloseReason::EntityLost);
     }
 
     #[test]
@@ -255,7 +350,7 @@ mod tests {
         let zone = opened.zone.expect("VORTEX siempre manda la zona");
         assert_eq!(zone.name, "Prensa 3");
         assert_eq!(zone.risk, common::config::RiskLevel::Red);
-        assert_eq!(zone.polygon, test_zone().polygon);
+        assert_eq!(zone.polygon, TEST_POLYGON.to_vec());
         assert_eq!(tracker.open_count(), 1);
     }
 
@@ -277,7 +372,7 @@ mod tests {
             assert!(tracker.on_authorized(auth(1, 1, "r", frame * 33)).is_none());
         }
         assert_eq!(tracker.open_count(), 1);
-        assert!(tracker.sweep(149 * 33, &alive(&[1])).is_empty());
+        assert!(tracker.sweep(149 * 33, CAM, &alive(&[1])).is_empty());
     }
 
     #[test]
@@ -288,12 +383,12 @@ mod tests {
 
         assert!(
             tracker
-                .sweep(500 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1]))
+                .sweep(500 + STALE_ENTITY_TIMEOUT_MS, CAM, &alive(&[1]))
                 .is_empty(),
             "a los 2000 ms exactos todavia no cierra"
         );
 
-        let closed = tracker.sweep(500 + STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[1]));
+        let closed = tracker.sweep(500 + STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[1]));
         assert_eq!(
             closed,
             vec![IncidentClosed {
@@ -310,7 +405,7 @@ mod tests {
         let mut tracker = IncidentTracker::new();
         tracker.on_authorized(auth(1, 1, "r", 0));
 
-        let closed = tracker.sweep(STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[]));
+        let closed = tracker.sweep(STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[]));
         assert_eq!(closed.len(), 1);
         assert_eq!(closed[0].reason, CloseReason::EntityLost);
     }
@@ -321,12 +416,12 @@ mod tests {
         tracker.on_authorized(auth(1, 1, "r", 0));
 
         // Sale de la zona: los cuadros siguen llegando pero sin autorizar.
-        assert!(tracker.sweep(1500, &alive(&[1])).is_empty());
+        assert!(tracker.sweep(1500, CAM, &alive(&[1])).is_empty());
         // Vuelve a los 1,9 s de la ultima autorizacion.
         assert!(tracker.on_authorized(auth(1, 1, "r", 1900)).is_none());
         assert!(
             tracker
-                .sweep(1900 + STALE_ENTITY_TIMEOUT_MS, &alive(&[1]))
+                .sweep(1900 + STALE_ENTITY_TIMEOUT_MS, CAM, &alive(&[1]))
                 .is_empty()
         );
         assert_eq!(tracker.open_count(), 1);
@@ -336,7 +431,7 @@ mod tests {
     fn returning_after_the_close_opens_a_new_incident_with_another_id() {
         let mut tracker = IncidentTracker::new();
         let first = tracker.on_authorized(auth(1, 1, "r", 0)).expect("abre");
-        let closed = tracker.sweep(STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[1]));
+        let closed = tracker.sweep(STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[1]));
         assert_eq!(closed.len(), 1);
 
         let second = tracker
@@ -357,7 +452,7 @@ mod tests {
             .expect("pasaron mas de 2 s: es otro incidente");
         assert_ne!(first.incident_id, second.incident_id);
 
-        let closed = tracker.sweep(2500, &alive(&[1]));
+        let closed = tracker.sweep(2500, CAM, &alive(&[1]));
         assert_eq!(
             closed,
             vec![IncidentClosed {
@@ -403,7 +498,7 @@ mod tests {
         // Cuadro de otra camara con el reloj levemente atrasado.
         tracker.on_authorized(auth(1, 1, "r", 950));
 
-        let closed = tracker.sweep(1000 + STALE_ENTITY_TIMEOUT_MS + 1, &alive(&[1]));
+        let closed = tracker.sweep(1000 + STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[1]));
         assert_eq!(closed[0].timestamp_ms, 1000);
     }
 
@@ -414,7 +509,7 @@ mod tests {
         tracker.on_authorized(auth(2, 1, "r", 100));
         tracker.on_authorized(auth(3, 1, "r", 200));
 
-        let closed = tracker.sweep(10_000, &alive(&[1, 2, 3]));
+        let closed = tracker.sweep(10_000, CAM, &alive(&[1, 2, 3]));
         let times: Vec<u64> = closed.iter().map(|c| c.timestamp_ms).collect();
         assert_eq!(times, vec![100, 200, 300]);
     }

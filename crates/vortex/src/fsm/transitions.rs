@@ -160,7 +160,10 @@ mod tests {
         RiskZone {
             id: 1,
             name: "zona_amarilla_test".to_string(),
-            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            views: vec![common::config::ZoneView {
+                camera_id: "cam_test".to_string(),
+                polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            }],
             risk: RiskLevel::Yellow,
             dwell_time_ms,
         }
@@ -170,7 +173,10 @@ mod tests {
         RiskZone {
             id: 2,
             name: "zona_roja_test".to_string(),
-            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            views: vec![common::config::ZoneView {
+                camera_id: "cam_test".to_string(),
+                polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            }],
             risk: RiskLevel::Red,
             dwell_time_ms,
         }
@@ -180,7 +186,10 @@ mod tests {
         RiskZone {
             id,
             name: format!("zona_test_{id}"),
-            polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            views: vec![common::config::ZoneView {
+                camera_id: "cam_test".to_string(),
+                polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+            }],
             risk,
             dwell_time_ms,
         }

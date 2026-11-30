@@ -15,11 +15,11 @@ use vortex::config::watcher::SharedConfig;
 use vortex::config::zones::load_zones_from_toml_str;
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::rtree::ZoneIndex;
+use vortex::geometry::rtree::ZonesByCamera;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, EXIT_GRACE_MS,
-    FloorProjection, ZoneTest,
+    EntityKey, FloorProjection, ZoneTest,
 };
 use vortex::rules::engine::RuleEngine;
 
@@ -56,8 +56,15 @@ const RED_RULE: &str = r#"
 const BOX_IN_ORIGIN_ZONE: [f64; 4] = [100.0, 100.0, 200.0, 300.0];
 const BOX_IN_MOVED_ZONE: [f64; 4] = [1000.0, 1000.0, 1100.0, 1070.0];
 
-fn zones_of(toml: &str) -> ZoneIndex {
-    ZoneIndex::nuevo(load_zones_from_toml_str(toml).expect("zonas validas"))
+fn cameras() -> Vec<String> {
+    vec!["cam_test".to_string()]
+}
+
+fn zones_of(toml: &str) -> ZonesByCamera {
+    ZonesByCamera::nuevo(
+        &load_zones_from_toml_str(toml, &cameras()).expect("zonas validas"),
+        &cameras(),
+    )
 }
 
 fn frame(index: u64, track_id: u64, bbox: [f64; 4]) -> Frame {
@@ -84,8 +91,8 @@ fn run(
     config: &SharedConfig,
     projection: &FloorProjection,
     rules: &HysteresisRules,
-    entities: &mut HashMap<u64, TrackedEntity>,
-    last_seen_ms: &mut HashMap<u64, u64>,
+    entities: &mut HashMap<EntityKey, TrackedEntity>,
+    last_seen_ms: &mut HashMap<EntityKey, u64>,
     incidents: &mut IncidentTracker,
     (track_id, bbox): (u64, [f64; 4]),
     (from, to): (u64, u64),

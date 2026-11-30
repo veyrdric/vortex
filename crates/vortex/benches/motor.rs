@@ -29,11 +29,12 @@ use common::homography::compute;
 use vortex::config::watcher::SharedConfig;
 use vortex::fsm::states::TrackedEntity;
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::rtree::ZoneIndex;
+use vortex::geometry::rtree::{ZoneIndex, ZonesByCamera};
 use vortex::geometry::sat::polygons_intersect;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, EXIT_GRACE_MS,
+    EntityKey,
 };
 use vortex::rules::engine::RuleEngine;
 
@@ -102,7 +103,10 @@ fn build_50_strip_zones() -> Vec<RiskZone> {
             RiskZone {
                 id: i,
                 name: format!("Zone {i}"),
-                polygon: vec![(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)],
+                views: vec![common::config::ZoneView {
+                    camera_id: "cam_bench".to_string(),
+                    polygon: vec![(x, 0.0), (x + 10.0, 0.0), (x + 10.0, 10.0), (x, 10.0)],
+                }],
                 risk: RiskLevel::Red,
                 dwell_time_ms: 500,
             }
@@ -119,7 +123,7 @@ fn build_50_strip_zones() -> Vec<RiskZone> {
 ///
 /// Input: bbox que solapa exactamente 3 de las 50 zonas indexadas.
 fn bench_rtree(c: &mut Criterion) {
-    let index = ZoneIndex::nuevo(build_50_strip_zones());
+    let index = ZoneIndex::for_camera(&build_50_strip_zones(), "cam_bench");
     let bbox = BBox {
         x_min: 105.0,
         y_min: 2.0,
@@ -157,12 +161,15 @@ fn build_50_grid_zones() -> Vec<RiskZone> {
             RiskZone {
                 id: i + 1,
                 name: format!("Zone {}", i + 1),
-                polygon: vec![
-                    (x_min, y_min),
-                    (x_min + 1.0, y_min),
-                    (x_min + 1.0, y_min + 1.125),
-                    (x_min, y_min + 1.125),
-                ],
+                views: vec![common::config::ZoneView {
+                    camera_id: "cam_bench".to_string(),
+                    polygon: vec![
+                        (x_min, y_min),
+                        (x_min + 1.0, y_min),
+                        (x_min + 1.0, y_min + 1.125),
+                        (x_min, y_min + 1.125),
+                    ],
+                }],
                 risk: risk_level,
                 dwell_time_ms: 500,
             }
@@ -252,11 +259,14 @@ fn bench_evaluate_frame_nominal(c: &mut Criterion) {
         rules: RwLock::new(
             RuleEngine::from_toml_str(RULES_TOML_BENCH).expect("reglas de benchmark validas"),
         ),
-        zones: RwLock::new(ZoneIndex::nuevo(build_50_grid_zones())),
+        zones: RwLock::new(ZonesByCamera::nuevo(
+            &build_50_grid_zones(),
+            &["cam_bench".to_string()],
+        )),
     };
 
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
-    let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms: HashMap<EntityKey, u64> = HashMap::new();
     let mut incidents = IncidentTracker::new();
     let mut frame_id: u64 = 0;
     let mut timestamp_ms: u64 = 0;
@@ -316,11 +326,14 @@ fn bench_evaluate_frame_stress(c: &mut Criterion) {
         rules: RwLock::new(
             RuleEngine::from_toml_str(RULES_TOML_BENCH).expect("reglas de benchmark validas"),
         ),
-        zones: RwLock::new(ZoneIndex::nuevo(build_50_grid_zones())),
+        zones: RwLock::new(ZonesByCamera::nuevo(
+            &build_50_grid_zones(),
+            &["cam_bench".to_string()],
+        )),
     };
 
-    let mut entities: HashMap<u64, TrackedEntity> = HashMap::new();
-    let mut last_seen_ms: HashMap<u64, u64> = HashMap::new();
+    let mut entities: HashMap<EntityKey, TrackedEntity> = HashMap::new();
+    let mut last_seen_ms: HashMap<EntityKey, u64> = HashMap::new();
     let mut incidents = IncidentTracker::new();
     let mut frame_id: u64 = 0;
     let mut timestamp_ms: u64 = 0;

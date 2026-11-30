@@ -12,11 +12,11 @@ use vortex::config::watcher::SharedConfig;
 use vortex::config::zones::load_zones_from_toml_str;
 use vortex::fsm::states::{RiskState, TrackedEntity};
 use vortex::fsm::transitions::RulesEngine as HysteresisRules;
-use vortex::geometry::rtree::ZoneIndex;
+use vortex::geometry::rtree::ZonesByCamera;
 use vortex::incidents::IncidentTracker;
 use vortex::pipeline::{
     self, CALIBRATION_PIXEL_POINTS, CALIBRATION_WORLD_POINTS, CRITICAL_TIMEOUT_MS, EXIT_GRACE_MS,
-    FloorProjection, ZoneTest,
+    EntityKey, FloorProjection, ZoneTest,
 };
 use vortex::rules::engine::RuleEngine;
 
@@ -75,8 +75,9 @@ const RED_EDGE_OUT: [f64; 4] = [876.0, 300.0, 958.0, 500.0];
 fn shared(zones: &str, rules: &str) -> SharedConfig {
     SharedConfig {
         rules: RwLock::new(RuleEngine::from_toml_str(rules).expect("reglas validas")),
-        zones: RwLock::new(ZoneIndex::nuevo(
-            load_zones_from_toml_str(zones).expect("zonas validas"),
+        zones: RwLock::new(ZonesByCamera::nuevo(
+            &load_zones_from_toml_str(zones, &["cam_test".to_string()]).expect("zonas validas"),
+            &["cam_test".to_string()],
         )),
     }
 }
@@ -107,8 +108,8 @@ struct Rig<'a> {
     config: &'a SharedConfig,
     projection: FloorProjection,
     rules: HysteresisRules,
-    entities: HashMap<u64, TrackedEntity>,
-    last_seen_ms: HashMap<u64, u64>,
+    entities: HashMap<EntityKey, TrackedEntity>,
+    last_seen_ms: HashMap<EntityKey, u64>,
     incidents: IncidentTracker,
 }
 
@@ -144,7 +145,9 @@ impl<'a> Rig<'a> {
     }
 
     fn state(&self) -> RiskState {
-        self.entities.get(&1).map_or(RiskState::Safe, |e| e.state)
+        self.entities
+            .get(&("cam_test".to_string(), 1))
+            .map_or(RiskState::Safe, |e| e.state)
     }
 }
 

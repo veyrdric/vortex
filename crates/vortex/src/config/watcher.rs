@@ -5,10 +5,10 @@ use std::sync::mpsc::channel;
 
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 
-use crate::geometry::rtree::ZoneIndex;
+use crate::geometry::rtree::ZonesByCamera;
 use crate::rules::engine::RuleEngine;
 
-use super::zones::load_zones_from_file;
+use super::zones::{load_camera_ids, load_zones_from_file};
 
 /// Configuracion compartida del motor, protegida por locks para poder
 /// recargarse en caliente sin interrumpir al loop principal: este ultimo
@@ -16,16 +16,23 @@ use super::zones::load_zones_from_file;
 /// reload reciente o no.
 pub struct SharedConfig {
     pub rules: RwLock<RuleEngine>,
-    pub zones: RwLock<ZoneIndex>,
+    /// Un indice de zonas por camara: cada cuadro consulta solo el de su
+    /// camara (`ZonesByCamera::for_camera`).
+    pub zones: RwLock<ZonesByCamera>,
 }
 
 impl SharedConfig {
     /// Carga la configuracion inicial desde disco. Aca si se debe fallar
     /// fuerte: sin una config valida al arrancar no hay nada seguro que
     /// el motor pueda hacer.
-    pub fn load(rules_path: &Path, zones_path: &Path) -> Result<Self, String> {
+    ///
+    /// Las zonas se cargan contra las camaras de `cameras_path`: sin ese
+    /// archivo, o sin camaras, el arranque falla.
+    pub fn load(rules_path: &Path, zones_path: &Path, cameras_path: &Path) -> Result<Self, String> {
         let rules = RuleEngine::from_file(rules_path)?;
-        let zones = ZoneIndex::nuevo(load_zones_from_file(zones_path)?);
+        let camera_ids = load_camera_ids(cameras_path)?;
+        let zones =
+            ZonesByCamera::nuevo(&load_zones_from_file(zones_path, &camera_ids)?, &camera_ids);
         Ok(Self {
             rules: RwLock::new(rules),
             zones: RwLock::new(zones),
@@ -47,6 +54,7 @@ impl ConfigWatcher {
     pub fn start(
         rules_path: PathBuf,
         zones_path: PathBuf,
+        cameras_path: PathBuf,
         shared: Arc<SharedConfig>,
     ) -> notify::Result<Self> {
         let (tx, rx) = channel();
@@ -75,7 +83,7 @@ impl ConfigWatcher {
                     if path.file_name() == rules_name.as_deref() {
                         reload_rules(&rules_path, &shared);
                     } else if path.file_name() == zones_name.as_deref() {
-                        reload_zones(&zones_path, &shared);
+                        reload_zones(&zones_path, &cameras_path, &shared);
                     }
                 }
             }
@@ -106,14 +114,20 @@ fn reload_rules(path: &Path, shared: &Arc<SharedConfig>) {
     }
 }
 
-fn reload_zones(path: &Path, shared: &Arc<SharedConfig>) {
-    match load_zones_from_file(path) {
-        Ok(zones) => {
+/// Las camaras se vuelven a leer en cada recarga de zonas: una camara nueva en
+/// `cameras.toml` empieza a evaluar sus vistas sin reiniciar. Si el archivo de
+/// camaras no se puede leer, la recarga falla y queda la config anterior.
+fn reload_zones(path: &Path, cameras_path: &Path, shared: &Arc<SharedConfig>) {
+    let loaded = load_camera_ids(cameras_path).and_then(|camera_ids| {
+        load_zones_from_file(path, &camera_ids).map(|zones| (zones, camera_ids))
+    });
+    match loaded {
+        Ok((zones, camera_ids)) => {
             // Bulk-load del R-Tree es O(N log N) en CPU: se computa FUERA del
             // lock. El write() solo debe proteger el intercambio de puntero
             // (O(1)), para no bloquear al hilo principal leyendo zonas por
             // cada frame mientras se reconstruye el indice espacial.
-            let nuevo_indice = ZoneIndex::nuevo(zones);
+            let nuevo_indice = ZonesByCamera::nuevo(&zones, &camera_ids);
 
             match shared.zones.write() {
                 Ok(mut guard) => {
@@ -186,6 +200,24 @@ mod tests {
         command = "emergency_stop"
     "#;
 
+    const CAMERAS: &str = r#"
+        [[cameras]]
+        camera_id = "cam_a"
+
+        [[cameras]]
+        camera_id = "cam_b"
+    "#;
+
+    fn cameras_path_in(dir: &Path) -> PathBuf {
+        let path = dir.join("cameras.toml");
+        std::fs::write(&path, CAMERAS).expect("escribir cameras.toml");
+        path
+    }
+
+    fn test_camera_ids() -> Vec<String> {
+        vec!["cam_a".to_string(), "cam_b".to_string()]
+    }
+
     const ZONES_ONE: &str = r#"
         [[zones]]
         id = 1
@@ -216,10 +248,13 @@ mod tests {
         let dir = unique_test_dir("rules_reload");
         let rules_path = dir.join("rules.toml");
         let zones_path = dir.join("zones.toml");
+        let cameras_path = cameras_path_in(&dir);
         std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
         std::fs::write(&zones_path, ZONES_ONE).expect("escribir zones.toml");
 
-        let shared = Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
+        let shared = Arc::new(
+            SharedConfig::load(&rules_path, &zones_path, &cameras_path).expect("carga inicial"),
+        );
         let entity = matured_entity(
             EntityClass::Person,
             RiskState::EmergencyStop {
@@ -227,7 +262,7 @@ mod tests {
                 triggered_at_ms: 0,
             },
         );
-        let zone = crate::config::zones::load_zones_from_toml_str(ZONES_ONE)
+        let zone = crate::config::zones::load_zones_from_toml_str(ZONES_ONE, &test_camera_ids())
             .expect("zona de test")
             .remove(0);
         let amarillo_zone = common::config::RiskZone {
@@ -244,9 +279,13 @@ mod tests {
             Some(Command::Warning)
         );
 
-        let _watcher =
-            ConfigWatcher::start(rules_path.clone(), zones_path.clone(), Arc::clone(&shared))
-                .expect("iniciar watcher");
+        let _watcher = ConfigWatcher::start(
+            rules_path.clone(),
+            zones_path.clone(),
+            cameras_path.clone(),
+            Arc::clone(&shared),
+        )
+        .expect("iniciar watcher");
 
         let start = Instant::now();
         std::fs::write(&rules_path, RULES_EMERGENCY_STOP).expect("sobreescribir rules.toml");
@@ -279,10 +318,13 @@ mod tests {
         let dir = unique_test_dir("zones_reload");
         let rules_path = dir.join("rules.toml");
         let zones_path = dir.join("zones.toml");
+        let cameras_path = cameras_path_in(&dir);
         std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
         std::fs::write(&zones_path, ZONES_ONE).expect("escribir zones.toml");
 
-        let shared = Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
+        let shared = Arc::new(
+            SharedConfig::load(&rules_path, &zones_path, &cameras_path).expect("carga inicial"),
+        );
         let bbox_new_zone = BBox {
             x_min: 21.0,
             y_min: 1.0,
@@ -295,13 +337,18 @@ mod tests {
                 .zones
                 .read()
                 .expect("lock")
+                .for_camera("cam_a")
                 .nearby_zones(&bbox_new_zone)
                 .is_empty()
         );
 
-        let _watcher =
-            ConfigWatcher::start(rules_path.clone(), zones_path.clone(), Arc::clone(&shared))
-                .expect("iniciar watcher");
+        let _watcher = ConfigWatcher::start(
+            rules_path.clone(),
+            zones_path.clone(),
+            cameras_path.clone(),
+            Arc::clone(&shared),
+        )
+        .expect("iniciar watcher");
 
         std::fs::write(&zones_path, ZONES_TWO).expect("sobreescribir zones.toml");
 
@@ -310,6 +357,7 @@ mod tests {
                 .zones
                 .read()
                 .expect("lock")
+                .for_camera("cam_a")
                 .nearby_zones(&bbox_new_zone)
                 .is_empty()
         });
@@ -325,13 +373,20 @@ mod tests {
         let dir = unique_test_dir("syntax_error");
         let rules_path = dir.join("rules.toml");
         let zones_path = dir.join("zones.toml");
+        let cameras_path = cameras_path_in(&dir);
         std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
         std::fs::write(&zones_path, ZONES_ONE).expect("escribir zones.toml");
 
-        let shared = Arc::new(SharedConfig::load(&rules_path, &zones_path).expect("carga inicial"));
-        let _watcher =
-            ConfigWatcher::start(rules_path.clone(), zones_path.clone(), Arc::clone(&shared))
-                .expect("iniciar watcher");
+        let shared = Arc::new(
+            SharedConfig::load(&rules_path, &zones_path, &cameras_path).expect("carga inicial"),
+        );
+        let _watcher = ConfigWatcher::start(
+            rules_path.clone(),
+            zones_path.clone(),
+            cameras_path.clone(),
+            Arc::clone(&shared),
+        )
+        .expect("iniciar watcher");
 
         std::fs::write(&rules_path, "esto no es TOML valido [[[").expect("corromper rules.toml");
 
@@ -353,6 +408,7 @@ mod tests {
                 .zones
                 .read()
                 .expect("lock")
+                .for_camera("cam_a")
                 .nearby_zones(&bbox_new_zone)
                 .is_empty()
         });
@@ -371,7 +427,10 @@ mod tests {
         let amarillo_zone = common::config::RiskZone {
             id: 1,
             name: "zona_test".to_string(),
-            polygon: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            views: vec![common::config::ZoneView {
+                camera_id: "cam_a".to_string(),
+                polygon: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            }],
             risk: RiskLevel::Yellow,
             dwell_time_ms: 500,
         };
@@ -386,5 +445,133 @@ mod tests {
                 .evaluate(&entity, &amarillo_zone),
             Some(Command::Warning)
         );
+    }
+
+    const ZONES_WITH_VIEW_IN_A: &str = r#"
+        [[zones]]
+        id = 1
+        name = "zona_test"
+        risk = "red"
+        dwell_time_ms = 500
+
+        [[zones.views]]
+        camera_id = "cam_a"
+        polygon = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+    "#;
+
+    const ZONES_WITH_NEW_VIEW_IN_B: &str = r#"
+        [[zones]]
+        id = 1
+        name = "zona_test"
+        risk = "red"
+        dwell_time_ms = 500
+
+        [[zones.views]]
+        camera_id = "cam_a"
+        polygon = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0], [0.0, 10.0]]
+
+        [[zones.views]]
+        camera_id = "cam_b"
+        polygon = [[20.0, 0.0], [30.0, 0.0], [30.0, 10.0], [20.0, 10.0]]
+    "#;
+
+    #[test]
+    fn hot_reload_applies_a_new_view_without_restarting() {
+        let dir = unique_test_dir("new_view");
+        let rules_path = dir.join("rules.toml");
+        let zones_path = dir.join("zones.toml");
+        let cameras_path = cameras_path_in(&dir);
+        std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
+        std::fs::write(&zones_path, ZONES_WITH_VIEW_IN_A).expect("escribir zones.toml");
+
+        let shared = Arc::new(
+            SharedConfig::load(&rules_path, &zones_path, &cameras_path).expect("carga inicial"),
+        );
+        let bbox_in_b = BBox {
+            x_min: 21.0,
+            y_min: 1.0,
+            x_max: 22.0,
+            y_max: 2.0,
+        };
+        let in_b = |shared: &SharedConfig| {
+            !shared
+                .zones
+                .read()
+                .expect("lock")
+                .for_camera("cam_b")
+                .nearby_zones(&bbox_in_b)
+                .is_empty()
+        };
+        assert!(!in_b(&shared), "cam_b no tiene vistas todavia");
+
+        let _watcher = ConfigWatcher::start(
+            rules_path.clone(),
+            zones_path.clone(),
+            cameras_path.clone(),
+            Arc::clone(&shared),
+        )
+        .expect("iniciar watcher");
+        std::fs::write(&zones_path, ZONES_WITH_NEW_VIEW_IN_B).expect("sobreescribir zones.toml");
+
+        assert!(
+            wait_until(Duration::from_millis(500), || in_b(&shared)),
+            "la vista nueva de cam_b no se aplico en caliente"
+        );
+        assert!(
+            shared
+                .zones
+                .read()
+                .expect("lock")
+                .for_camera("cam_a")
+                .nearby_zones(&bbox_in_b)
+                .is_empty(),
+            "la vista de cam_b no debe aparecer en cam_a"
+        );
+    }
+
+    #[test]
+    fn startup_fails_when_cameras_toml_is_missing_or_has_no_cameras() {
+        let dir = unique_test_dir("no_cameras");
+        let rules_path = dir.join("rules.toml");
+        let zones_path = dir.join("zones.toml");
+        std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
+        std::fs::write(&zones_path, ZONES_ONE).expect("escribir zones.toml");
+
+        let missing = dir.join("cameras.toml");
+        let err = SharedConfig::load(&rules_path, &zones_path, &missing)
+            .err()
+            .expect("sin cameras.toml debe fallar");
+        assert!(err.contains("cameras.toml"), "{err}");
+
+        std::fs::write(&missing, "# vacio\n").expect("escribir cameras.toml");
+        let err = SharedConfig::load(&rules_path, &zones_path, &missing)
+            .err()
+            .expect("sin camaras debe fallar");
+        assert!(err.contains("ninguna camara"), "{err}");
+    }
+
+    #[test]
+    fn reload_keeps_the_previous_zones_when_cameras_toml_disappears() {
+        let dir = unique_test_dir("cameras_gone");
+        let rules_path = dir.join("rules.toml");
+        let zones_path = dir.join("zones.toml");
+        let cameras_path = cameras_path_in(&dir);
+        std::fs::write(&rules_path, RULES_WARNING_ONLY).expect("escribir rules.toml");
+        std::fs::write(&zones_path, ZONES_WITH_VIEW_IN_A).expect("escribir zones.toml");
+        let shared = Arc::new(
+            SharedConfig::load(&rules_path, &zones_path, &cameras_path).expect("carga inicial"),
+        );
+
+        std::fs::remove_file(&cameras_path).expect("borrar cameras.toml");
+        reload_zones(&zones_path, &cameras_path, &shared);
+
+        let still_there = shared
+            .zones
+            .read()
+            .expect("lock")
+            .for_camera("cam_a")
+            .zone_by_id(1)
+            .is_some();
+        assert!(still_there, "la recarga fallida no debe tocar la config");
     }
 }

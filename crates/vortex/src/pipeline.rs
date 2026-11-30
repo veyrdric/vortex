@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::env::VarError;
 
-use common::config::{RiskLevel, RiskZone};
+use common::config::RiskLevel;
 use common::detection::{BBox, Detection, Frame};
 use common::homography::{self, Matrix3, QuadPoints};
 use common::messages::EvidenceEvent;
@@ -14,10 +14,18 @@ use serde_json::{Map, Value, json};
 use crate::config::watcher::SharedConfig;
 use crate::fsm::states::{EntityClass, RiskState, TrackedEntity};
 use crate::fsm::transitions::RulesEngine as HysteresisRules;
-use crate::geometry::rtree::ZoneIndex;
+#[cfg(test)]
+use crate::geometry::rtree::ZonesByCamera;
+use crate::geometry::rtree::{IndexedZone, ZoneIndex};
 use crate::geometry::sat::polygons_intersect;
 use crate::incidents::{Authorization, IncidentTracker};
 use crate::rules::engine::Command;
+
+/// Una entidad es un track de UNA camara: `(camera_id, track_id)`. Cada
+/// proceso de vision numera sus tracks desde 1, asi que el track 3 de la
+/// camara 1 y el track 3 de la camara 2 son dos personas distintas. Con
+/// SENTINEL el `track_id` ya es global y el par sigue valiendo igual (ADR-15).
+pub type EntityKey = (String, u64);
 
 /// Umbral de limpieza de entidades: si no se ve un track_id por mas de esto
 /// (medido en timestamp_ms del propio frame sensado, no reloj de CPU), se
@@ -366,8 +374,8 @@ fn severity(risk: RiskLevel) -> u8 {
 /// Entre las zonas cuyo poligono realmente intersecta (confirmado por SAT),
 /// elige la de mayor severidad. Una zona roja anidada dentro de un perimetro
 /// amarillo siempre prevalece sobre el perimetro que la contiene.
-fn most_severe_zone(zones: Vec<&RiskZone>) -> Option<&RiskZone> {
-    zones.into_iter().max_by_key(|z| severity(z.risk))
+fn most_severe_zone(zones: Vec<&IndexedZone>) -> Option<&IndexedZone> {
+    zones.into_iter().max_by_key(|z| severity(z.zone.risk))
 }
 
 fn bounding_box_of(polygon: &[(f64, f64)]) -> BBox {
@@ -452,8 +460,8 @@ pub struct FrameProcessingResult {
 pub fn process_frame(
     frame: &Frame,
     homography: &Matrix3,
-    entities: &mut HashMap<u64, TrackedEntity>,
-    last_seen_ms: &mut HashMap<u64, u64>,
+    entities: &mut HashMap<EntityKey, TrackedEntity>,
+    last_seen_ms: &mut HashMap<EntityKey, u64>,
     shared: &SharedConfig,
     hysteresis_rules: &HysteresisRules,
     incidents: &mut IncidentTracker,
@@ -479,8 +487,8 @@ pub fn process_frame(
 pub fn process_frame_with(
     frame: &Frame,
     projection: &FloorProjection,
-    entities: &mut HashMap<u64, TrackedEntity>,
-    last_seen_ms: &mut HashMap<u64, u64>,
+    entities: &mut HashMap<EntityKey, TrackedEntity>,
+    last_seen_ms: &mut HashMap<EntityKey, u64>,
     shared: &SharedConfig,
     hysteresis_rules: &HysteresisRules,
     incidents: &mut IncidentTracker,
@@ -488,9 +496,9 @@ pub fn process_frame_with(
     let homography = &projection.homography;
     let mut events = Vec::new();
     let mut tracks = Vec::new();
-    let mut detected_ids: HashSet<u64> = HashSet::new();
+    let mut detected_ids: HashSet<EntityKey> = HashSet::new();
 
-    let zones = match shared.zones.read() {
+    let all_zones = match shared.zones.read() {
         Ok(guard) => guard,
         Err(err) => {
             tracing::error!(%err, "lock de zonas envenenado, se descarta el frame");
@@ -500,6 +508,8 @@ pub fn process_frame_with(
             };
         }
     };
+    // Un cuadro se evalua solo contra las zonas con vista en SU camara.
+    let zones = all_zones.for_camera(&frame.camera_id);
     let rule_engine = match shared.rules.read() {
         Ok(guard) => guard,
         Err(err) => {
@@ -538,10 +548,11 @@ pub fn process_frame_with(
             continue;
         };
 
-        last_seen_ms.insert(detection.track_id, frame.timestamp_ms);
-        detected_ids.insert(detection.track_id);
+        let key: EntityKey = (frame.camera_id.clone(), detection.track_id);
+        last_seen_ms.insert(key.clone(), frame.timestamp_ms);
+        detected_ids.insert(key.clone());
         let entity = entities
-            .entry(detection.track_id)
+            .entry(key)
             .or_insert_with(|| TrackedEntity::new(detection.track_id, class));
         entity.class = class;
         entity.push_position(
@@ -550,17 +561,21 @@ pub fn process_frame_with(
             frame.timestamp_ms,
             POSITION_HISTORY_MAX_LEN,
         );
-        release_orphaned_latch(entity, &zones);
+        release_orphaned_latch(entity, zones);
 
         let world_bbox = bounding_box_of(&polygon_world);
         let candidates = zones.nearby_zones(&world_bbox);
-        let confirmed: Vec<&RiskZone> = candidates
+        let confirmed: Vec<&IndexedZone> = candidates
             .into_iter()
-            .filter(|zone| polygons_intersect(&polygon_world, &zone.polygon))
+            .filter(|hit| polygons_intersect(&polygon_world, &hit.polygon))
             .collect();
         let active_zone = most_severe_zone(confirmed);
 
-        entity.update_state(active_zone, hysteresis_rules, frame.timestamp_ms);
+        entity.update_state(
+            active_zone.map(|hit| &hit.zone),
+            hysteresis_rules,
+            frame.timestamp_ms,
+        );
 
         tracks.push(TrackSnapshot {
             track_id: entity.track_id,
@@ -570,12 +585,14 @@ pub fn process_frame_with(
             in_zone: active_zone.is_some(),
         });
 
-        if let Some(zone) = active_zone
+        if let Some(hit) = active_zone
+            && let zone = &hit.zone
             && let Some(decision) = rule_engine.evaluate_with_rule(entity, zone)
             && let Some(opened) = incidents.on_authorized(Authorization {
                 track_id: entity.track_id,
                 zone_id: zone.id,
                 zone,
+                polygon: &hit.polygon,
                 camera_id: &frame.camera_id,
                 class: entity.class.as_str(),
                 rule: decision.rule,
@@ -600,38 +617,49 @@ pub fn process_frame_with(
     // ausencia) vuelve a Safe, en vez de quedar pausada indefinidamente hasta
     // el barrido de limpieza de 2s. No usa la tolerancia de salida de
     // `update_state`: "no se la ve" no es "se la ve afuera".
-    for (track_id, entity) in entities.iter_mut() {
-        if detected_ids.contains(track_id) {
+    //
+    // Los tres barridos recorren SOLO las entidades de la camara de este
+    // cuadro. El `timestamp_ms` de un cuadro es el reloj de su camara: medir
+    // contra el con la hora de otra camara marcaria ausente, limpiaria o
+    // cerraria a una persona que su propia camara sigue viendo.
+    for (key, entity) in entities.iter_mut() {
+        if key.0 != frame.camera_id || detected_ids.contains(key) {
             continue;
         }
-        // "No vino en ESTE frame" no es "no se la ve": con varias camaras el
-        // frame de una no dice nada sobre lo que ve la otra. Lo que decide es
-        // hace cuanto se la vio por ultima vez, venga de donde venga.
+        // "No vino en ESTE frame" no es "no se la ve": decide hace cuanto se
+        // la vio por ultima vez, en el reloj de esta misma camara.
         let absent_ms = last_seen_ms
-            .get(track_id)
+            .get(key)
             .map_or(u64::MAX, |seen| frame.timestamp_ms.saturating_sub(*seen));
         if absent_ms <= ABSENT_GRACE_MS {
             continue;
         }
-        release_orphaned_latch(entity, &zones);
+        release_orphaned_latch(entity, zones);
         entity.mark_absent();
     }
 
-    let stale: Vec<u64> = last_seen_ms
+    let stale: Vec<EntityKey> = last_seen_ms
         .iter()
-        .filter(|&(_, &seen)| frame.timestamp_ms.saturating_sub(seen) > STALE_ENTITY_TIMEOUT_MS)
-        .map(|(&track_id, _)| track_id)
+        .filter(|&(key, &seen)| {
+            key.0 == frame.camera_id
+                && frame.timestamp_ms.saturating_sub(seen) > STALE_ENTITY_TIMEOUT_MS
+        })
+        .map(|(key, _)| key.clone())
         .collect();
-    for track_id in stale {
-        entities.remove(&track_id);
-        last_seen_ms.remove(&track_id);
-        tracing::info!(track_id, "entidad limpiada por inactividad (>2s sin verse)");
+    for key in stale {
+        entities.remove(&key);
+        last_seen_ms.remove(&key);
+        tracing::info!(
+            camera_id = %key.0,
+            track_id = key.1,
+            "entidad limpiada por inactividad (>2s sin verse)"
+        );
     }
 
     // Despues del barrido de rancias, no antes: el motivo de cierre depende
     // de si la entidad sigue en `entities` (`left_zone`) o ya se borro
     // (`entity_lost`).
-    for closed in incidents.sweep(frame.timestamp_ms, entities) {
+    for closed in incidents.sweep(frame.timestamp_ms, &frame.camera_id, entities) {
         tracing::info!(
             "[ALERTA] incidente {} cerrado: motivo={:?}, ultima autorizacion={}",
             closed.incident_id,
@@ -806,11 +834,13 @@ mod tests {
         use crate::rules::engine::RuleEngine;
         use std::sync::RwLock;
 
-        let zonas = load_zones_from_toml_str(ZONA_MODO_TOML).expect("zona de test valida");
+        let camaras = vec!["cam_modo".to_string()];
+        let zonas =
+            load_zones_from_toml_str(ZONA_MODO_TOML, &camaras).expect("zona de test valida");
         let reglas = RuleEngine::from_toml_str("").expect("tabla de reglas vacia valida");
         SharedConfig {
             rules: RwLock::new(reglas),
-            zones: RwLock::new(ZoneIndex::nuevo(zonas)),
+            zones: RwLock::new(ZonesByCamera::nuevo(&zonas, &camaras)),
         }
     }
 
@@ -867,7 +897,9 @@ mod tests {
         let in_zone = mensaje["tracks"][0]["epp"]["person"]
             .as_bool()
             .expect("el track de la persona trae su in_zone");
-        let entidad = entities.remove(&42).expect("la persona quedo registrada");
+        let entidad = entities
+            .remove(&("cam_modo".to_string(), 42))
+            .expect("la persona quedo registrada");
         (in_zone, entidad)
     }
 
