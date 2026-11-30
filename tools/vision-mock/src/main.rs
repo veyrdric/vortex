@@ -39,6 +39,8 @@
 //! cargo run -p vision-mock -- compliant
 //! cargo run -p vision-mock -- flickering
 //! cargo run -p vision-mock -- stress
+//! cargo run -p vision-mock -- person_ppe        # persona + no_helmet + no_vest
+//! cargo run -p vision-mock -- lab               # persona + coat + no_mask (VIS-01)
 //!
 //! # Dos camaras a la vez: cada mock con su camera_id y sus puertos
 //! cargo run -p vision-mock -- intruder --camera-id cam_industrial_01
@@ -195,6 +197,12 @@ enum Scenario {
     Compliant,
     Flickering,
     Stress,
+    /// Una persona quieta en la zona con la caja de la falta de casco en la
+    /// cabeza y la de chaleco en el torso, encimadas (ppe-11s, ADR-16).
+    PersonPpe,
+    /// Como lo manda el pipeline de laboratorio (VIS-01): persona con bata y
+    /// la falta de mascarilla deducida con la caja idéntica a la de la persona.
+    Lab,
     Stopped,
 }
 
@@ -205,6 +213,8 @@ impl Scenario {
             "compliant" => Some(Scenario::Compliant),
             "flickering" => Some(Scenario::Flickering),
             "stress" => Some(Scenario::Stress),
+            "person_ppe" => Some(Scenario::PersonPpe),
+            "lab" => Some(Scenario::Lab),
             "stop" => Some(Scenario::Stopped),
             _ => None,
         }
@@ -216,6 +226,8 @@ impl Scenario {
             Scenario::Compliant => "compliant",
             Scenario::Flickering => "flickering",
             Scenario::Stress => "stress",
+            Scenario::PersonPpe => "person_ppe",
+            Scenario::Lab => "lab",
             Scenario::Stopped => "stop",
         }
     }
@@ -361,8 +373,57 @@ impl SimulationState {
                 step_flickering(&mut self.flickering, &mut self.flickering_ciclo)
             }
             Scenario::Stress => step_stress(&mut self.stress),
+            Scenario::PersonPpe => scene_person_ppe(),
+            Scenario::Lab => scene_lab(),
         }
     }
+}
+
+/// Caja de la persona de los escenarios `person_ppe` y `lab`, en píxeles. Los
+/// pies (centro del borde de abajo) quedan en (960, 600): dentro de la zona
+/// simulada (X 700-1200, Y 250-750).
+const SCENE_PERSON_BOX: [f64; 4] = [920.0, 400.0, 1000.0, 600.0];
+
+fn caja(
+    track_id: u64,
+    class_id: u32,
+    class_name: &str,
+    confidence: f32,
+    bbox: [f64; 4],
+) -> Detection {
+    // Mismo ruido de confianza que el resto de las entidades simuladas.
+    let ruido = tiny_noise() * 0.03;
+    Detection {
+        track_id,
+        class_id,
+        class_name: class_name.to_string(),
+        confidence: (confidence + ruido).clamp(0.5, 0.99),
+        bbox,
+    }
+}
+
+/// PERSON_PPE — como `ppe-11s`: cinco clases con tracks separados. La persona
+/// no lleva casco ni chaleco: las dos cajas de falta caen dentro de la suya,
+/// una sobre la otra. VORTEX tiene que verlas como UNA persona con dos faltas
+/// y abrir un solo incidente.
+fn scene_person_ppe() -> Vec<Detection> {
+    vec![
+        caja(1, 0, "person", 0.93, SCENE_PERSON_BOX),
+        caja(101, 1, "no_helmet", 0.91, [930.0, 400.0, 990.0, 440.0]),
+        caja(102, 3, "no_vest", 0.87, [925.0, 440.0, 995.0, 520.0]),
+    ]
+}
+
+/// LAB — como lo manda VIS-01 (YOLOE): la persona, su bata (`coat`) y la
+/// falta de mascarilla deducida con LA MISMA caja que la persona y un track
+/// propio (`2_000_000 + id`). VORTEX tiene que asignarla a la persona y abrir
+/// un solo incidente con `violations: ["no_mask"]`.
+fn scene_lab() -> Vec<Detection> {
+    vec![
+        caja(1, 0, "person", 0.93, SCENE_PERSON_BOX),
+        caja(7, 7, "coat", 0.88, [925.0, 440.0, 995.0, 560.0]),
+        caja(2_000_001, 6, "no_mask", 0.90, SCENE_PERSON_BOX),
+    ]
 }
 
 /// INTRUDER / COMPLIANT — trayectoria: izquierda (x=100) -> derecha (x=1400),
@@ -504,7 +565,7 @@ fn imprimir_banner(scenario_inicial: Scenario, config: &MockConfig) {
     println!("  Endpoints de control:");
     println!("    GET  /scenario       -> escenario activo");
     println!(
-        "    POST /scenario       body: {{\"scenario\": \"intruder\"|\"compliant\"|\"flickering\"|\"stress\"|\"stop\"}}"
+        "    POST /scenario       body: {{\"scenario\": \"intruder\"|\"compliant\"|\"flickering\"|\"stress\"|\"person_ppe\"|\"lab\"|\"stop\"}}"
     );
     println!("    POST /scenario/stop  -> silencio total (sin enviar detecciones)");
     println!();
@@ -622,7 +683,7 @@ async fn set_scenario(State(state): State<AppState>, Json(body): Json<Value>) ->
     else {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"error": "escenario invalido, esperaba uno de: intruder, compliant, flickering, stress, stop"})),
+            Json(json!({"error": "escenario invalido, esperaba uno de: intruder, compliant, flickering, stress, person_ppe, lab, stop"})),
         )
             .into_response();
     };
@@ -795,11 +856,55 @@ mod tests {
             Scenario::Compliant,
             Scenario::Flickering,
             Scenario::Stress,
+            Scenario::PersonPpe,
+            Scenario::Lab,
             Scenario::Stopped,
         ] {
             assert_eq!(Scenario::from_str_opt(scenario.as_str()), Some(scenario));
         }
         assert_eq!(Scenario::from_str_opt("no_existe"), None);
+    }
+
+    fn classes(detections: &[Detection]) -> Vec<&str> {
+        detections.iter().map(|d| d.class_name.as_str()).collect()
+    }
+
+    /// Fraccion del area de `inner` que cae dentro de `outer`.
+    fn fraction_inside(inner: &[f64; 4], outer: &[f64; 4]) -> f64 {
+        let w = (inner[2].min(outer[2]) - inner[0].max(outer[0])).max(0.0);
+        let h = (inner[3].min(outer[3]) - inner[1].max(outer[1])).max(0.0);
+        w * h / ((inner[2] - inner[0]) * (inner[3] - inner[1]))
+    }
+
+    #[test]
+    fn person_ppe_sends_a_person_with_the_two_missing_boxes_on_top_of_her() {
+        let detections = SimulationState::new().tick(Scenario::PersonPpe);
+
+        assert_eq!(classes(&detections), ["person", "no_helmet", "no_vest"]);
+        let ids: Vec<u64> = detections.iter().map(|d| d.track_id).collect();
+        assert_eq!(ids.len(), 3);
+        assert!(ids[0] != ids[1] && ids[1] != ids[2] && ids[0] != ids[2]);
+        for missing in &detections[1..] {
+            assert_eq!(fraction_inside(&missing.bbox, &detections[0].bbox), 1.0);
+        }
+        assert!(detection_in_zone(&detections[0]), "la persona esta en zona");
+    }
+
+    #[test]
+    fn lab_sends_the_deduced_missing_mask_with_the_persons_own_box() {
+        let detections = SimulationState::new().tick(Scenario::Lab);
+
+        assert_eq!(classes(&detections), ["person", "coat", "no_mask"]);
+        assert_eq!(
+            detections[2].bbox, detections[0].bbox,
+            "VIS-01 manda la falta con la caja de la persona"
+        );
+        assert_eq!(detections[2].track_id, 2_000_001);
+        assert_eq!(
+            fraction_inside(&detections[1].bbox, &detections[0].bbox),
+            1.0
+        );
+        assert!(detection_in_zone(&detections[0]));
     }
 
     #[tokio::test]
