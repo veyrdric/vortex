@@ -55,6 +55,13 @@ pub struct IncidentOpened {
     /// de logs anteriores a VORTEX-85, que no lo tienen y siguen verificando.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zone: Option<ZoneSnapshot>,
+    /// Lo que le falta a la persona, con el nombre de la clase negativa de
+    /// cada prenda (`no_helmet`, `no_vest`, `no_mask`, `no_coat`), en el orden
+    /// fijo de ADR-16. Vacio si el incidente no es por una falta. Se omite si
+    /// esta vacio para que las lineas de antes de VORTEX-91 sigan leyendose y
+    /// verificandose.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<String>,
 }
 
 /// Copia de una zona en el momento en que se abrio un incidente (VORTEX-85).
@@ -77,6 +84,11 @@ pub struct IncidentClosed {
     /// se decidio cerrarlo: asi la duracion registrada es la real.
     pub timestamp_ms: u64,
     pub reason: CloseReason,
+    /// Todas las faltas que se vieron durante el incidente, no solo las de la
+    /// apertura: si mientras estaba abierto aparecio otra, esta aca (ADR-16).
+    /// Vacio en los cierres que no decide VORTEX (`engine_restarted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub violations: Vec<String>,
 }
 
 /// VORTEX arranco. Es el primer mensaje de cada socket de evidencia, antes
@@ -151,6 +163,7 @@ mod tests {
             command: "emergency_stop".to_string(),
             timestamp_ms: 1_700_000_000_000,
             zone: Some(zone_snapshot()),
+            violations: Vec::new(),
         })
     }
 
@@ -167,6 +180,7 @@ mod tests {
             incident_id: "0192f0c4-7a3b-7c2d-9e1f-0123456789ab".to_string(),
             timestamp_ms: 1_700_000_002_000,
             reason,
+            violations: Vec::new(),
         })
     }
 
@@ -218,6 +232,58 @@ mod tests {
                 "zone_id"
             ]
         );
+    }
+
+    #[test]
+    fn violations_are_written_only_when_there_are_some_and_round_trip() {
+        let mut event = opened();
+        if let EvidenceEvent::IncidentOpened(o) = &mut event {
+            o.violations = vec!["no_helmet".to_string(), "no_vest".to_string()];
+        }
+        let json = serde_json::to_string(&event).expect("serializa");
+        let value: serde_json::Value = serde_json::from_str(&json).expect("JSON valido");
+        assert_eq!(
+            value["violations"],
+            serde_json::json!(["no_helmet", "no_vest"])
+        );
+        let back: EvidenceEvent = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back, event);
+
+        let mut event = closed(CloseReason::LeftZone);
+        if let EvidenceEvent::IncidentClosed(c) = &mut event {
+            c.violations = vec!["no_mask".to_string()];
+        }
+        let json = serde_json::to_string(&event).expect("serializa");
+        assert!(json.contains(r#""violations":["no_mask"]"#), "{json}");
+        let back: EvidenceEvent = serde_json::from_str(&json).expect("deserializa");
+        assert_eq!(back, event);
+    }
+
+    #[test]
+    fn without_violations_the_key_is_not_written() {
+        for event in [opened(), closed(CloseReason::EntityLost)] {
+            let json = serde_json::to_string(&event).expect("serializa");
+            assert!(!json.contains("violations"), "{json}");
+        }
+    }
+
+    #[test]
+    fn a_line_from_before_violations_still_deserializes_with_an_empty_list() {
+        let opened_raw = r#"{"type":"incident_opened","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","track_id":7,"zone_id":3,"camera_id":"cam_industrial_01","class":"no_helmet","rule":"no_helmet_red_emergency","command":"emergency_stop","timestamp_ms":1700000000000}"#;
+        let EvidenceEvent::IncidentOpened(o) =
+            serde_json::from_str(opened_raw).expect("deserializa")
+        else {
+            panic!("no es una apertura");
+        };
+        assert!(o.violations.is_empty());
+
+        let closed_raw = r#"{"type":"incident_closed","incident_id":"0192f0c4-7a3b-7c2d-9e1f-0123456789ab","timestamp_ms":1700000002000,"reason":"left_zone"}"#;
+        let EvidenceEvent::IncidentClosed(c) =
+            serde_json::from_str(closed_raw).expect("deserializa")
+        else {
+            panic!("no es un cierre");
+        };
+        assert!(c.violations.is_empty());
     }
 
     #[test]

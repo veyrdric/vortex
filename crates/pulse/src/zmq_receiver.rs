@@ -72,7 +72,11 @@ enum BufferAction {
 
 /// Traduce un `incident_opened` al mensaje `alert` que el front ya entiende:
 /// `{"type":"alert", "track_id", "zone" (nombre), "action", "timestamp_ms",
-/// "class", "rule", "camera_id", "incident_id", "zone_snapshot"}`.
+/// "class", "rule", "camera_id", "incident_id", "zone_snapshot", "violations"}`.
+///
+/// `violations` es la lista de lo que le falta a la persona (ADR-16), siempre
+/// presente: `[]` si el incidente no es por una falta. VORTEX no la manda si
+/// esta vacia, pero el front recibe siempre la misma forma.
 ///
 /// `zone_snapshot` es la zona tal como la evaluo el motor (VORTEX-85), en
 /// pixeles y con las claves de `GET /zones` (`name`, `risk`, `polygon`), o
@@ -132,11 +136,14 @@ fn translate_opened(
         "camera_id": opened.camera_id,
         "incident_id": opened.incident_id,
         "zone_snapshot": zone_snapshot,
+        "violations": opened.violations,
     })
 }
 
 /// Traduce un `incident_closed` a
-/// `{"type":"incident_closed", "incident_id", "timestamp_ms", "reason"}`. El
+/// `{"type":"incident_closed", "incident_id", "timestamp_ms", "reason",
+/// "violations"}`. `violations` son todas las faltas vistas durante el
+/// incidente (ADR-16), siempre presente. El
 /// front ignora los `type` que no conoce, asi que este mensaje no lo rompe;
 /// un ticket propio del front lo va a usar para cerrar la alerta en pantalla.
 fn translate_closed(closed: &IncidentClosed) -> Value {
@@ -145,6 +152,7 @@ fn translate_closed(closed: &IncidentClosed) -> Value {
         "incident_id": closed.incident_id,
         "timestamp_ms": closed.timestamp_ms,
         "reason": closed.reason,
+        "violations": closed.violations,
     })
 }
 
@@ -247,10 +255,19 @@ pub fn handle_message(
 /// mensaje TAL CUAL al broadcast de WebSocket: VORTEX ya lo emite en el
 /// formato que espera el dashboard, no hace falta traducirlo ni tocar el
 /// ring buffer de incidentes (esto no es una alerta).
+///
+/// Cada caja del cuadro trae su `class`, y las personas su `ppe` (ADR-16).
+/// Como el mensaje no se reconstruye, esos campos llegan al dashboard sin que
+/// PULSE tenga que conocerlos.
 pub fn spawn_telemetry(bind_addr: String, ws_tx: broadcast::Sender<String>) {
     run_pull_loop(bind_addr, "telemetria", move |raw_json| {
-        let _ = ws_tx.send(raw_json);
+        relay_telemetry(raw_json, &ws_tx);
     });
+}
+
+/// Pasa un cuadro de telemetria al WebSocket sin tocarlo.
+fn relay_telemetry(raw_json: String, ws_tx: &broadcast::Sender<String>) {
+    let _ = ws_tx.send(raw_json);
 }
 
 /// Skeleton compartido: bindea un PULL, y por cada mensaje recibido llama a
@@ -381,6 +398,7 @@ mod tests {
                 risk: RiskLevel::Red,
                 polygon: vec![(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
             }),
+            violations: Vec::new(),
         }
     }
 
@@ -404,6 +422,7 @@ mod tests {
             incident_id: "0192f0c4-7a3b-7c2d-9e1f-0123456789ab".to_string(),
             timestamp_ms: 1_234_569_890,
             reason: CloseReason::EntityLost,
+            violations: Vec::new(),
         }
     }
 
@@ -513,6 +532,7 @@ mod tests {
                 "timestamp_ms",
                 "track_id",
                 "type",
+                "violations",
                 "zone",
                 "zone_snapshot"
             ]
@@ -646,8 +666,98 @@ mod tests {
                 "incident_id": "0192f0c4-7a3b-7c2d-9e1f-0123456789ab",
                 "timestamp_ms": 1_234_569_890u64,
                 "reason": "entity_lost",
+                "violations": [],
             })
         );
+    }
+
+    #[test]
+    fn violations_go_in_the_alert_and_in_the_buffer_row() {
+        let mut with_violations = opened(1);
+        with_violations.violations = vec!["no_helmet".to_string(), "no_vest".to_string()];
+        let raw = serialized(EvidenceEvent::IncidentOpened(with_violations));
+        let (ws_message, buffer) = incident(route_message(&raw, &one_zone(), &identity()));
+
+        assert_eq!(ws_message["violations"], json!(["no_helmet", "no_vest"]));
+        assert_eq!(buffer, BufferAction::Store);
+
+        // La fila de `/incidents` es el mismo mensaje que la alerta.
+        let state = test_state();
+        handle_message(&raw, &one_zone(), &state.ws_tx, &state);
+        let rows = state.recent_incidents(10);
+        assert_eq!(rows[0]["violations"], json!(["no_helmet", "no_vest"]));
+    }
+
+    #[test]
+    fn an_opening_without_violations_sends_an_empty_list() {
+        let raw = serialized(EvidenceEvent::IncidentOpened(opened(1)));
+        let (ws_message, _) = incident(route_message(&raw, &one_zone(), &identity()));
+        assert_eq!(ws_message["violations"], json!([]));
+    }
+
+    #[test]
+    fn the_close_carries_all_the_violations_and_updates_the_buffer_row() {
+        let mut first = opened(1);
+        first.violations = vec!["no_helmet".to_string()];
+        let mut last = closed();
+        last.violations = vec!["no_helmet".to_string(), "no_vest".to_string()];
+
+        let zones_path = one_zone();
+        let state = test_state();
+        handle_message(
+            &serialized(EvidenceEvent::IncidentOpened(first)),
+            &zones_path,
+            &state.ws_tx,
+            &state,
+        );
+        let mut ws_rx = state.ws_tx.subscribe();
+        handle_message(
+            &serialized(EvidenceEvent::IncidentClosed(last)),
+            &zones_path,
+            &state.ws_tx,
+            &state,
+        );
+
+        let close: Value = serde_json::from_str(&ws_rx.try_recv().expect("cierre")).expect("JSON");
+        assert_eq!(close["violations"], json!(["no_helmet", "no_vest"]));
+        let rows = state.recent_incidents(10);
+        assert_eq!(
+            rows[0]["violations"],
+            json!(["no_helmet", "no_vest"]),
+            "la fila muestra todas las faltas vistas, no solo las de la apertura"
+        );
+    }
+
+    #[test]
+    fn the_telemetry_frame_passes_with_class_and_ppe_untouched() {
+        let frame = json!({
+            "type": "frame",
+            "ts": 1,
+            "camera_id": "cam_industrial_01",
+            "tracks": [{
+                "id": 1,
+                "bbox": [0.1, 0.1, 0.2, 0.5],
+                "state": "safe",
+                "class": "person",
+                "ppe": {
+                    "helmet": "missing",
+                    "vest": "present",
+                    "mask": "unknown",
+                    "coat": "unknown"
+                },
+                "epp": {"person": false}
+            }]
+        })
+        .to_string();
+        let (ws_tx, mut ws_rx) = broadcast::channel(4);
+
+        relay_telemetry(frame.clone(), &ws_tx);
+
+        let received = ws_rx.try_recv().expect("el cuadro llega");
+        assert_eq!(received, frame, "se reenvia tal cual");
+        let value: Value = serde_json::from_str(&received).expect("JSON");
+        assert_eq!(value["tracks"][0]["class"], "person");
+        assert_eq!(value["tracks"][0]["ppe"]["helmet"], "missing");
     }
 
     #[test]
@@ -709,7 +819,13 @@ mod tests {
             serde_json::from_str(&ws_rx.try_recv().expect("incident_closed")).expect("JSON");
         assert_eq!(
             sorted_keys(&close),
-            vec!["incident_id", "reason", "timestamp_ms", "type"]
+            vec![
+                "incident_id",
+                "reason",
+                "timestamp_ms",
+                "type",
+                "violations"
+            ]
         );
     }
 
@@ -733,6 +849,7 @@ mod tests {
             incident_id: "cerrado".to_string(),
             timestamp_ms: 1_234_562_000,
             reason: CloseReason::LeftZone,
+            violations: Vec::new(),
         });
 
         let started = r#"{"type":"engine_started","timestamp_ms":1234599000}"#;
@@ -757,6 +874,7 @@ mod tests {
                 "incident_id": "abierto",
                 "timestamp_ms": 1_234_599_000u64,
                 "reason": "engine_restarted",
+                "violations": [],
             })
         );
         assert!(

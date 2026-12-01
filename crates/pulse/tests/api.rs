@@ -1077,6 +1077,7 @@ fn incident_opened(incident_id: &str, timestamp_ms: u64) -> IncidentOpened {
         command: "emergency_stop".to_string(),
         timestamp_ms,
         zone: None,
+        violations: Vec::new(),
     }
 }
 

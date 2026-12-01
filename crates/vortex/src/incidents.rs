@@ -26,6 +26,16 @@
 //! de esa camara y no dice nada de lo que ve la otra (VORTEX-26, VORTEX-89). Pasar de una
 //! zona amarilla a una roja son dos incidentes, porque cambia la clave.
 //!
+//! Una persona sin casco y sin chaleco es UN incidente (ADR-16): la entidad es
+//! la persona y la regla ganadora es una sola. Lo que le falta va en
+//! `violations`. Si mientras el incidente esta abierto aparece otra falta que
+//! no cambia la regla ganadora, el incidente sigue siendo el mismo y la falta
+//! se suma a su lista, que sale en el cierre. Si la nueva falta SI cambia la
+//! regla ganadora (por ejemplo, falta primero el chaleco y despues el casco, y
+//! gana `no_helmet`), la clave cambia y es otro incidente: el motor ya se
+//! comporta asi cuando cambia la regla ganadora, y no se inventa otro
+//! comportamiento (VORTEX-91, hallazgo).
+//!
 //! Los incidentes viven solo en esta memoria. Si VORTEX se cae con uno
 //! abierto, su cierre no lo manda VORTEX: al volver a arrancar anuncia
 //! `engine_started` (ver `network::announce_engine_started`), y BLACKBOX y
@@ -44,6 +54,7 @@ use uuid::Uuid;
 
 use crate::fsm::states::TrackedEntity;
 use crate::pipeline::{EntityKey, STALE_ENTITY_TIMEOUT_MS};
+use crate::ppe::violation_rank;
 
 /// Lo que identifica a un incidente.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -58,6 +69,20 @@ struct IncidentKey {
 struct OpenIncident {
     incident_id: String,
     last_authorized_ms: u64,
+    /// Todas las faltas vistas desde que abrio, sin repetir y en el orden
+    /// fijo de ADR-16.
+    violations: Vec<String>,
+}
+
+impl OpenIncident {
+    fn add_violations(&mut self, seen: &[&str]) {
+        for name in seen {
+            if !self.violations.iter().any(|v| v == name) {
+                self.violations.push((*name).to_string());
+            }
+        }
+        self.violations.sort_by_key(|v| violation_rank(v));
+    }
 }
 
 /// Una autorizacion de comando, tal como la resolvio el motor en un cuadro.
@@ -78,6 +103,10 @@ pub struct Authorization<'a> {
     pub rule: &'a str,
     pub command: &'a str,
     pub timestamp_ms: u64,
+    /// Las faltas que tuvieron una regla con comando en ESTE cuadro (no solo
+    /// la ganadora), en el orden fijo de ADR-16. Vacio si la ganadora no es
+    /// una falta.
+    pub violations: &'a [&'a str],
 }
 
 /// Incidentes abiertos del motor. Vive mientras vive el proceso de VORTEX.
@@ -131,25 +160,28 @@ impl IncidentTracker {
                 // cuadros pueden llegar con relojes levemente desfasados, y la
                 // ultima autorizacion no puede retroceder.
                 incident.last_authorized_ms = incident.last_authorized_ms.max(auth.timestamp_ms);
+                incident.add_violations(auth.violations);
                 return None;
             }
             self.pending_closed.push(IncidentClosed {
                 incident_id: incident.incident_id.clone(),
                 timestamp_ms: incident.last_authorized_ms,
                 reason: CloseReason::LeftZone,
+                violations: incident.violations.clone(),
             });
         }
 
         // UUID v7: unico aunque VORTEX se reinicie (los track_id vuelven a
         // empezar de 1 en cada arranque) y ordenable por tiempo.
         let incident_id = Uuid::now_v7().to_string();
-        self.open.insert(
-            key,
-            OpenIncident {
-                incident_id: incident_id.clone(),
-                last_authorized_ms: auth.timestamp_ms,
-            },
-        );
+        let mut incident = OpenIncident {
+            incident_id: incident_id.clone(),
+            last_authorized_ms: auth.timestamp_ms,
+            violations: Vec::new(),
+        };
+        incident.add_violations(auth.violations);
+        let violations = incident.violations.clone();
+        self.open.insert(key, incident);
 
         Some(IncidentOpened {
             incident_id,
@@ -165,6 +197,7 @@ impl IncidentTracker {
                 risk: auth.zone.risk,
                 polygon: auth.polygon.to_vec(),
             }),
+            violations,
         })
     }
 
@@ -202,6 +235,7 @@ impl IncidentTracker {
                 incident_id: incident.incident_id.clone(),
                 timestamp_ms: incident.last_authorized_ms,
                 reason,
+                violations: incident.violations.clone(),
             });
             false
         });
@@ -249,6 +283,7 @@ mod tests {
             rule,
             command: "emergency_stop",
             timestamp_ms,
+            violations: &[],
         }
     }
 
@@ -395,6 +430,7 @@ mod tests {
                 incident_id: opened.incident_id,
                 timestamp_ms: 500,
                 reason: CloseReason::LeftZone,
+                violations: Vec::new(),
             }]
         );
         assert_eq!(tracker.open_count(), 0);
@@ -459,6 +495,7 @@ mod tests {
                 incident_id: first.incident_id,
                 timestamp_ms: 0,
                 reason: CloseReason::LeftZone,
+                violations: Vec::new(),
             }]
         );
         assert_eq!(tracker.open_count(), 1, "el incidente nuevo sigue abierto");
@@ -512,5 +549,102 @@ mod tests {
         let closed = tracker.sweep(10_000, CAM, &alive(&[1, 2, 3]));
         let times: Vec<u64> = closed.iter().map(|c| c.timestamp_ms).collect();
         assert_eq!(times, vec![100, 200, 300]);
+    }
+
+    fn auth_with<'a>(timestamp_ms: u64, violations: &'a [&'a str]) -> Authorization<'a> {
+        Authorization {
+            violations,
+            ..auth(1, 1, "no_helmet_red_emergency", timestamp_ms)
+        }
+    }
+
+    #[test]
+    fn the_opening_carries_the_violations_of_its_frame() {
+        let mut tracker = IncidentTracker::new();
+        let opened = tracker
+            .on_authorized(auth_with(0, &["no_helmet", "no_vest"]))
+            .expect("abre");
+        assert_eq!(opened.violations, vec!["no_helmet", "no_vest"]);
+    }
+
+    #[test]
+    fn a_new_violation_with_the_incident_open_is_added_without_opening_another() {
+        let mut tracker = IncidentTracker::new();
+        let opened = tracker
+            .on_authorized(auth_with(0, &["no_helmet"]))
+            .expect("abre");
+        // Una falta nueva no abre otro incidente mientras la regla ganadora
+        // sea la misma.
+        assert!(
+            tracker
+                .on_authorized(auth_with(100, &["no_helmet"]))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .on_authorized(auth_with(200, &["no_helmet", "no_coat"]))
+                .is_none()
+        );
+        assert!(
+            tracker
+                .on_authorized(auth_with(300, &["no_helmet", "no_mask"]))
+                .is_none()
+        );
+
+        let closed = tracker.sweep(300 + STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[1]));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].incident_id, opened.incident_id);
+        assert_eq!(
+            closed[0].violations,
+            vec!["no_helmet", "no_mask", "no_coat"],
+            "todas las faltas vistas, sin repetir y en el orden fijo"
+        );
+    }
+
+    #[test]
+    fn a_violation_that_stops_is_still_in_the_close() {
+        let mut tracker = IncidentTracker::new();
+        tracker.on_authorized(auth_with(0, &["no_helmet", "no_vest"]));
+        tracker.on_authorized(auth_with(100, &["no_helmet"]));
+
+        let closed = tracker.sweep(100 + STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[1]));
+        assert_eq!(closed[0].violations, vec!["no_helmet", "no_vest"]);
+    }
+
+    #[test]
+    fn a_change_of_winning_rule_is_another_incident_with_its_own_violations() {
+        // Comportamiento de hoy (ADR-14, seccion 4 bis): la regla es parte de
+        // la clave, asi que otra regla ganadora es otro incidente.
+        let mut tracker = IncidentTracker::new();
+        let first = tracker
+            .on_authorized(Authorization {
+                violations: &["no_vest"],
+                ..auth(1, 1, "no_vest_red_emergency", 0)
+            })
+            .expect("abre por el chaleco");
+        let second = tracker
+            .on_authorized(Authorization {
+                violations: &["no_helmet", "no_vest"],
+                ..auth(1, 1, "no_helmet_red_emergency", 500)
+            })
+            .expect("la regla ganadora cambio: otro incidente");
+        assert_ne!(first.incident_id, second.incident_id);
+        assert_eq!(second.violations, vec!["no_helmet", "no_vest"]);
+
+        let closed = tracker.sweep(500 + STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[1]));
+        let old = closed
+            .iter()
+            .find(|c| c.incident_id == first.incident_id)
+            .expect("el viejo cierra");
+        assert_eq!(old.violations, vec!["no_vest"]);
+    }
+
+    #[test]
+    fn an_incident_without_violations_closes_with_an_empty_list() {
+        let mut tracker = IncidentTracker::new();
+        let opened = tracker.on_authorized(auth(1, 1, "r", 0)).expect("abre");
+        assert!(opened.violations.is_empty());
+        let closed = tracker.sweep(STALE_ENTITY_TIMEOUT_MS + 1, CAM, &alive(&[1]));
+        assert!(closed[0].violations.is_empty());
     }
 }

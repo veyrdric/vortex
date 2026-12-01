@@ -143,10 +143,23 @@ impl RuleEngine {
         entity: &TrackedEntity,
         zone: &RiskZone,
     ) -> Option<Decision<'_>> {
+        self.evaluate_class_with_rule(entity, entity.class, zone)
+    }
+
+    /// Lo mismo que `evaluate_with_rule`, pero con la clase que se pide y no
+    /// la de la entidad. Una persona se evalua con varias clases a la vez
+    /// (`person` y la falta de cada prenda, ADR-16) y el estado de la FSM es el
+    /// de la persona. `evaluate_with_rule` y `evaluate` siguen con su firma.
+    pub fn evaluate_class_with_rule(
+        &self,
+        entity: &TrackedEntity,
+        class: EntityClass,
+        zone: &RiskZone,
+    ) -> Option<Decision<'_>> {
         let winner = self
             .rules
             .iter()
-            .filter(|rule| rule.matches(entity.class, zone))
+            .filter(|rule| rule.matches(class, zone))
             // `min_by_key` con la especificidad invertida devuelve el PRIMER
             // elemento de los maximos; `max_by_key` devolveria el ultimo. Ante
             // un empate de especificidad manda el orden del archivo, que es lo
@@ -823,5 +836,35 @@ mod tests {
         // no_helmet+rojo frena la maquina ata el test al estado operativo
         // del momento y lo hace fallar apenas alguien pausa esa regla.
         RuleEngine::from_file(&path).expect("config/rules.toml debe ser valido");
+    }
+
+    #[test]
+    fn evaluating_another_class_uses_that_class_rules_and_the_entity_state() {
+        let engine = RuleEngine::from_toml_str(TEST_RULES_TOML).expect("reglas validas");
+        let mut person = TrackedEntity::new(1, EntityClass::Person);
+        person.state = RiskState::EmergencyStop {
+            zone_id: 1,
+            triggered_at_ms: 1000,
+        };
+        let red = zone(RiskLevel::Red);
+
+        // La entidad es `person`, pero se pide la regla de `no_helmet`.
+        let decision = engine
+            .evaluate_class_with_rule(&person, EntityClass::NoHelmet, &red)
+            .expect("la regla de no_helmet autoriza");
+        assert_eq!(decision.command, Command::EmergencyStop);
+        assert_eq!(decision.rule, "no_helmet_rojo");
+
+        // `evaluate_with_rule` sigue usando la clase de la entidad.
+        assert!(engine.evaluate_with_rule(&person, &red).is_none());
+        assert!(engine.evaluate(&person, &red).is_none());
+
+        // El estado de la FSM sigue mandando sobre el CUANDO.
+        person.state = RiskState::Safe;
+        assert!(
+            engine
+                .evaluate_class_with_rule(&person, EntityClass::NoHelmet, &red)
+                .is_none()
+        );
     }
 }
